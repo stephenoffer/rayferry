@@ -176,3 +176,16 @@ def test_sync_deletes_only_what_the_source_lacks(tmp_path: Path) -> None:
     refused = sync(max_delete=0)
     assert refused["failed"] == 1 and (dst / "stale2").exists()
     assert "max-delete" in str(refused["first_problems"])
+
+
+@pytest.mark.parametrize("to", ["", "local://"])
+def test_max_gbps_limits_what_is_written(tmp_path: Path, to: str) -> None:
+    """It limited what was planned: one unit of a few large files ran as fast as it could."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    for i in range(4):
+        (src / f"f{i}").write_bytes(os.urandom(10_000_000))
+    summary = transfer(str(src), f"{to}{dst}", max_gbps=0.08, state_dir=str(tmp_path / "state"))
+    assert summary["files"] == 4
+    assert all((dst / f.name).read_bytes() == f.read_bytes() for f in src.iterdir())
+    assert summary["seconds"] >= 4.0  # 40 MB at 10 MB/s

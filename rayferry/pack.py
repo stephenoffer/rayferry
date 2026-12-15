@@ -152,6 +152,7 @@ class Candidate:
     demand: dict[str, float]  # rates: bytes/s, requests/s, CPU cores
     memory: int
     part: int = 0  # RANGE: target part size
+    slowed: float = 1.0  # how many times, to fit under --max-gbps
     ops: list[Op] = field(default_factory=list)  # filled when the unit is taken
 
 
@@ -178,6 +179,12 @@ def candidate(queue: int, cost: Cost, threads: int, route: Route, model: Model) 
         demand[f"{route.dst_ep}|w|ops"] = cost.dst_reqs / seconds
     return Candidate(queue, cost.n, threads, seconds, demand,
                      mem_round(threads * cost.biggest + OVERHEAD))
+
+
+def slow(cand: Candidate, times: float) -> Candidate:
+    """The same work at a fraction of the rate."""
+    return replace(cand, seconds=cand.seconds * times, slowed=times,
+                   demand={k: v / times for k, v in cand.demand.items()})
 
 
 def tightest(cand: Candidate, caps: dict[str, float]) -> tuple[float, str]:

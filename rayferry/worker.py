@@ -85,6 +85,30 @@ class TokenBucket:
             time.sleep(wait)
 
 
+class Pace:
+    """Limits bytes per second across the unit's threads, for --max-gbps. An op pays for its
+    bytes before it reads them, up to a second ahead, and settle() waits for the rest."""
+
+    def __init__(self, rate: float) -> None:
+        self.rate, self.paid, self.waited = rate, time.monotonic(), 0.0
+        self.lock = threading.Lock()
+
+    def pay(self, nbytes: int, ahead: float = 1.0) -> float:
+        """Returns how long it waited."""
+        if math.isinf(self.rate):
+            return 0.0
+        with self.lock:
+            now = time.monotonic()
+            self.paid = max(self.paid, now) + nbytes / self.rate
+            wait = max(0.0, self.paid - ahead - now)
+            self.waited += wait
+        time.sleep(wait)
+        return wait
+
+    def settle(self) -> float:
+        return self.pay(0, ahead=0.0)
+
+
 class Meter:
     """Thread-safe counters a unit returns: per-key sufficient statistics and error counts."""
 
@@ -133,21 +157,24 @@ class Ctx:
     src: Backend
     dst: Backend
     meter: Meter
+    pace: Pace
 
 
-def _read(src: Backend, meter: Meter, f: FileMeta, start: int = 0, end: int | None = None,
+def _read(x: Ctx, f: FileMeta, start: int = 0, end: int | None = None,
           ) -> tuple[bytes, dict[str, str]]:
     size = (f.size if end is None else end) - start
-    data, attrs = meter.timed(src, "r", f.type_key, size, src.read, f.rel, start, end, f.version)
+    x.pace.pay(size)
+    data, attrs = x.meter.timed(x.src, "r", f.type_key, size, x.src.read, f.rel, start, end,
+                                f.version)
     if len(data) != size and (end is not None or f.version):  # without one, size is a guess
-        raise PhaseError("r", src.endpoint, Classified(Kind.PRECONDITION),
+        raise PhaseError("r", x.src.endpoint, Classified(Kind.PRECONDITION),
                          ValueError(f"got {len(data)} bytes, not {size}"))
     return data, attrs
 
 
 def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     tkey = f.type_key
-    data, attrs = (b"", {}) if f.size == 0 and f.version else _read(x.src, x.meter, f)
+    data, attrs = (b"", {}) if f.size == 0 and f.version else _read(x, f)
     crc = _crc(data, x.unit.verify)
     if crc is not None and f.crc32c is not None and f.version and crc != f.crc32c:
         raise PhaseError("r", x.src.endpoint, Classified(Kind.TRANSIENT),
@@ -158,7 +185,7 @@ def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 
 
 def _part(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
-    data, _ = _read(x.src, x.meter, f, op.start, op.end)
+    data, _ = _read(x, f, op.start, op.end)
     crc = _crc(data, x.unit.verify)
     etag = x.meter.timed(x.dst, "w", f.type_key, len(data), x.dst.mpu_part, f.rel,
                          op.upload_id, op.part, op.start, data, crc)
@@ -166,12 +193,14 @@ def _part(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 
 
 def _copy(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    x.pace.pay(f.size)
     x.meter.timed(x.dst, "c", f.type_key, f.size, x.dst.copy, x.src, f.rel, f,
                   x.unit.no_clobber)
     return OpResult(i, Outcome.DONE)
 
 
 def _copy_part(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    x.pace.pay(op.end - op.start)
     etag = x.meter.timed(x.dst, "c", f.type_key, op.end - op.start, x.dst.copy_part, x.src,
                          f.rel, op.upload_id, op.part, op.start, op.end, f.version)
     return OpResult(i, Outcome.DONE, etag=etag)
@@ -205,7 +234,7 @@ def _abort(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 
 
 def _stream_op(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
-    return OpResult(i, Outcome.DONE, crc32c=_stream(f, x.unit, x.src, x.dst, x.meter))
+    return OpResult(i, Outcome.DONE, crc32c=_stream(f, x))
 
 
 HANDLERS: dict[OpKind, Callable[[int, Op, FileMeta, Ctx], OpResult]] = {
@@ -233,17 +262,18 @@ def _execute(i: int, op: Op, x: Ctx, bucket: TokenBucket) -> OpResult:
     return HANDLERS[op.kind](i, op, op.file, x)
 
 
-def _stream(f: FileMeta, unit: Unit, src: Backend, dst: Backend, meter: Meter) -> int | None:
+def _stream(f: FileMeta, x: Ctx) -> int | None:
     """Sequential ranges into a destination that has no multipart upload."""
+    dst, meter = x.dst, x.meter
     writer = meter.timed(dst, "m", "", 0, dst.open_write, f.rel, dict(f.attrs), f)
-    crc: int | None = 0 if unit.verify else None
+    crc: int | None = 0 if x.unit.verify else None
     try:
         for off in range(0, f.size, STREAM_CHUNK):
-            data, _ = _read(src, meter, f, off, min(off + STREAM_CHUNK, f.size))
+            data, _ = _read(x, f, off, min(off + STREAM_CHUNK, f.size))
             if crc is not None:
                 crc = google_crc32c.extend(crc, data)
             meter.timed(dst, "w", f.type_key, len(data), writer.write, data)
-        meter.timed(dst, "m", "", 0, writer.commit, unit.no_clobber)
+        meter.timed(dst, "m", "", 0, writer.commit, x.unit.no_clobber)
     except BaseException:
         with contextlib.suppress(Exception):
             writer.abort()
@@ -295,7 +325,8 @@ def run_unit(unit: Unit) -> UnitResult:
     confirm(unit.src, unit.dst)
     src, dst = open_backend(unit.src), open_backend(unit.dst)
     meter, bucket, stop = Meter(), TokenBucket(unit.ops_rate, unit.threads), threading.Event()
-    ctx = Ctx(unit, src, dst, meter)
+    pace = Pace(unit.bytes_rate)
+    ctx = Ctx(unit, src, dst, meter, pace)
 
     def one(item: tuple[int, Op]) -> OpResult:
         return _run_op(item[0], item[1], ctx, bucket, stop)
@@ -305,6 +336,8 @@ def run_unit(unit: Unit) -> UnitResult:
     else:
         with ThreadPoolExecutor(unit.threads) as pool:
             results = list(pool.map(one, enumerate(unit.ops)))
+    paced = pace.waited / unit.threads  # on average, as they waited side by side
+    paced += pace.settle()
     dst.flush()
     if any(op.kind is OpKind.RENAME for op in unit.ops):
         src.flush()  # and no check: one filesystem, and a rename cannot be done again
@@ -313,5 +346,5 @@ def run_unit(unit: Unit) -> UnitResult:
     return UnitResult(
         uid=unit.uid, duration=time.monotonic() - started, results=results, stats=meter.stats,
         bytes_read=meter.read, bytes_written=meter.written, requests=meter.requests,
-        throttles=meter.throttles, transient=meter.transient,
+        throttles=meter.throttles, transient=meter.transient, paced=paced,
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import mimetypes
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -160,6 +161,7 @@ class Unit:
     num_cpus: float = 0.0
     memory: int = 0
     node: str = ""
+    bytes_rate: float = math.inf  # bytes per second it may write, for --max-gbps
 
 
 @dataclass(slots=True)
@@ -222,3 +224,4 @@ class UnitResult:
     requests: dict[tuple[str, str], int] = field(default_factory=dict)
     throttles: dict[tuple[str, str], int] = field(default_factory=dict)
     transient: int = 0
+    paced: float = 0.0  # seconds of the duration spent waiting for that rate

@@ -133,3 +133,28 @@ def test_a_twin_needs_room_too(sim: Sim) -> None:
 def test_a_limit_too_small_for_one_listing_is_refused() -> None:
     with pytest.raises(ValueError, match="at least 1"):
         transfer("/nowhere", "/else", max_cpus=0.5)
+
+
+@pytest.mark.parametrize("files", [small(5000, 4 * MiB), small(3, 200 * MiB), small(2000, 900)])
+def test_max_gbps_is_shared_out_and_used(sim: Sim, files: list[FileMeta]) -> None:
+    """A unit that asked for more than the cap ran at full speed if it was alone, and one that
+    asked for more than was left waited, with up to half of the cap unused."""
+    cap = 50e6
+    d, sent = sim(nodes=4, max_bps=cap)
+    d.plan.add(files)
+    d._share()
+    d._fill(1.0)
+    rates = [f.unit.bytes_rate for f in sent]
+    assert sum(rates) <= cap * 1.001 and not any(map(math.isinf, rates))
+    if files[0].size > MiB:
+        assert sum(rates) > 0.74 * cap
+    for f in sent:  # and the pace is in the prediction
+        moved = sum(op.file.size for op in f.unit.ops if op.file)
+        assert f.unit.predicted >= moved / f.unit.bytes_rate * 0.999
+
+
+def test_copies_inside_a_store_are_not_paced(sim: Sim) -> None:
+    d, sent = sim(copy=True, max_bps=1e6)
+    d.plan.add(small(100, 10 * MiB))
+    d._fill(1.0)
+    assert sent and all(math.isinf(f.unit.bytes_rate) for f in sent)

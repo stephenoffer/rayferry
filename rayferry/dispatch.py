@@ -49,6 +49,7 @@ from rayferry.pack import (
     num_cpus,
     range_candidate,
     rung,
+    slow,
     take_files,
     take_meta,
     take_parts,
@@ -117,8 +118,9 @@ class Dispatcher:
             self.ep_res[f"{ep}|{side}|ops"] = Resource(prior[side == "w"], floor=5.0)
             self.ep_res[f"{ep}|{side}|bytes"] = Resource(math.inf, floor=1e6)
             self.ep_sig[(ep, side)] = Signal()
+        self.capped = f"{route.dst_ep}|w|bytes" if max_bps else ""  # by --max-gbps
         if max_bps:
-            self.ep_res[f"{route.dst_ep}|w|bytes"] = Resource(max_bps, floor=1e6, ceiling=max_bps)
+            self.ep_res[self.capped] = Resource(max_bps, floor=1e6, ceiling=max_bps)
 
     def add_nodes(self, found: dict[str, tuple[cluster.NodeInfo, Any, Preflight]]) -> list[str]:
         problems = []
@@ -161,6 +163,8 @@ class Dispatcher:
         q, plan, route, model = self.plan.queues, self.plan, self.route, self.model
         out = [meta_candidate(q, route, model)] if q.meta else []
         budget, proc, target = node.mem_budget(), node.unit_cap(byte_dims(route)), self._target()
+        if self.capped:
+            proc = min(proc, self.ep_res[self.capped].cap)
         out += [files_candidate(q, i, route, model, target, budget, proc)
                 for i in range(len(LIMITS)) if q.count[i]]
         cand = range_candidate(q, self._range_kind(), route, model, target, budget, proc)
@@ -177,6 +181,12 @@ class Dispatcher:
             return sum(lg.remaining for lg in q.open.values()) + sum(
                 -s for s, _, _ in self.plan.waiting)
         return q.bytes[cand.queue] + q.count[cand.queue] * 256 * 1024
+
+    def _excess(self, cand: Candidate) -> float:
+        """How many times faster the unit would write than --max-gbps has room for, or 1."""
+        need = cand.demand.get(self.capped, 0.0)
+        room = self.ep_res[self.capped].cap - self.ep_used.get(self.capped, 0.0) if need else 1.0
+        return max(1.0, need / max(room, 1.0) * (1 + 1e-9))
 
     def _left(self) -> float:
         """CPUs of --max-cpus, in the whole cluster, that no unit or listing holds."""
@@ -195,6 +205,11 @@ class Dispatcher:
         used = {**node.demand, **self.ep_used}
         scored, left = [], self._left() + 1e-9
         for cand in self._candidates(node):
+            times = self._excess(cand)
+            if times > 4 and self.ep_used.get(self.capped, 0.0) > 0:
+                continue  # wait for more room than that, rather than crawl
+            if times > 1:
+                cand = slow(cand, times)
             nc = self._num_cpus(cand, node)
             if node.held + nc > node.limit + 1e-9:
                 node.blocked.add(tightest(cand, node_caps)[1])  # what set its num_cpus
@@ -246,6 +261,8 @@ class Dispatcher:
 
     def _send(self, node: cluster.Node, cand: Candidate, now: float) -> None:
         cand = self._take(cand, node)
+        if (times := self._excess(cand)) > 1:
+            cand = slow(cand, times)
         # What was taken can need more than what was chosen, as queues mix sizes.
         nc, room = self._num_cpus(cand, node), min(node.limit - node.held, self._left())
         nc = nc if nc <= room + 1e-9 else rung(room)
@@ -254,7 +271,7 @@ class Dispatcher:
         self.uid += 1
         unit = Unit(self.uid, cand.queue, cand.ops, cand.threads, self.src.spec, self.dst.spec,
                     self.verify, self.cfg.overwrite == "never", 2 * rate or math.inf,
-                    cand.seconds, nc, memory, node.id)
+                    cand.seconds, nc, memory, node.id, cand.demand.get(self.capped, math.inf))
         self._launch(Flight(unit, cand, now, self.model.unit_scale(cand.queue)), node)
         self.explore_until = self.explore_until or now + 2 * TARGET
 
@@ -342,8 +359,8 @@ class Dispatcher:
         flight.done = True
         self.ledger.unit_done(QUEUE_NAMES[flight.unit.queue], flight.unit.predicted,
                               result.duration, time.monotonic() - flight.sent)
-        self.model.unit_done(flight.unit.queue, flight.unit.predicted / flight.scale,
-                             result.duration)
+        self.model.unit_done(flight.unit.queue, flight.unit.predicted / (
+            flight.scale * flight.cand.slowed), result.duration - result.paced)
         for other in flight.refs:
             ray.cancel(other)  # the twin stops between ops; its writes are atomic
         moved = max(result.bytes_read, result.bytes_written)

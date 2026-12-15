@@ -132,7 +132,7 @@ def learner() -> tuple[Any, Node]:
     d = cast(Any, object.__new__(Dispatcher))
     d.model, d.ep_sig, d.throttled, d.cut_at = Model(), {}, set(), {}
     d.route = SimpleNamespace(dst_ep="s3://dst")
-    d.nodes, d.max_cpus = {}, None
+    d.nodes, d.max_cpus, d.capped = {}, None, ""
     d.listing = SimpleNamespace(running={})
     return d, Node(id="n", cpu=8, ray_mem=1e9, probe=None, res={}, limit=8)
 
