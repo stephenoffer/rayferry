@@ -10,6 +10,7 @@ import pytest
 
 from rayferry import transfer
 from rayferry.backends.base import MiB
+from rayferry.model import Model
 
 
 def digest(root: Path) -> dict[str, str]:
@@ -69,6 +70,25 @@ def test_single_file(source: Path, tmp_path: Path) -> None:
     summary = transfer(str(source / "mid.bin"), str(dst))
     assert summary["files"] == 1
     assert (dst / "mid.bin").read_bytes() == (source / "mid.bin").read_bytes()
+
+
+def test_speeds_learned_are_reused_from_state_in_a_store(
+        source: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """profile.json was only looked for on local disk, so with state in a store every run
+    started from the built-in estimates."""
+    loaded: list[Any] = []
+    load = Model.load_json
+
+    def spy(self: Model, data: Any) -> None:
+        loaded.append(data)
+        load(self, data)
+
+    monkeypatch.setattr(Model, "load_json", spy)
+    where = f"memory://state-{tmp_path.name}"
+    transfer(str(source / "mid.bin"), str(tmp_path / "one"), state_dir=where)
+    assert not loaded
+    transfer(str(source / "mid.bin"), str(tmp_path / "two"), state_dir=where)
+    assert len(loaded) == 1 and loaded[0]
 
 
 def test_overwrite_never_keeps_existing(source: Path, tmp_path: Path) -> None:
