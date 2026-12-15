@@ -21,7 +21,6 @@ from ray.exceptions import (
     NodeDiedError,
     OutOfMemoryError,
     RayError,
-    TaskCancelledError,
     TaskUnschedulableError,
 )
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
@@ -79,6 +78,7 @@ class Flight:
     scale: float = 1.0  # the queue's unit scale it was sized with
     refs: dict[Any, cluster.Node] = field(default_factory=dict)
     done: bool = False
+    twinned: bool = False
 
 
 class Dispatcher:
@@ -285,17 +285,21 @@ class Dispatcher:
                 return
 
     def _speculate(self, now: float) -> None:
-        """Near the end, give whole-file units running far past their prediction a twin."""
-        if self.listing.busy or self.ledger.remaining_fraction() > 0.05 or len(self.nodes) < 2:
+        """Near the end, give whole-file units running far past their prediction a twin: one,
+        and only if doing the work twice gives what doing it once does."""
+        if self.listing.busy or self.ledger.remaining_fraction() > 0.05 or (
+                len(self.nodes) < 2 or self.route.rename):
             return
         for flight in {id(f): f for f in self.flights.values()}.values():
             slow = now - flight.sent > 4 * flight.unit.predicted + 5
-            if flight.done or len(flight.refs) > 1 or not slow or flight.unit.queue >= RANGE:
+            if flight.done or flight.twinned or not slow or flight.unit.queue >= RANGE or (
+                    flight.unit.no_clobber):
                 continue
             busy = set(map(id, flight.refs.values()))
             spare = [n for n in self.nodes.values() if n.alive and id(n) not in busy
                      and n.running < n.cpu and n.held + flight.unit.num_cpus <= n.limit]
             if spare:
+                flight.twinned = True
                 self._launch(flight, min(spare, key=lambda n: n.held / n.limit))
 
     # -- results -----------------------------------------------------------------------------
@@ -306,9 +310,7 @@ class Dispatcher:
         self._hold(flight, node, -1)
         try:
             result: UnitResult = ray.get(ref)
-        except TaskCancelledError:
-            return
-        except RayError as exc:
+        except RayError as exc:  # a twin that we cancelled, too: its flight is done
             oom = isinstance(exc, OutOfMemoryError)
             node.oom |= oom
             lost = self.lost(node, exc) or oom

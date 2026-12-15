@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from ray.exceptions import NodeDiedError, RayTaskError, WorkerCrashedError
+from ray.exceptions import NodeDiedError, RayTaskError, TaskCancelledError, WorkerCrashedError
 
 from rayferry import cluster, dispatch
 from rayferry.cluster import Node
@@ -144,3 +144,68 @@ def ops(seconds: float, n: int = 100) -> Stats:
 
 def result(stats: dict[Any, Stats], throttles: dict[Any, int] | None = None) -> Any:
     return SimpleNamespace(stats=stats, requests={}, transient=0, throttles=throttles or {})
+
+
+def flying(monkeypatch: pytest.MonkeyPatch, rename: bool = False, no_clobber: bool = False,
+           queue: int = 0) -> tuple[Any, list[Any]]:
+    """A dispatcher with one late unit on the first of three nodes, and what it launches."""
+    d = cast(Any, object.__new__(Dispatcher))
+    nodes = [Node(id=i, cpu=8, ray_mem=1e9, probe=None, res={}, limit=8) for i in "abc"]
+    d.nodes = {n.id: n for n in nodes}
+    d.route, d.plan = SimpleNamespace(rename=rename), SimpleNamespace(failed=[])
+    d.plan.unit_failed = lambda ops, why, lost: d.plan.failed.append((ops, lost))
+    d.listing = SimpleNamespace(busy=False)
+    d.ledger = SimpleNamespace(remaining_fraction=lambda: 0.0)
+    unit = SimpleNamespace(predicted=1.0, queue=queue, num_cpus=1.0, memory=1, ops=["op"],
+                           no_clobber=no_clobber)
+    flight = Flight(cast(Any, unit), cast(Any, SimpleNamespace(demand={})), 0.0)
+    launched = []
+
+    def launch(flight: Flight, node: Node) -> None:
+        ref = f"ref{len(launched)}"
+        launched.append(node.id)
+        flight.refs[ref] = node
+        d.flights[ref] = flight
+
+    d.flights, d.ep_used, d.ep_users = {}, {}, {}
+    monkeypatch.setattr(d, "_launch", launch)
+    launch(flight, nodes[0])
+    return d, launched
+
+
+def test_a_unit_has_one_twin_in_its_life(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Whenever one of the two died, another was sent, for as long as that went on."""
+    d, launched = flying(monkeypatch)
+    d._speculate(100.0)
+    d._speculate(101.0)
+    assert len(launched) == 2
+
+    def died(ref: Any) -> None:
+        raise WorkerCrashedError
+
+    monkeypatch.setattr(dispatch.ray, "get", died)
+    d._on_unit("ref1")
+    d._speculate(102.0)
+    assert len(launched) == 2 and d.plan.failed == []  # the first is still at work
+
+
+@pytest.mark.parametrize("only_once", [{"rename": True}, {"no_clobber": True}])
+def test_what_cannot_be_done_twice_has_no_twin(monkeypatch: pytest.MonkeyPatch,
+                                               only_once: dict[str, bool]) -> None:
+    """The second rename finds no source, and the second no-clobber write finds the first:
+    reported first, it made a finished file "vanished" or "skipped"."""
+    d, launched = flying(monkeypatch, **only_once)
+    d._speculate(100.0)
+    assert launched == ["a"]
+
+
+def test_a_cancelled_unit_is_tried_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cancelled by someone else, its files were never heard of again, and the run waited."""
+    d, _ = flying(monkeypatch)
+
+    def cancelled(ref: Any) -> None:
+        raise TaskCancelledError
+
+    monkeypatch.setattr(dispatch.ray, "get", cancelled)
+    d._on_unit("ref0")
+    assert d.plan.failed == [(["op"], False)] and d.nodes["a"].alive
