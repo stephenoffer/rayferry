@@ -4,8 +4,8 @@ Resume needs little: writes are atomic, so a re-run's paired scan skips finished
 open multipart uploads are recorded, so their finished parts are kept.
 
 Files go through rayferry's own backends, so state can live in any store it copies to. Not
-pyarrow's filesystems: a process that has used its S3 client can hang at exit (seen with
-pyarrow 26 on Kubernetes), so a finished copy would never return.
+pyarrow's filesystems: with state in S3, a copy that failed never exited, stuck in pyarrow's
+S3 shutdown (pyarrow 25 on Kubernetes).
 """
 
 from __future__ import annotations
