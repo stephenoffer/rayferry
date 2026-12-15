@@ -116,7 +116,8 @@ def transfer(
     source, target = open_backend(src_spec), open_backend(dst_spec)
     target.mkdir("")
 
-    state = State(state_dir or default_dir(roots.src, roots.dst), roots.src, roots.dst,
+    where = _normalize(state_dir) if state_dir else default_dir(roots.src, roots.dst)
+    state = State(Spec(where), roots.src, roots.dst,
                   {"overwrite": overwrite, "verify": verify, "move": move})
     model = Model()
     if learned := state.read_json("profile.json"):
@@ -248,7 +249,7 @@ def _finish(disp: Any, state: Any, model: Any, target: Any, profile: str | None,
             except Exception as exc:
                 log.warning("could not abort the upload of %s: %s", rel, exc)
     summary = disp.summary(dry_run=dry_run, attempt=state.run["attempt"],
-                           state_dir=state.root, **extra)
+                           state_dir=state.store.spec.uri, **extra)
     disp.ledger.save()
     state.write_json("profile.json", model.to_json())
     if profile:

@@ -2,11 +2,16 @@
 
 Resume needs little: writes are atomic, so a re-run's paired scan skips finished files. Only
 open multipart uploads are recorded, so their finished parts are kept.
+
+Files go through rayferry's own backends, so state can live in any store it copies to. Not
+pyarrow's filesystems: a process that has used its S3 client can hang at exit (seen with
+pyarrow 26 on Kubernetes), so a finished copy would never return.
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -14,8 +19,11 @@ import time
 from typing import Any
 
 import pyarrow as pa
-import pyarrow.fs as pafs
 import pyarrow.parquet as pq
+
+from rayferry.backends import open_backend
+from rayferry.meta import FileMeta, Kind, Spec
+from rayferry.worker import patiently
 
 log = logging.getLogger("rayferry")
 CLOCK_SLACK = 5.0  # seconds; destination timestamps come from the store's clock
@@ -26,14 +34,14 @@ def default_dir(src: str, dst: str) -> str:
     return os.path.join(os.path.expanduser("~"), ".rayferry", key)
 
 
+def _json(data: Any) -> bytes:
+    return json.dumps(data, indent=1, default=str).encode()
+
+
 class State:
-    def __init__(self, uri: str, src: str, dst: str, options: dict[str, Any]) -> None:
-        if "://" in uri:
-            fs, root = pafs.FileSystem.from_uri(uri)
-        else:
-            fs, root = pafs.LocalFileSystem(), os.path.abspath(uri)
-        self.fs, self.root = fs, root.rstrip("/")
-        self.fs.create_dir(self.root, recursive=True)
+    def __init__(self, where: Spec, src: str, dst: str, options: dict[str, Any]) -> None:
+        self.store = open_backend(where)
+        patiently(self.store, self.store.mkdir, "")
         run = self.read_json("run.json")
         self.resumed = bool(run and not run.get("finished") and run.get("src") == src
                             and run.get("dst") == dst)
@@ -53,37 +61,37 @@ class State:
     def start(self) -> float:
         return float(self.run["start"])
 
-    def _path(self, name: str) -> str:
-        return f"{self.root}/{name}"
-
     def read_json(self, name: str) -> Any:
         """The file's content, or None if it is missing or not JSON. Any other error is raised:
         taking an unreachable store for a first run would abandon the open uploads."""
         try:
-            with self.fs.open_input_stream(self._path(name)) as f:
-                return json.loads(f.read())
-        except (FileNotFoundError, ValueError):
+            return json.loads(patiently(self.store, self.store.read, name, 0, None, None)[0])
+        except ValueError:
             return None
+        except Exception as exc:
+            if self.store.classify(exc).kind is Kind.NOT_FOUND:
+                return None
+            raise
+
+    def _write(self, name: str, data: bytes) -> None:
+        self.store.write(name, data, {}, FileMeta(name, len(data)), False, None)
 
     def write_json(self, name: str, data: Any) -> None:
-        tmp = self._path(f".{name}.tmp")
-        with self.fs.open_output_stream(tmp) as f:
-            f.write(json.dumps(data, indent=1, default=str).encode())
-        self.fs.move(tmp, self._path(name))
+        patiently(self.store, self._write, name, _json(data))
 
     def write_table(self, name: str, rows: list[dict[str, Any]]) -> None:
         """Write rows, or remove the table when there are none: a rerun that fixed an earlier
         run's failures must not leave that run's list looking current."""
-        path = self._path(name)
         if not rows:
-            if self.fs.get_file_info(path).type != pafs.FileType.NotFound:
-                self.fs.delete_file(path)
+            if patiently(self.store, self.store.delete, [name]):
+                log.warning("could not remove an earlier run's %s", name)
             return
         # every column any row has: from_pylist would take only the first row's
         keys = dict.fromkeys(k for row in rows for k in row)
         table = pa.Table.from_pydict({k: [row.get(k) for row in rows] for k in keys})
-        with self.fs.open_output_stream(path) as f:
-            pq.write_table(table, f)
+        out = io.BytesIO()
+        pq.write_table(table, out)
+        patiently(self.store, self._write, name, out.getvalue())
 
     def upload_opened(self, rel: str, upload_id: str, size: int, version: str | None,
                       attrs: tuple[tuple[str, str], ...]) -> None:
@@ -108,10 +116,10 @@ class State:
     def flush(self, now: float, every: float = 5.0) -> None:
         if self._dirty and now - self._flushed >= every:
             self._flushed = now
-            try:
-                self.write_json("uploads.json", self.uploads)
+            try:  # once: the run waits for this, and the next flush tries again
+                self._write("uploads.json", _json(self.uploads))
                 self._dirty = False
-            except OSError as exc:  # not worth stopping a run for: the next flush tries again
+            except Exception as exc:
                 log.warning("could not record the open uploads: %s", exc)
 
     def finish(self, summary: dict[str, Any], complete: bool) -> None:

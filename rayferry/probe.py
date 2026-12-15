@@ -8,38 +8,18 @@ from __future__ import annotations
 
 import contextlib
 import os
-import random
 import shutil
 import time
 import uuid
-from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
 
 import psutil
 import ray
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import Backend, MiB, split_uri
-from rayferry.meta import FileMeta, Scope, Spec
-from rayferry.worker import ATTEMPTS, BACKOFF_BASE, BACKOFF_CAP
-
-T = TypeVar("T")
-
-
-def _patiently(b: Backend, fn: Callable[..., T], *args: Any) -> T:
-    """A preflight call, retried like a copy op: one SlowDown must not exclude a node."""
-    for attempt in range(ATTEMPTS):
-        try:
-            return fn(*args)
-        except Exception as exc:
-            c = b.classify(exc)
-            if (not c.retryable or c.scope is Scope.RUN
-                    or attempt + 1 == ATTEMPTS):
-                raise
-            delay = random.uniform(0, min(BACKOFF_CAP, BACKOFF_BASE * 2**attempt))
-            time.sleep(max(delay, c.retry_after or 0.0))
-    raise AssertionError("unreachable")
+from rayferry.backends.base import MiB, split_uri
+from rayferry.meta import FileMeta, Spec
+from rayferry.worker import patiently
 
 CGROUP = "/sys/fs/cgroup"
 
@@ -191,28 +171,28 @@ class NodeProbe:
         probe = f".rayferry-probe-{uuid.uuid4().hex[:12]}"
         try:
             s = open_backend(src)
-            kind = _patiently(s, s.stat_root)
+            kind = patiently(s, s.stat_root)
             if kind == "missing":
                 out.errors.append(f"source not found: {src.uri}")
             elif kind == "dir":
-                _patiently(s, s.list_dir, "")
+                patiently(s, s.list_dir, "")
             out.src_seen = _sees(src, mark)
         except Exception as exc:
             out.errors.append(f"source: {type(exc).__name__}: {exc}"[:300])
         try:
             d = open_backend(dst)
-            _patiently(d, d.mkdir, "")
+            patiently(d, d.mkdir, "")
             meta = FileMeta(rel=probe, size=1)
-            _patiently(d, d.write, probe, b"x", {}, meta, False, None)
+            patiently(d, d.write, probe, b"x", {}, meta, False, None)
             upper = probe.upper().replace("PROBE", "Probe")
-            out.case_insensitive = upper != probe and _patiently(d, d.head, upper) is not None
+            out.case_insensitive = upper != probe and patiently(d, d.head, upper) is not None
             if multipart and d.caps.multipart:
-                upload = _patiently(d, d.mpu_start, probe, {}, meta, False)
-                _patiently(d, d.mpu_abort, probe, upload)
-            if _patiently(d, d.delete, [probe]):  # allowed to write but not to delete
+                upload = patiently(d, d.mpu_start, probe, {}, meta, False)
+                patiently(d, d.mpu_abort, probe, upload)
+            if patiently(d, d.delete, [probe]):  # allowed to write but not to delete
                 out.notes.append(f"could not delete the preflight object {probe} on the "
                                  "destination")
-            _patiently(d, d.flush)
+            patiently(d, d.flush)
             out.dst_seen = _sees(dst, mark)
             root = local_root(dst)
             if root is not None:

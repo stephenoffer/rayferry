@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import uuid
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import google_crc32c
@@ -23,6 +24,7 @@ import pytest
 from rayferry.backends import open_backend
 from rayferry.backends.base import Backend, MiB
 from rayferry.meta import FileMeta, Kind, Spec
+from rayferry.state import State
 
 ENV = {"s3": "RAYFERRY_TEST_S3", "gcs": "RAYFERRY_TEST_GCS", "azure": "RAYFERRY_TEST_AZURE",
        "sftp": "RAYFERRY_TEST_SFTP"}
@@ -213,3 +215,23 @@ def test_delete_in_batches(store: Backend) -> None:
     failed = store.delete([f"d{i}" for i in range(5)] + ["never-existed"])
     assert failed == []
     assert all(store.head(f"d{i}") is None for i in range(5))
+
+
+@every()
+def test_run_state_in_any_store(store: Backend) -> None:
+    """A state directory works in every store: an interrupted run's open uploads are found
+    again, and a rerun without failures removes the earlier run's list."""
+    where = replace(store.spec, uri=f"{store.spec.uri}/state")
+    first = State(where, "src", "dst", {})
+    assert first.read_json("profile.json") is None
+    first.upload_opened("big", "u1", 10, None, ())
+    first.flush(100.0)
+    first.write_table("failures.parquet", [{"rel": "x", "outcome": "failed"}])
+    again = State(where, "src", "dst", {})
+    assert again.resumed and again.uploads["big"]["upload_id"] == "u1"
+    assert store.head("state/failures.parquet") is not None
+    again.write_table("failures.parquet", [])
+    assert store.head("state/failures.parquet") is None
+    again.finish({"files": 1}, complete=True)
+    assert again.read_json("summary.json") == {"files": 1}
+    assert not State(where, "src", "dst", {}).resumed

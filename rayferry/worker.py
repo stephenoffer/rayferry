@@ -39,6 +39,21 @@ STREAM_CHUNK = 64 * MiB
 T = TypeVar("T")
 
 
+def patiently(b: Backend, fn: Callable[..., T], *args: Any) -> T:
+    """Call a backend outside a unit, retried as a unit's ops are: one SlowDown must not
+    exclude a node or fail a run."""
+    for attempt in range(ATTEMPTS):
+        try:
+            return fn(*args)
+        except Exception as exc:
+            c = b.classify(exc)
+            if not c.retryable or c.scope is Scope.RUN or attempt + 1 == ATTEMPTS:
+                raise
+            delay = random.uniform(0, min(BACKOFF_CAP, BACKOFF_BASE * 2**attempt))
+            time.sleep(max(delay, c.retry_after or 0.0))
+    raise AssertionError("unreachable")
+
+
 class PhaseError(Exception):
     def __init__(self, side: str, endpoint: str, classified: Classified, exc: BaseException):
         super().__init__(f"{side}:{endpoint}: {type(exc).__name__}: {exc}"[:500])

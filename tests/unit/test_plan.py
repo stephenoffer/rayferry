@@ -9,7 +9,7 @@ import pytest
 
 from rayferry.backends.base import GiB, MiB
 from rayferry.ledger import Ledger
-from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome
+from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome, Spec
 from rayferry.pack import Route
 from rayferry.plan import MAX_TRIES, Plan
 from rayferry.state import State
@@ -34,7 +34,7 @@ Setup = tuple[Plan, Ledger, State, Source]
 
 @pytest.fixture
 def setup(tmp_path: Path) -> Setup:
-    state = State(str(tmp_path / "state"), "s3://a", "s3://b", {})
+    state = State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {})
     ledger, src = Ledger(state), Source()
     return Plan(ROUTE, cast(Any, src), state, ledger, move=True, verify=True), ledger, state, src
 
