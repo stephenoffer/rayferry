@@ -16,7 +16,8 @@
 Between two S3 locations s5cmd, the AWS CLI and rclone copy inside S3 (CopyObject), as they
 do by default; Ray Data and naive move every byte through the cluster. The Ray Data pipelines
 are set up as a careful user would: S3 clients that wait out throttling, one request per small
-file, and tasks that are retried when they fail, rather than failing the job. Each returns what
+file, tasks that are retried when they fail, rather than failing the job, and an hour without
+progress before Ray Data gives up, as it reads a 50 GB file in one stream. Each returns what
 landed at the destination, and a tool's exit code, however it ended: run_bench compares
 what landed with the source, so a tool that copies some files and fails others shows both.
 """
@@ -59,6 +60,7 @@ RCLONE = ("https://github.com/rclone/rclone/releases/download/v1.68.2/rclone-v1.
 AWSCLI = "awscli==1.46.3"
 TIMEOUT: float | None = None  # seconds a command-line tool may run (set by run_bench)
 TIMED_OUT = 124  # the exit code `timeout` uses
+STALLED = 3600.0  # seconds without progress before a Ray Data pipeline fails
 
 
 def listing(uri: str) -> list[tuple[str, int]]:
@@ -193,6 +195,7 @@ def patient(uri: str) -> tuple[pafs.FileSystem, str]:
 
 
 def run_raydata(src: str, dst: str, num_cpus: float | None = None) -> dict[str, Any]:
+    ray.data.DataContext.get_current().execution_no_progress_timeout_s = STALLED
     sfs, root = patient(src)
 
     def write(batch: dict[str, Any]) -> dict[str, list[int]]:
@@ -215,8 +218,8 @@ def run_raydata(src: str, dst: str, num_cpus: float | None = None) -> dict[str, 
 def run_raydata_copy(src: str, dst: str) -> dict[str, Any]:
     (sbucket, _, sroot), (dbucket, _, droot) = (
         u.removeprefix("s3://").rstrip("/").partition("/") for u in (src, dst))
+    ray.data.DataContext.get_current().execution_no_progress_timeout_s = STALLED
     clients: dict[int, Any] = {}  # one per worker process: each unpickles its own copy
-    wide = TransferConfig(multipart_chunksize=128 << 20, max_concurrency=64)
 
     def copy(row: dict[str, Any]) -> dict[str, Any]:
         if os.getpid() not in clients:
@@ -227,6 +230,8 @@ def run_raydata_copy(src: str, dst: str) -> dict[str, Any]:
         if row["size"] <= 5 << 30:  # S3's limit for one CopyObject
             s3.copy_object(CopySource=source, Bucket=dbucket, Key=f"{droot}/{row['rel']}")
         else:
+            # Built here: a TransferConfig pickled into the task comes out broken (boto3 1.44).
+            wide = TransferConfig(multipart_chunksize=128 << 20, max_concurrency=64)
             s3.copy(source, dbucket, f"{droot}/{row['rel']}", Config=wide)
         return row
 
