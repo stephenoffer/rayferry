@@ -159,17 +159,19 @@ def transfer(
         work = [Work(lo=roots.single[:-1], hi=roots.single, ranged=True, budget=SCAN_BUDGET)]
     else:
         work = [Work(dirs=("",), ranged=source.caps.seekable, budget=SCAN_BUDGET)]
-    # Between object stores nothing in the listing waits on preflight: list meanwhile.
-    early: list[Any] = [scan_task.remote(src_spec, dst_spec, w, cfg) for w in work] if (
-        source.caps.seekable and not dst_posix) else []
-    markers = cluster.Markers([src_spec, dst_spec])
+    markers = cluster.Markers()
     try:
-        found = _preflight(src_spec, dst_spec, target.caps.multipart, markers.name)
+        src_spec, dst_spec = markers.stamp(src_spec), markers.stamp(dst_spec)
+        source, target = open_backend(src_spec), open_backend(dst_spec)
+        # Between object stores nothing in the listing waits on preflight: list meanwhile.
+        early: list[Any] = [scan_task.remote(src_spec, dst_spec, w, cfg) for w in work] if (
+            source.caps.seekable and not dst_posix) else []
+        found = _preflight(src_spec, dst_spec)
         if dst_posix:
             cfg = replace(cfg, case_insensitive=any(
                 pf.case_insensitive for _, _, pf in found.values()))
         disp = Dispatcher(source, target, route, cfg, state, model, verify == "checksum", move,
-                          max_gbps * 1.25e8 if max_gbps else None, markers, progress, max_cpus)
+                          max_gbps * 1.25e8 if max_gbps else None, progress, max_cpus)
         problems = disp.add_nodes(found)
         for problem in problems:
             log.warning("%s", problem)
@@ -243,7 +245,7 @@ def _mirror(disp: Any, src: Any, dst: Any, cfg: Any, target: Any, max_delete: in
     return len(rels) - len(failed)
 
 
-def _preflight(src: Any, dst: Any, multipart: bool, mark: str) -> dict[str, Any]:
+def _preflight(src: Any, dst: Any) -> dict[str, Any]:
     """Check every node in parallel; nodes that do not answer in time are left out."""
     import ray
 
@@ -251,7 +253,7 @@ def _preflight(src: Any, dst: Any, multipart: bool, mark: str) -> dict[str, Any]
 
     nodes = cluster.alive_nodes()
     probes = {i: cluster.start_probe(i) for i in nodes}
-    refs = {i: p.preflight.remote(src, dst, multipart, mark) for i, p in probes.items()}
+    refs = {i: p.preflight.remote(src, dst) for i, p in probes.items()}
     ready = set(ray.wait(list(refs.values()), num_returns=len(refs),
                          timeout=PREFLIGHT_TIMEOUT)[0]) if refs else set()
     for i, ref in refs.items():

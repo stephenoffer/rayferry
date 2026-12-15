@@ -60,6 +60,16 @@ class Outcome(StrEnum):
     RETRY = "retry"  # transient failure that outlived its retries
     FAILED = "failed"  # permanent for this file
     FATAL = "fatal"  # the whole run must stop
+    LOST = "lost"  # its node went away or ran out of memory: not the file's fault
+
+
+@dataclass(frozen=True, slots=True)
+class Seen:
+    """What the driver saw at a POSIX root, for a node to find there too: its marker file or,
+    where it may not write one, a few of the entries: (name, type, size, mtime)."""
+
+    mark: str = ""
+    entries: tuple[tuple[str, int, int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +78,7 @@ class Spec:
 
     uri: str
     options: tuple[tuple[str, str], ...] = ()
+    seen: Seen | None = None  # POSIX roots, once the driver has looked
 
 
 @dataclass(frozen=True, slots=True)

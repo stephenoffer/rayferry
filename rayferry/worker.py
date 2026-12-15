@@ -31,6 +31,7 @@ from rayferry.meta import (
     Unit,
     UnitResult,
 )
+from rayferry.roots import confirm
 
 ATTEMPTS = 8
 BACKOFF_BASE, BACKOFF_CAP = 0.1, 20.0
@@ -279,6 +280,7 @@ def _run_op(i: int, op: Op, x: Ctx, bucket: TokenBucket, stop: threading.Event) 
 def run_unit(unit: Unit) -> UnitResult:
     """Execute a unit. Resources, placement and system retries are set by the dispatcher."""
     started = time.monotonic()
+    confirm(unit.src, unit.dst)
     src, dst = open_backend(unit.src), open_backend(unit.dst)
     meter, bucket, stop = Meter(), TokenBucket(unit.ops_rate, unit.threads), threading.Event()
     ctx = Ctx(unit, src, dst, meter)
@@ -293,7 +295,9 @@ def run_unit(unit: Unit) -> UnitResult:
             results = list(pool.map(one, enumerate(unit.ops)))
     dst.flush()
     if any(op.kind is OpKind.RENAME for op in unit.ops):
-        src.flush()
+        src.flush()  # and no check: one filesystem, and a rename cannot be done again
+    else:
+        confirm(unit.src, unit.dst)
     return UnitResult(
         uid=unit.uid, duration=time.monotonic() - started, results=results, stats=meter.stats,
         bytes_read=meter.read, bytes_written=meter.written, requests=meter.requests,

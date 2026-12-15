@@ -6,7 +6,7 @@ import contextlib
 import logging
 import os
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import ray
@@ -15,9 +15,9 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 import rayferry
 from rayferry.backends.base import GiB, MiB
 from rayferry.control import Breaker, Resource, Signal
-from rayferry.meta import Spec
+from rayferry.meta import Seen, Spec
 from rayferry.probe import Counters, NodeProbe, Preflight
-from rayferry.roots import local_root
+from rayferry.roots import local_root, sample
 
 RATES = ("rx", "tx", "disk_r", "disk_w")
 UNIT_SHARE = 8  # at its estimates a node runs at least this many units: fine grain to pack
@@ -68,42 +68,34 @@ def start_probe(node_id: str) -> Any:
 class Markers:
     """Marker files at POSIX roots, so each node can tell whether it sees the same directory."""
 
-    def __init__(self, specs: list[Spec]) -> None:
+    def __init__(self) -> None:
         self.name = f".rayferry-mark-{uuid.uuid4().hex[:12]}"
         self.written: list[str] = []
-        self.roots: set[str] = set()
-        for spec in specs:
-            root = local_root(spec)
-            if root is None:
-                continue
-            try:
-                os.makedirs(root, exist_ok=True)
-                path = os.path.join(root, self.name)
-                with open(path, "w"):
-                    pass
-                self.written.append(path)
-                self.roots.add(root)
-            except OSError:
-                pass  # a read-only source: visibility is then judged by the listing alone
 
-    def written_for(self, spec: Spec) -> bool:
-        return local_root(spec) in self.roots
+    def stamp(self, spec: Spec) -> Spec:
+        """The spec with what a node must find at its root: our marker or, in a read-only
+        source, some of the entries already there."""
+        root = local_root(spec)
+        if root is None:
+            return spec
+        path = os.path.join(root, self.name)
+        if os.path.exists(path):  # written a moment ago through the other root's path
+            raise ValueError("source and destination are the same place")
+        try:
+            with open(path, "w"):
+                pass
+        except OSError:
+            try:
+                return replace(spec, seen=Seen(entries=sample(root)))
+            except OSError as exc:
+                raise ValueError(f"cannot list {spec.uri}: {exc}") from exc
+        self.written.append(path)
+        return replace(spec, seen=Seen(mark=self.name))
 
     def close(self) -> None:
         for path in self.written:
             with contextlib.suppress(OSError):
                 os.unlink(path)
-
-
-def usable(pf: Preflight, src_marked: bool, dst_marked: bool) -> str:
-    """'' if the node can take work, else why not."""
-    if not pf.ok:
-        return "; ".join(pf.errors)
-    if src_marked and pf.src_seen is False:
-        return "source directory is not shared with this node"
-    if dst_marked and pf.dst_seen is False:
-        return "destination directory is not shared with this node"
-    return ""
 
 
 @dataclass

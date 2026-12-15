@@ -11,7 +11,7 @@ import os
 import shutil
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import psutil
 import ray
@@ -19,7 +19,7 @@ import ray
 from rayferry.backends import open_backend
 from rayferry.backends.base import MiB
 from rayferry.meta import FileMeta, Spec
-from rayferry.roots import local_root
+from rayferry.roots import local_root, sees
 from rayferry.worker import patiently
 
 CGROUP = "/sys/fs/cgroup"
@@ -110,8 +110,6 @@ class Preflight:
     cpu_limit: float = 1.0
     mem_limit: int = 0
     nic_bps: float = 0.0
-    src_seen: bool | None = None  # POSIX roots: the driver's marker file is visible here
-    dst_seen: bool | None = None
     free: int | None = None
     disk_w_bps: float | None = None  # measured write speed of a local destination
     case_insensitive: bool = False
@@ -136,12 +134,6 @@ def write_speed(root: str) -> float:
     return 64 * MiB / max(time.monotonic() - started, 1e-3)
 
 
-def _sees(spec: Spec, mark: str) -> bool | None:
-    """Whether this node sees the driver's marker file at a POSIX root (None: not POSIX)."""
-    root = local_root(spec)
-    return None if root is None else os.path.exists(os.path.join(root, mark))
-
-
 @ray.remote(num_cpus=0, max_restarts=-1, max_task_retries=-1)
 class NodeProbe:
     def counters(self) -> Counters:
@@ -156,7 +148,7 @@ class NodeProbe:
                         disk.write_bytes if disk else 0, cpu, throttled, mem, mem_limit,
                         retrans, segments)
 
-    def preflight(self, src: Spec, dst: Spec, multipart: bool, mark: str) -> Preflight:
+    def preflight(self, src: Spec, dst: Spec) -> Preflight:
         out = Preflight(ok=True, cpu_limit=_cpu_limit(), mem_limit=_memory()[1])
         speeds = [s.speed for name, s in psutil.net_if_stats().items() if s.isup and
                   name != "lo" and s.speed > 0]
@@ -169,24 +161,27 @@ class NodeProbe:
                 out.errors.append(f"source not found: {src.uri}")
             elif kind == "dir":
                 patiently(s, s.list_dir, "")
-            out.src_seen = _sees(src, mark)
+            if not sees(src):
+                out.errors.append("source directory is not shared with this node")
         except Exception as exc:
             out.errors.append(f"source: {type(exc).__name__}: {exc}"[:300])
         try:
+            if not sees(dst):  # and do not write to whatever is there instead
+                out.errors.append("destination directory is not shared with this node")
+                return replace(out, ok=False)
             d = open_backend(dst)
             patiently(d, d.mkdir, "")
             meta = FileMeta(rel=probe, size=1)
             patiently(d, d.write, probe, b"x", {}, meta, False, None)
             upper = probe.upper().replace("PROBE", "Probe")
             out.case_insensitive = upper != probe and patiently(d, d.head, upper) is not None
-            if multipart and d.caps.multipart:
+            if d.caps.multipart:
                 upload = patiently(d, d.mpu_start, probe, {}, meta, False)
                 patiently(d, d.mpu_abort, probe, upload)
             if patiently(d, d.delete, [probe]):  # allowed to write but not to delete
                 out.notes.append(f"could not delete the preflight object {probe} on the "
                                  "destination")
             patiently(d, d.flush)
-            out.dst_seen = _sees(dst, mark)
             root = local_root(dst)
             if root is not None:
                 out.free = shutil.disk_usage(root).free

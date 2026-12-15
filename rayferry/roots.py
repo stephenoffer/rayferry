@@ -1,11 +1,21 @@
-"""Which directory or bucket prefix a URI means, however it is spelled."""
+"""Which directory or bucket prefix a URI means, however it is spelled, and whether this node
+sees the same directory there as the driver does."""
 
 from __future__ import annotations
 
 import os
+import stat
+import time
+from itertools import islice
 
 from rayferry.backends.base import Backend, split_uri
 from rayferry.meta import Spec
+
+SAMPLE = 8  # entries that stand for a root where no marker can be written
+
+
+class RootLost(Exception):
+    """This node does not see the directory the driver saw: not mounted, or another one."""
 
 
 def local_root(spec: Spec) -> str | None:
@@ -34,6 +44,55 @@ def within(child: Backend, parent: Backend) -> str | None:
             return None
         tail.append(name)
     return "/".join(reversed(tail))
+
+
+def sample(root: str) -> tuple[tuple[str, int, int, int], ...]:
+    """A few of a directory's entries, files first: none if it is empty or missing."""
+    try:
+        with os.scandir(root) as it:
+            names = sorted(e.name for e in islice(it, 1000) if ".rayferry-" not in e.name)
+    except FileNotFoundError:
+        return ()
+    found = [e for e in (_entry(root, name) for name in names) if e is not None]
+    return tuple(sorted(found, key=lambda e: e[1] == stat.S_IFDIR)[:SAMPLE])
+
+
+def _entry(root: str, name: str) -> tuple[str, int, int, int] | None:
+    try:
+        st = os.lstat(os.path.join(root, name))
+    except FileNotFoundError:
+        return None
+    kind = stat.S_IFMT(st.st_mode)
+    return name, kind, st.st_size if kind == stat.S_IFREG else 0, int(st.st_mtime)
+
+
+def sees(spec: Spec) -> bool:
+    """Whether this node finds at a POSIX root what the driver saw there."""
+    root, seen = local_root(spec), spec.seen
+    if root is None or seen is None:
+        return True
+    if seen.mark:
+        return _entry(root, seen.mark) is not None
+    if not seen.entries:
+        return not sample(root)
+    # Most of them, not all: the files of a live directory change.
+    return 2 * sum(_entry(root, e[0]) == e for e in seen.entries) > len(seen.entries)
+
+
+def confirm(*specs: Spec) -> None:
+    """Raise RootLost unless this node sees every root. A task checks before it starts and
+    again before its findings count: a filesystem that is not mounted looks like an empty
+    directory, and nothing missing from one is evidence of anything."""
+    for spec in specs:
+        for wait in (1.0, 2.0, 4.0, 0.0):  # a stale handle, a server away for a moment
+            try:
+                if sees(spec):
+                    break
+                raise RootLost(f"does not see the same directory at {spec.uri} as the driver")
+            except OSError as exc:
+                if not wait:
+                    raise RootLost(f"cannot read {spec.uri}: {exc}") from exc
+                time.sleep(wait)
 
 
 def _same(a: str, b: str) -> bool:

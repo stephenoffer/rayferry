@@ -21,6 +21,7 @@ from rayferry.backends import open_backend
 from rayferry.backends.base import Backend, unsafe
 from rayferry.meta import FileMeta, Spec
 from rayferry.pack import LIMITS, queue_of
+from rayferry.roots import confirm
 
 WALK_CHUNK = 16  # directories handed to one follow-up task
 LOW, BASE, WIDTH = 0x20, 0x7E - 0x20 + 3, 6  # printable ASCII digits for range boundaries
@@ -303,7 +304,9 @@ def _range(src: Backend, dst: Backend, work: Work, cfg: ScanConfig, out: _Collec
 
 @ray.remote(num_returns=2)
 def scan_task(src: Spec, dst: Spec, work: Work, cfg: ScanConfig) -> tuple[pa.Table, ScanInfo]:
+    confirm(src, dst)
     out = _Collector()
     s, d = open_backend(src), open_backend(dst)
     (_range if work.ranged else _walk)(s, d, work, cfg, out)
+    confirm(src, dst)
     return out.result(d, cfg)

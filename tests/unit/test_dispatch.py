@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from ray.exceptions import NodeDiedError, RayTaskError, WorkerCrashedError
 
 from rayferry import cluster, dispatch
 from rayferry.cluster import Node
@@ -15,6 +16,7 @@ from rayferry.meta import Stats
 from rayferry.model import Model
 from rayferry.pack import alignment
 from rayferry.probe import Preflight
+from rayferry.roots import RootLost
 
 EP = "file:///data|w|bytes"
 
@@ -91,6 +93,18 @@ def test_a_full_node_marks_the_estimate_that_set_the_refused_units_share() -> No
                                                memory=1)]
     assert d._choose(node, 0.0) is None  # 32 x 0.2 / 1.8 GB/s rounds up to 4: no room
     assert node.blocked == {"rx"}
+
+
+def test_a_lost_node_gets_no_more_work_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Waiting for the next look at the cluster, up to 5 s, sent it every unit in the queue."""
+    d, node = learner()
+    d.nodes, d.rejected = {"n": node}, {}
+    monkeypatch.setattr(dispatch.ray, "kill", lambda probe: None)
+    assert not d.lost(node, WorkerCrashedError()) and node.alive
+    assert d.lost(node, NodeDiedError("n died")) and not node.alive and "n" in d.nodes
+    unmounted = RayTaskError("f", "tb", RootLost("no mount")).as_instanceof_cause()
+    assert d.lost(node, unmounted) and d.lost(node, unmounted)  # each of its units says so
+    assert d.nodes == {} and "n" in d.rejected  # checked again later
 
 
 def test_max_cpus_caps_each_nodes_share(monkeypatch: pytest.MonkeyPatch) -> None:

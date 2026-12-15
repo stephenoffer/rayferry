@@ -1,13 +1,19 @@
 """Two URIs for one place are recognized, and so is one root inside another."""
 
 import os
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from rayferry.backends import open_backend
-from rayferry.meta import Spec
-from rayferry.roots import within
+from rayferry.cluster import Markers
+from rayferry.meta import FileMeta, Op, OpKind, Spec, Unit
+from rayferry.probe import NodeProbe
+from rayferry.roots import RootLost, confirm, sees, within
+from rayferry.scan import ScanConfig, Work, scan_task
+from rayferry.worker import run_unit
 
 
 def inside(child: str, parent: str, **options: str) -> str | None:
@@ -46,3 +52,117 @@ def test_one_bucket_name_on_two_services_is_two_places(monkeypatch: pytest.Monke
     here = Spec("s3://b/a", (("region", "eu-west-1"),))  # not the client cached above
     assert within(open_backend(here), open_backend(
         Spec("s3://b/a", (("endpoint_url", "http://minio:9000"),)))) == ""
+
+
+def body(remote: Any) -> Any:
+    """A Ray task or actor class as plain Python: here this process is the node."""
+    return getattr(remote, "_function", None) or remote.__ray_metadata__.modified_class
+
+
+@pytest.fixture
+def unmounted(tmp_path: Path) -> tuple[Spec, Spec, Path]:
+    """Roots as the driver saw them, and then the source's mount gone from this node."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    (src / "a").write_text("a")
+    markers = Markers()
+    specs = markers.stamp(Spec(str(src))), markers.stamp(Spec(str(dst)))
+    confirm(*specs)
+    src.rename(tmp_path / "elsewhere")
+    src.mkdir()  # what a mount point looks like without its filesystem
+    return *specs, dst
+
+
+def test_a_node_without_the_mount_gets_no_work(unmounted: tuple[Spec, Spec, Path]) -> None:
+    src, dst, root = unmounted
+    before = sorted(root.iterdir())
+    for pair, side in (((src, dst), "source"), ((dst, src), "destination")):
+        found = body(NodeProbe).preflight(None, *pair)
+        assert not found.ok and f"{side} directory is not shared" in found.errors[0]
+    assert not list(Path(src.uri).iterdir())  # no probe object written to the wrong place
+    assert sorted(root.iterdir()) == before
+
+
+def test_a_task_that_loses_the_mount_reports_nothing(unmounted: tuple[Spec, Spec, Path]) -> None:
+    """An unmounted source lists as empty, and each file in it as deleted: a scan would say
+    there was nothing to copy, and a unit that its files had vanished."""
+    src, dst, _ = unmounted
+    with pytest.raises(RootLost):
+        body(scan_task)(src, dst, Work(dirs=("",)), ScanConfig("always", 0))
+    unit = Unit(1, 0, [Op(OpKind.FILE, FileMeta("a", 1))], 1, src, dst, False, False,
+                float("inf"), 1.0)
+    with pytest.raises(RootLost):
+        body(run_unit)(unit)
+
+
+def test_a_mount_lost_during_a_unit_is_noticed_at_its_end(
+        unmounted: tuple[Spec, Spec, Path], monkeypatch: pytest.MonkeyPatch) -> None:
+    src, dst, _ = unmounted
+    looks = iter([True, True, False])  # both at the start, then the source at the end
+    monkeypatch.setattr("rayferry.roots.sees", lambda spec: next(looks))
+    unit = Unit(1, 0, [Op(OpKind.FILE, FileMeta("a", 1))], 1, src, dst, False, False,
+                float("inf"), 1.0)
+    with pytest.raises(RootLost):
+        body(run_unit)(unit)
+
+
+def test_a_read_only_source_is_recognized_by_its_entries(tmp_path: Path) -> None:
+    src, other = tmp_path / "src", tmp_path / "other"
+    for root in (src, other):
+        root.mkdir()
+        for i in range(5):
+            (root / f"f{i}").write_text("x" * i)
+            os.utime(root / f"f{i}", (1e9, 1e9 if root == src else 2e9))
+    src.chmod(0o555)
+    try:
+        spec = Markers().stamp(Spec(str(src)))
+    finally:
+        src.chmod(0o755)
+    assert spec.seen is not None and len(spec.seen.entries) == 5 and sees(spec)
+    (src / "f0").write_text("a live directory changes")
+    (src / "f1").unlink()
+    assert sees(spec)
+    assert not sees(replace(spec, uri=str(other)))  # the same names, but not the same files
+    assert not sees(replace(spec, uri=str(tmp_path / "missing")))
+
+
+def test_an_empty_root_is_recognized_only_while_it_is_empty(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir(mode=0o555)
+    spec = Markers().stamp(Spec(str(tmp_path / "src")))
+    assert sees(spec)
+    (tmp_path / "src").chmod(0o755)
+    (tmp_path / "src" / "a").write_text("a")
+    assert not sees(spec)
+
+
+def test_one_directory_mounted_twice_is_one_place(tmp_path: Path,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two mounts of one share differ in device number; the marker shows through both."""
+    (tmp_path / "data").mkdir()
+    os.symlink(tmp_path / "data", tmp_path / "mount2")
+    markers = Markers()
+    markers.stamp(Spec(str(tmp_path / "data")))
+    with pytest.raises(ValueError, match="same place"):
+        markers.stamp(Spec(str(tmp_path / "mount2")))
+    markers.close()
+    assert not list((tmp_path / "data").iterdir())
+
+
+def test_a_file_server_away_for_a_moment_is_waited_for(tmp_path: Path,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    spec, waits = Markers().stamp(Spec(str(tmp_path))), []
+    answers: list[Any] = [OSError(70, "Stale file handle"), True]
+
+    def look(_: Spec) -> bool:
+        if isinstance(answer := answers.pop(0), OSError):
+            raise answer
+        return answer
+
+    monkeypatch.setattr("rayferry.roots.sees", look)
+    monkeypatch.setattr("rayferry.roots.time.sleep", waits.append)
+    confirm(spec)
+    assert waits == [1.0]
+    answers[:] = [OSError(70, "Stale file handle")] * 4
+    with pytest.raises(RootLost, match="Stale"):
+        confirm(spec)

@@ -3,7 +3,7 @@ files they wrote, loaded into the plan as its size queues run low."""
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from itertools import zip_longest
 from typing import Any
 
@@ -28,10 +28,14 @@ RELIST = 3  # times a range is listed again after its node was lost
 
 class Listing:
     def __init__(self, src: Spec, dst: Spec, cfg: ScanConfig, plan: Plan,
-                 ledger: Ledger) -> None:
+                 ledger: Ledger,
+                 lost: Callable[[cluster.Node, RayError], bool] = lambda node, exc: False,
+                 ) -> None:
         self.src, self.dst, self.cfg, self.plan, self.ledger = src, dst, cfg, plan, ledger
         self.todo: list[Work] = []
         self.running: dict[Any, tuple[Any, Work]] = {}  # info ref -> (table ref, range)
+        self.on: dict[Any, cluster.Node] = {}  # info ref -> the node it is listed on
+        self.node_lost = lost  # told of each failure; True if the node is to blame
         self.lost: dict[int, int] = {}  # id(work): times its scan was lost with a node
         self.early: set[Work] = set()  # listed on any node, before preflight
         self.shards: list[tuple[Any, list[tuple[int, int]]]] = []
@@ -55,7 +59,7 @@ class Listing:
                 max_retries=3, retry_exceptions=True,
             ).remote(self.src, self.dst, work, self.cfg)  # num_returns=2: two refs
             table, info = refs
-            self.running[info] = (table, work)
+            self.running[info], self.on[info] = (table, work), node
         if not load or not self.shards:
             return
         queues = self.plan.queues
@@ -83,10 +87,12 @@ class Listing:
     def done(self, info_ref: Any) -> str:
         """Take a finished listing into the plan. Returns why the run must stop, or ""."""
         table, work = self.running.pop(info_ref)
+        node = self.on.pop(info_ref, None)
         try:
             info: ScanInfo = ray.get(info_ref)
         except RayError as exc:  # its node or worker was lost, or it ran early: list again
-            if isinstance(exc, RayTaskError) and work not in self.early:  # failed after retries
+            blamed = node is not None and self.node_lost(node, exc)
+            if isinstance(exc, RayTaskError) and not blamed and work not in self.early:
                 return f"listing failed ({work}): {exc}"[:2000]
             self.lost[id(work)] = lost = self.lost.get(id(work), 0) + 1
             if lost > RELIST:

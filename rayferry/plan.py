@@ -18,6 +18,7 @@ from rayferry.state import State
 
 log = logging.getLogger("rayferry")
 MAX_TRIES = 3
+MAX_LOSSES = 10  # the same for tries that ended with their node, which say little of the file
 COPY_WHOLE = GiB  # server-side copies above this use ranged part copies when the store can
 _WHOLE = (OpKind.FILE, OpKind.COPY, OpKind.RENAME, OpKind.STREAM)
 
@@ -31,7 +32,7 @@ class Plan:
         self.waiting: list[tuple[int, str, FileMeta]] = []  # large files not yet started
         self.streams: deque[Op] = deque()
         self.deletes: list[str] = []
-        self.tries: dict[str, int] = {}
+        self.tries: dict[tuple[str, int, bool], int] = {}  # by path, part, and whether lost
         self.delete_tries: dict[tuple[str, ...], int] = {}
 
     def empty(self) -> bool:
@@ -97,9 +98,9 @@ class Plan:
 
     # -- outcomes ----------------------------------------------------------------------------
 
-    def unit_failed(self, ops: list[Op], detail: str) -> None:
+    def unit_failed(self, ops: list[Op], detail: str, lost: bool = False) -> None:
         for i, op in enumerate(ops):
-            self.outcome(op, OpResult(i, Outcome.RETRY, detail))
+            self.outcome(op, OpResult(i, Outcome.LOST if lost else Outcome.RETRY, detail))
 
     def outcome(self, op: Op, r: OpResult) -> None:
         if op.kind is OpKind.DELETE:
@@ -125,8 +126,8 @@ class Plan:
                 self.deletes.append(f.rel)
         elif o is Outcome.CHANGED:
             self._refresh(f)
-        elif o in (Outcome.RETRY, Outcome.FATAL):
-            if self._again(f, r.detail):
+        elif o in (Outcome.RETRY, Outcome.FATAL, Outcome.LOST):
+            if self._again(f, r.detail, lost=o is Outcome.LOST):
                 (self.streams.appendleft(op) if op.kind is OpKind.STREAM
                  else self.queues.push(op, front=True))
         else:
@@ -160,8 +161,8 @@ class Plan:
                 self.state.part_done(f.rel, op.part, r.etag or "", r.crc32c)
                 self.ledger.moved(op.end - op.start)
                 self._after_part(large)
-        elif o in (Outcome.RETRY, Outcome.FATAL):
-            if not self._again(f, r.detail, op.part):
+        elif o in (Outcome.RETRY, Outcome.FATAL, Outcome.LOST):
+            if not self._again(f, r.detail, op.part, o is Outcome.LOST):
                 self._drop(large, "", r.detail)  # _again has recorded the failure
             elif kind in (OpKind.PART, OpKind.COPY_PART):
                 large.redo.append(op.part)
@@ -204,11 +205,11 @@ class Plan:
         if outcome:
             self.ledger.settled(large.meta, outcome, detail)
 
-    def _again(self, f: FileMeta, detail: str, part: int = 0) -> bool:
-        """Count one more try for this file (or part); False, and recorded, after MAX_TRIES."""
-        key = f"{f.rel}#{part}" if part else f.rel
+    def _again(self, f: FileMeta, detail: str, part: int = 0, lost: bool = False) -> bool:
+        """Count one more try for this file (or part); False, and recorded, after the last."""
+        key = (f.rel, part, lost)
         tries = self.tries[key] = self.tries.get(key, 0) + 1
-        if tries <= MAX_TRIES:
+        if tries <= (MAX_LOSSES if lost else MAX_TRIES):
             return True
         self.ledger.settled(f, "failed", detail)
         return False
@@ -234,7 +235,8 @@ class Plan:
             self.ledger.counts["deleted"] += len(op.rels) - len(failed)
             for rel in failed:
                 self.ledger.record(rel, "delete-failed", r.detail)
-        elif r.outcome is Outcome.RETRY and self.delete_tries.get(op.rels, 0) < MAX_TRIES:
+        elif r.outcome in (Outcome.RETRY, Outcome.LOST) and (
+                self.delete_tries.get(op.rels, 0) < MAX_TRIES):
             self.delete_tries[op.rels] = self.delete_tries.get(op.rels, 0) + 1
             self.queues.meta.append(op)
         else:

@@ -11,7 +11,7 @@ from rayferry.backends.base import GiB, MiB
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome, Spec
 from rayferry.pack import Route
-from rayferry.plan import MAX_TRIES, Plan
+from rayferry.plan import MAX_LOSSES, MAX_TRIES, Plan
 from rayferry.state import State
 from tests.unit.test_pack import S3
 
@@ -51,6 +51,20 @@ def test_small_file_done_schedules_its_delete(setup: Setup) -> None:
     plan.outcome(op, OpResult(0, Outcome.DONE))
     assert ledger.done_files == 1 and ledger.done_bytes == 10
     assert plan.deletes == ["a"]
+
+
+def test_losing_nodes_does_not_use_up_a_files_tries(setup: Setup) -> None:
+    """Tasks may run only on their node, so on a dying one they fail at once: three quick
+    losses said nothing about the file, and failed it."""
+    plan, ledger, _, _ = setup
+    plan.add([FileMeta("a", 10)])
+    for _ in range(MAX_LOSSES):
+        [op] = plan.queues.take(0, 1)
+        plan.unit_failed([op], "node died", lost=True)
+    assert ledger.counts["failed"] == 0
+    [op] = plan.queues.take(0, 1)
+    plan.unit_failed([op], "node died", lost=True)
+    assert ledger.counts["failed"] == 1 and plan.empty()
 
 
 def test_retries_then_gives_up(setup: Setup) -> None:

@@ -16,7 +16,14 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import ray
-from ray.exceptions import OutOfMemoryError, RayError, TaskCancelledError
+from ray.exceptions import (
+    LocalRayletDiedError,
+    NodeDiedError,
+    OutOfMemoryError,
+    RayError,
+    TaskCancelledError,
+    TaskUnschedulableError,
+)
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from rayferry import cluster
@@ -49,6 +56,7 @@ from rayferry.pack import (
 )
 from rayferry.plan import Plan
 from rayferry.probe import Preflight
+from rayferry.roots import RootLost
 from rayferry.scan import ScanConfig, Work
 from rayferry.state import State
 from rayferry.worker import run_unit
@@ -76,12 +84,11 @@ class Flight:
 class Dispatcher:
     def __init__(self, src: Backend, dst: Backend, route: Route, cfg: ScanConfig, state: State,
                  model: Model, verify: bool, move: bool, max_bps: float | None,
-                 markers: cluster.Markers,
                  progress: Callable[[dict[str, Any]], None] | None = None,
                  max_cpus: float | None = None) -> None:
         self.max_cpus = max_cpus
         self.src, self.dst, self.route, self.cfg, self.state = src, dst, route, cfg, state
-        self.model, self.verify, self.progress, self.markers = model, verify, progress, markers
+        self.model, self.verify, self.progress = model, verify, progress
         self.ledger = Ledger(state)
         self.plan = Plan(route, src, state, self.ledger, move, verify)
         self.nodes: dict[str, cluster.Node] = {}
@@ -93,7 +100,7 @@ class Dispatcher:
         self.throttled: set[tuple[str, str]] = set()
         self.cut_at: dict[str, float] = {}  # endpoint estimate -> when it last went down
         self.blocked: set[str] = set()  # endpoint estimates that held work back this tick
-        self.listing = Listing(src.spec, dst.spec, cfg, self.plan, self.ledger)
+        self.listing = Listing(src.spec, dst.spec, cfg, self.plan, self.ledger, self.lost)
         self.joining: dict[Any, tuple[cluster.NodeInfo, Any]] = {}
         self.rejected: dict[str, float] = {}  # node id -> when to check it again
         self.uid = self.rotation = 0
@@ -113,18 +120,31 @@ class Dispatcher:
 
     def add_nodes(self, found: dict[str, tuple[cluster.NodeInfo, Any, Preflight]]) -> list[str]:
         problems = []
-        marked = [self.markers.written_for(store.spec) for store in (self.src, self.dst)]
         for node_id, (info, probe, pf) in found.items():
             for note in pf.notes:
                 log.warning("node %s: %s", info.ip, note)
-            why = cluster.usable(pf, *marked)
-            if why:
-                problems.append(f"node {info.ip}: {why}")
+            if not pf.ok:
+                problems.append(f"node {info.ip}: {'; '.join(pf.errors)}")
                 self.rejected[node_id] = time.monotonic() + RECHECK
                 ray.kill(probe)
             else:
                 self.nodes[node_id] = cluster.new_node(info, probe, pf)
         return problems
+
+    def lost(self, node: cluster.Node, exc: RayError) -> bool:
+        """Whether a task failed because of its node, which then gets no more work. At once:
+        tasks may run only on their node, so on a dead one they all fail immediately."""
+        if isinstance(exc, RootLost):
+            if self.nodes.pop(node.id, None):
+                log.warning("node %s %s: no more work for it", node.id[:8],
+                            getattr(exc, "cause", exc))
+                self.rejected[node.id] = time.monotonic() + RECHECK
+                ray.kill(node.probe)
+            return True
+        if isinstance(exc, (NodeDiedError, TaskUnschedulableError, LocalRayletDiedError)):
+            node.alive = False
+            return True
+        return False
 
     # -- choosing and sending units ----------------------------------------------------------
 
@@ -223,9 +243,11 @@ class Dispatcher:
 
     def _launch(self, flight: Flight, node: cluster.Node) -> None:
         unit = flight.unit
+        # On this node or not at all: no other is known to see the same directories. And no
+        # retries by Ray, which would repeat one that ran out of memory there for ever.
         ref = run_unit.options(
-            num_cpus=unit.num_cpus, memory=unit.memory, max_retries=2, retry_exceptions=False,
-            scheduling_strategy=NodeAffinitySchedulingStrategy(node.id, soft=True),
+            num_cpus=unit.num_cpus, memory=unit.memory, max_retries=0,
+            scheduling_strategy=NodeAffinitySchedulingStrategy(node.id, soft=False),
         ).remote(unit)
         flight.refs[ref] = node
         self.flights[ref] = flight
@@ -286,10 +308,13 @@ class Dispatcher:
         except TaskCancelledError:
             return
         except RayError as exc:
-            node.oom |= isinstance(exc, OutOfMemoryError)
+            oom = isinstance(exc, OutOfMemoryError)
+            node.oom |= oom
+            lost = self.lost(node, exc) or oom
             if not flight.done and not flight.refs:  # no twin left to finish it
                 flight.done = True
-                self.plan.unit_failed(flight.unit.ops, f"{type(exc).__name__}: {exc}"[:1000])
+                self.plan.unit_failed(flight.unit.ops, f"{type(exc).__name__}: {exc}"[:1000],
+                                      lost)
             return
         if flight.done:
             return
@@ -438,13 +463,13 @@ class Dispatcher:
         """Notice nodes that died or joined; check new ones before giving them work."""
         alive = cluster.alive_nodes()
         for node in self.nodes.values():
-            node.alive = node.id in alive
+            node.alive &= node.id in alive  # Ray never brings a dead node back under its id
         known = set(self.nodes) | {info.id for info, _ in self.joining.values()}
         now = time.monotonic()
         for node_id, info in alive.items():
             if node_id not in known and self.rejected.get(node_id, 0.0) <= now:
                 probe = cluster.start_probe(node_id)
-                ref = probe.preflight.remote(self.src.spec, self.dst.spec, True, self.markers.name)
+                ref = probe.preflight.remote(self.src.spec, self.dst.spec)
                 self.joining[ref] = (info, probe)
         ready = ray.wait(list(self.joining), num_returns=len(self.joining), timeout=0)[0] if (
             self.joining) else []
