@@ -30,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
-      - run: uv venv --python 3.12 && uv pip install -e ".[s3]" "ray[default]"
+      - run: uv venv --seed --python 3.12 && uv pip install -e ".[s3]" "ray[default]"  # jobs need pip
       - name: Scripts
         run: |
           .venv/bin/python examples/quickstart.py

@@ -16,7 +16,8 @@ ray job submit --address http://HEAD_NODE:8265 \
 ```
 
 The job installs everything on the workers too. [`examples/ray_job.sh`](../examples/ray_job.sh)
-wraps this command.
+wraps this command. The cluster's Python needs `pip` for this, which `uv venv` leaves out unless you
+add `--seed`.
 
 ## Each node is checked first
 
