@@ -1,8 +1,11 @@
 """Run state and the run's record, written to the state directory."""
 
 from pathlib import Path
+from typing import Any
 
+import pyarrow.fs as pafs
 import pyarrow.parquet as pq
+import pytest
 
 from rayferry.ledger import Ledger
 from rayferry.state import State
@@ -38,3 +41,38 @@ def test_a_run_without_failures_removes_an_earlier_runs_list(tmp_path: Path) -> 
     state.write_table("failures.parquet", [])
     assert not (tmp_path / "state" / "failures.parquet").exists()
     state.write_table("failures.parquet", [])  # and none to remove is fine
+
+
+def test_an_unreadable_state_directory_is_not_a_first_run(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A store that failed once while run.json was read made the run start afresh, and the
+    interrupted run's open uploads were forgotten."""
+    where = str(tmp_path / "state")
+    State(where, "s3://a", "s3://b", {}).upload_opened("big", "u1", 10, None, ())
+
+    class Unreachable(pafs.LocalFileSystem):
+        def open_input_stream(self, *args: Any, **kwargs: Any) -> Any:
+            raise OSError("AWS Error SLOW_DOWN")
+
+    monkeypatch.setattr(pafs, "LocalFileSystem", Unreachable)
+    with pytest.raises(OSError, match="SLOW_DOWN"):
+        State(where, "s3://a", "s3://b", {})
+
+
+def test_a_failed_record_of_open_uploads_is_written_by_the_next_flush(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """One S3 error while the upload list was saved stopped the whole run."""
+    state = State(str(tmp_path / "state"), "s3://a", "s3://b", {})
+    state.upload_opened("big", "u1", 10, None, ())
+    write = state.write_json
+
+    def fail(name: str, data: Any) -> None:
+        raise OSError("AWS Error SLOW_DOWN")
+
+    monkeypatch.setattr(state, "write_json", fail)
+    state.flush(100.0)
+    monkeypatch.setattr(state, "write_json", write)
+    state.flush(101.0)  # too soon to try again
+    assert state.read_json("uploads.json") is None
+    state.flush(105.0)
+    assert state.read_json("uploads.json")["big"]["upload_id"] == "u1"

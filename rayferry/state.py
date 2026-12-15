@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import time
 from typing import Any
@@ -16,6 +17,7 @@ import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 
+log = logging.getLogger("rayferry")
 CLOCK_SLACK = 5.0  # seconds; destination timestamps come from the store's clock
 
 
@@ -55,10 +57,12 @@ class State:
         return f"{self.root}/{name}"
 
     def read_json(self, name: str) -> Any:
+        """The file's content, or None if it is missing or not JSON. Any other error is raised:
+        taking an unreachable store for a first run would abandon the open uploads."""
         try:
             with self.fs.open_input_stream(self._path(name)) as f:
                 return json.loads(f.read())
-        except (FileNotFoundError, OSError, ValueError):
+        except (FileNotFoundError, ValueError):
             return None
 
     def write_json(self, name: str, data: Any) -> None:
@@ -103,8 +107,12 @@ class State:
 
     def flush(self, now: float, every: float = 5.0) -> None:
         if self._dirty and now - self._flushed >= every:
-            self.write_json("uploads.json", self.uploads)
-            self._dirty, self._flushed = False, now
+            self._flushed = now
+            try:
+                self.write_json("uploads.json", self.uploads)
+                self._dirty = False
+            except OSError as exc:  # not worth stopping a run for: the next flush tries again
+                log.warning("could not record the open uploads: %s", exc)
 
     def finish(self, summary: dict[str, Any], complete: bool) -> None:
         self.write_json("uploads.json", self.uploads)

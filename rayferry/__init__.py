@@ -119,10 +119,11 @@ def transfer(
     state = State(state_dir or default_dir(roots.src, roots.dst), roots.src, roots.dst,
                   {"overwrite": overwrite, "verify": verify, "move": move})
     model = Model()
-    for path in (os.path.join(state.root, "profile.json"), profile):
-        if path and os.path.exists(path):
-            with open(path) as f:
-                model.load_json(json.load(f))
+    if learned := state.read_json("profile.json"):
+        model.load_json(learned)
+    if profile and os.path.exists(profile):
+        with open(profile) as f:
+            model.load_json(json.load(f))
     route = make_route(source, target, move, server_side != "never")
     dst_posix = "://" not in roots.dst or roots.dst.startswith("file://")
     key_prefix = roots.dst if dst_posix else roots.dst.split("://", 1)[1].partition("/")[2]
