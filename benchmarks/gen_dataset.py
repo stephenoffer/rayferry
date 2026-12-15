@@ -26,6 +26,7 @@ import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import ray
+from botocore.exceptions import ClientError
 
 KiB, MiB, GiB = 1 << 10, 1 << 20, 1 << 30
 BLOCK = 64 * MiB
@@ -95,18 +96,24 @@ def filesystem(uri: str) -> tuple[pafs.FileSystem, str]:
 
 
 def abort_leftovers(fs: pafs.FileSystem, uri: str) -> None:
-    """Uploads a killed run left open are invisible but billed: abort those under uri."""
+    """Uploads a killed run left open are invisible but billed: abort those under uri, where
+    the role may list them (one test cloud's may not; the data does not depend on it)."""
     if not isinstance(fs, pafs.S3FileSystem):
         return
     bucket, _, prefix = uri.removeprefix("s3://").partition("/")
     s3 = boto3.client("s3", region_name=fs.region)
     aborted = 0
-    for page in s3.get_paginator("list_multipart_uploads").paginate(Bucket=bucket,
-                                                                     Prefix=prefix + "/"):
-        for upload in page.get("Uploads", []):
-            s3.abort_multipart_upload(Bucket=bucket, Key=upload["Key"],
-                                      UploadId=upload["UploadId"])
-            aborted += 1
+    try:
+        for page in s3.get_paginator("list_multipart_uploads").paginate(Bucket=bucket,
+                                                                         Prefix=prefix + "/"):
+            for upload in page.get("Uploads", []):
+                s3.abort_multipart_upload(Bucket=bucket, Key=upload["Key"],
+                                          UploadId=upload["UploadId"])
+                aborted += 1
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "AccessDenied":
+            raise
+        print(f"cannot list open uploads under {uri}: {exc}"[:300], flush=True)
     print(f"aborted {aborted} open uploads left by an earlier run", flush=True)
 
 
