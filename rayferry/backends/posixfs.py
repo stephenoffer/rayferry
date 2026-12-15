@@ -444,9 +444,10 @@ class Posix:
             raise SourceChanged(rel)
         taken = self._tmp(path, uuid.uuid4().hex[:12])
         os.rename(path, taken)
-        if _version(os.stat(taken)) == version:
-            os.unlink(taken)
-            return
+        with contextlib.suppress(FileNotFoundError):  # a link to nothing, so not our file
+            if _version(os.stat(taken)) == version:
+                os.unlink(taken)
+                return
         try:
             self._publish(taken, path, no_clobber=True)
         except FileExistsError:  # and yet another took its place: keep both

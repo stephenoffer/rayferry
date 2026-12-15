@@ -51,6 +51,21 @@ def test_a_file_replaced_in_the_last_instant_goes_back(disk: Any,
     assert path.read_text() == "new" and names(path.parent) == ["f"]
 
 
+def test_a_link_to_nothing_put_there_in_that_instant_goes_back(
+        disk: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    posix, path, version = disk
+    rename = os.rename
+
+    def race(a: str, b: str) -> None:
+        path.unlink()
+        path.symlink_to("nowhere")
+        rename(a, b)
+
+    monkeypatch.setattr(os, "rename", race)
+    assert posix.delete({"f": version}) == {"f": CHANGED}
+    assert os.readlink(path) == "nowhere" and names(path.parent) == ["f"]
+
+
 def test_two_replacements_in_that_instant_are_both_kept(disk: Any,
                                                         monkeypatch: pytest.MonkeyPatch) -> None:
     posix, path, version = disk
