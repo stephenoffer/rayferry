@@ -1,0 +1,197 @@
+"""Any other fsspec protocol (HDFS, SFTP, SMB, HTTP, ...): whole-file and streamed writes only."""
+
+from __future__ import annotations
+
+import os
+import posixpath
+import uuid
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Any
+
+import fsspec
+
+from rayferry.backends.base import (
+    Attrs,
+    Caps,
+    SourceChanged,
+    classify_os,
+    delete_each,
+    split_uri,
+)
+from rayferry.meta import Classified, FileMeta, Kind, Spec, type_key
+
+_NOT_FORWARDED = {"symlinks"}
+
+
+def _mtime(info: dict[str, Any]) -> float:
+    for key in ("mtime", "LastModified", "last_modified", "updated", "modified", "created"):
+        value = info.get(key)
+        if isinstance(value, datetime):
+            return value.timestamp()
+        if isinstance(value, (int, float)):
+            return float(value)
+        if isinstance(value, str):
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+            except ValueError:
+                continue
+    return 0.0
+
+
+class _Writer:
+    """Streams into a temp name, then moves it into place."""
+
+    def __init__(self, backend: Fsspec, rel: str) -> None:
+        self.backend, self.final = backend, backend.path(rel)
+        self.tmp = backend.tmp(self.final)
+        self.handle = backend.fs.open(self.tmp, "wb")
+
+    def write(self, data: bytes) -> None:
+        self.handle.write(data)
+
+    def commit(self, no_clobber: bool) -> None:
+        self.handle.close()
+        self.backend.place(self.tmp, self.final, no_clobber)
+
+    def abort(self) -> None:
+        self.handle.close()
+        if self.backend.fs.exists(self.tmp):
+            self.backend.fs.rm(self.tmp)
+
+
+class Fsspec:
+    def __init__(self, spec: Spec) -> None:
+        scheme, netloc, _ = split_uri(spec.uri)
+        kwargs: dict[str, Any] = {}
+        for key, value in spec.options:
+            if key.endswith("_env"):  # secrets come from the worker's environment
+                kwargs[key[:-4]] = os.environ.get(value, "")
+            elif key not in _NOT_FORWARDED:
+                kwargs[key] = value
+        self.spec = spec
+        self.fs, root = fsspec.core.url_to_fs(spec.uri, **kwargs)
+        self.root = root.rstrip("/")
+        self.endpoint = f"{scheme}://{netloc}"
+        self.network = True
+        self.caps = Caps(
+            multipart=False, min_part=1, max_part=1 << 62, max_parts=1, max_object=1 << 62,
+            seekable=False, conditional=False, native_crc=False, key_limit=4095, delete_batch=1000,
+        )
+
+    def path(self, rel: str) -> str:
+        return f"{self.root}/{rel}" if rel else self.root
+
+    def tmp(self, final: str) -> str:
+        head, tail = posixpath.split(final)
+        return f"{head}/.{tail}.rayferry-{uuid.uuid4().hex[:12]}.tmp"
+
+    def place(self, tmp: str, final: str, no_clobber: bool) -> None:
+        if no_clobber and self.fs.exists(final):  # best effort: fsspec has no conditional write
+            self.fs.rm(tmp)
+            raise FileExistsError(final)
+        self.fs.mv(tmp, final)
+
+    def _meta(self, rel: str, info: dict[str, Any]) -> FileMeta:
+        modified = _mtime(info)
+        return FileMeta(rel=rel, size=int(info.get("size") or 0), mtime=modified,
+                        changed=modified, type_key=type_key(rel, info.get("ContentType")),
+                        special="" if info.get("type") == "file" else str(info.get("type")))
+
+    def stat_root(self) -> str:
+        if self.fs.isfile(self.root):
+            return "file"
+        return "dir" if self.fs.isdir(self.root) else "missing"
+
+    def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
+        try:
+            entries = self.fs.ls(self.path(rel_dir), detail=True)
+        except FileNotFoundError:
+            return [], []
+        files: list[FileMeta] = []
+        dirs: list[str] = []
+        for info in entries:
+            rel = info["name"].rstrip("/")[len(self.root):].lstrip("/")
+            if not rel or rel == rel_dir:
+                continue
+            if info.get("type") == "directory":
+                dirs.append(rel)
+            else:
+                files.append(self._meta(rel, info))
+        return files, dirs
+
+    def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
+        raise NotImplementedError("fsspec listings are walked, not ranged")
+
+    def head(self, rel: str) -> FileMeta | None:
+        try:
+            return self._meta(rel, self.fs.info(self.path(rel)))
+        except FileNotFoundError:
+            return None
+
+    def read(
+        self, rel: str, start: int, end: int | None, version: str | None,
+    ) -> tuple[bytes, dict[str, str]]:
+        data = self.fs.cat_file(self.path(rel), start=start or None, end=end)
+        if end is not None and len(data) != end - start:
+            raise SourceChanged(f"{rel}: expected {end - start} bytes, got {len(data)}")
+        return data, {}
+
+    def write(
+        self, rel: str, data: bytes, attrs: Attrs, meta: FileMeta, no_clobber: bool,
+        crc: int | None,
+    ) -> None:
+        final = self.path(rel)
+        tmp = self.tmp(final)
+        self.fs.pipe_file(tmp, data)
+        self.place(tmp, final, no_clobber)
+
+    def open_write(self, rel: str, attrs: Attrs, meta: FileMeta) -> _Writer:
+        return _Writer(self, rel)
+
+    def mkdir(self, rel_dir: str) -> None:
+        self.fs.makedirs(self.path(rel_dir), exist_ok=True)
+
+    def flush(self) -> None:
+        return None
+
+    def mpu_start(self, rel: str, attrs: Attrs, meta: FileMeta, crc: bool) -> str:
+        raise NotImplementedError
+
+    def mpu_part(
+        self, rel: str, upload_id: str, number: int, offset: int, data: bytes, crc: int | None,
+    ) -> str:
+        raise NotImplementedError
+
+    def mpu_complete(
+        self, rel: str, upload_id: str, parts: Sequence[tuple[int, str, int, int | None]],
+        attrs: Attrs, meta: FileMeta, crc: int | None, no_clobber: bool,
+    ) -> None:
+        raise NotImplementedError
+
+    def mpu_abort(self, rel: str, upload_id: str) -> None:
+        raise NotImplementedError
+
+    def can_copy_from(self, src: object) -> bool:
+        return False
+
+    def copy(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
+        raise NotImplementedError
+
+    def copy_part(
+        self, src: object, rel: str, upload_id: str, number: int, start: int, end: int,
+        version: str | None,
+    ) -> str:
+        raise NotImplementedError
+
+    def rename_from(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
+        raise NotImplementedError
+
+    def delete(self, rels: Sequence[str]) -> list[str]:
+        return delete_each(self, rels, lambda rel: self.fs.rm(self.path(rel)))
+
+    def classify(self, exc: BaseException) -> Classified:
+        name = type(exc).__name__
+        if not isinstance(exc, OSError) and ("Timeout" in name or "Connection" in name):
+            return Classified(Kind.TRANSIENT)  # e.g. paramiko/SSH and HTTP client errors
+        return classify_os(exc)

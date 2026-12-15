@@ -1,0 +1,103 @@
+"""Accounting: what was planned and done, what failed and why, the timeline and the summary."""
+
+from __future__ import annotations
+
+from collections import deque
+from typing import Any
+
+from rayferry.meta import FileMeta
+from rayferry.scan import ScanInfo
+from rayferry.state import State
+
+OP_BYTES = 256 * 1024  # a file's fixed cost, in bytes, when weighing work left
+
+
+class Ledger:
+    def __init__(self, state: State) -> None:
+        self.state = state
+        self.planned_files = self.planned_bytes = 0
+        self.done_files = self.done_bytes = 0
+        self.counts: dict[str, int] = {"same": 0, "skipped": 0, "vanished": 0, "failed": 0,
+                                       "special": 0, "listed": 0, "deleted": 0}
+        self.failures: list[dict[str, Any]] = []
+        self.rows: list[dict[str, Any]] = []
+        self.rate_window: deque[tuple[float, int]] = deque(maxlen=11)
+        self.units: dict[str, tuple[int, float, float, float]] = {}
+
+    def planned(self, f: FileMeta, sign: int = 1) -> None:
+        self.planned_files += sign
+        self.planned_bytes += sign * f.size
+
+    def scanned(self, info: ScanInfo) -> None:
+        self.planned_files += sum(c for c, _ in info.hist) + len(info.large)
+        self.planned_bytes += sum(b for _, b in info.hist) + sum(f.size for f in info.large)
+        self.counts["listed"] += info.listed
+        self.counts["same"] += info.same
+        for rel, why in info.special:
+            self.record(rel, "special", why)
+
+    def unit_done(self, queue: str, predicted: float, task: float, wall: float) -> None:
+        """Per queue: units, and seconds they were predicted to take, ran, and held their
+        resources from dispatch to result (Ray's queueing and transfers included)."""
+        n, p, t, w = self.units.get(queue, (0, 0.0, 0.0, 0.0))
+        self.units[queue] = (n + 1, p + predicted, t + task, w + wall)
+
+    def moved(self, nbytes: int) -> None:
+        self.done_bytes += nbytes
+
+    def finished(self, f: FileMeta) -> None:
+        self.done_files += 1
+
+    def record(self, rel: str, outcome: str, detail: str = "") -> None:
+        key = outcome if outcome in self.counts else "failed"
+        self.counts[key] += 1
+        if outcome != "skipped":
+            self.failures.append({"rel": rel, "outcome": outcome, "detail": detail[:1000]})
+
+    def settled(self, f: FileMeta, outcome: str, detail: str = "") -> None:
+        """A planned file that ended without being copied."""
+        self.planned(f, -1)
+        self.record(f.rel, outcome, detail)
+
+    def remaining_fraction(self) -> float:
+        total = self.planned_bytes + OP_BYTES * self.planned_files
+        done = self.done_bytes + OP_BYTES * self.done_files
+        return 1.0 if total <= 0 else max(0.0, 1.0 - done / total)
+
+    def timeline(self, t: float, nodes: dict[str, Any], endpoints: dict[str, Any],
+                 used: dict[str, float], users: dict[str, int]) -> None:
+        """One row per node and per endpoint estimate: what it holds, uses and has learned."""
+        for n in nodes.values():
+            self.rows.append({
+                "t": round(t, 2), "node": n.id[:12], "alive": n.alive, "running": n.running,
+                "num_cpus": n.held, "limit": n.limit,
+                **{f"use_{k}": v for k, v in n.rates.items()},
+                **{f"cap_{k}": r.cap for k, r in n.res.items()},
+                "sig_short": n.sig.short, "sig_low": min(n.sig.lows, default=1.0),
+            })
+        for key, r in endpoints.items():
+            self.rows.append({"t": round(t, 2), "node": "", "endpoint": key, "cap": r.cap,
+                              "used": used.get(key, 0.0), "units": users.get(key, 0)})
+
+    def progress(self, t: float) -> dict[str, Any]:
+        self.rate_window.append((t, self.done_bytes))
+        t0, b0 = self.rate_window[0]
+        rate = (self.done_bytes - b0) / (t - t0) if t > t0 else 0.0
+        return {"t": round(t, 1), "files": self.done_files, "files_planned": self.planned_files,
+                "bytes": self.done_bytes, "bytes_planned": self.planned_bytes,
+                "bytes_per_s": rate, **self.counts}
+
+    def summary(self, t: float, **extra: Any) -> dict[str, Any]:
+        return {"seconds": round(t, 2), "files": self.done_files, "bytes": self.done_bytes,
+                "bytes_per_s": self.done_bytes / t if t > 0 else 0.0,
+                "files_planned": self.planned_files, "bytes_planned": self.planned_bytes,
+                **self.counts, **extra,
+                "units": {q: {"n": n, "predicted_s": round(p), "task_s": round(t),
+                              "wall_s": round(w)} for q, (n, p, t, w) in self.units.items()},
+                # The rest are in failures.parquet in the state directory.
+                "first_problems": [f"{f['outcome']}: {f['rel']}: {f['detail'][:200]}"
+                                   for f in self.failures[:10]]}
+
+    def save(self) -> None:
+        self.state.write_table("failures.parquet", self.failures)
+        self.state.write_table("timeline.parquet", self.rows)

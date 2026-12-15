@@ -1,0 +1,499 @@
+"""The driver loop: place units on nodes, learn from results, and adapt every capacity estimate.
+
+Each second every capacity estimate takes one control step; each finished unit updates the
+cost model; each node with room gets the candidate unit whose demand best fits what that node
+and the endpoints have left.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import os
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import ray
+from ray.exceptions import OutOfMemoryError, RayError, TaskCancelledError
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+from rayferry import cluster
+from rayferry.backends.base import Backend
+from rayferry.control import Resource, Signal, step
+from rayferry.ledger import Ledger
+from rayferry.listing import Listing
+from rayferry.meta import OpKind, Outcome, StatKey, Unit, UnitResult
+from rayferry.model import Model
+from rayferry.pack import (
+    LIMITS,
+    META,
+    NODE_DIMS,
+    QUEUE_NAMES,
+    RANGE,
+    Candidate,
+    Route,
+    alignment,
+    byte_dims,
+    candidate,
+    cost_of,
+    files_candidate,
+    meta_candidate,
+    num_cpus,
+    range_candidate,
+    take_files,
+    take_meta,
+    take_parts,
+    tightest,
+)
+from rayferry.plan import Plan
+from rayferry.probe import Preflight
+from rayferry.scan import ScanConfig, Work
+from rayferry.state import State
+from rayferry.worker import run_unit
+
+log = logging.getLogger("rayferry")
+TARGET = 5.0  # seconds per unit; shrinks to 0.5 s over the last 10% of the work
+OPS_PRIORS = {"s3": (2750.0, 1750.0), "gs": (2500.0, 500.0), "az": (10_000.0, 10_000.0)}
+NO_NODES_GRACE = 300.0
+RECHECK = 300.0  # a node that failed preflight is checked again after this long
+# Benchmark baselines only: "adapt" fixes num_cpus at 1 and every estimate at its prior;
+# "pack" drains the queues in size order instead of mixing them.
+ABLATE = frozenset(filter(None, os.environ.get("RAYFERRY_ABLATE", "").split(",")))
+
+
+@dataclass
+class Flight:
+    unit: Unit
+    cand: Candidate
+    sent: float
+    scale: float = 1.0  # the queue's unit scale it was sized with
+    refs: dict[Any, cluster.Node] = field(default_factory=dict)
+    done: bool = False
+
+
+class Dispatcher:
+    def __init__(self, src: Backend, dst: Backend, route: Route, cfg: ScanConfig, state: State,
+                 model: Model, verify: bool, move: bool, max_bps: float | None,
+                 markers: cluster.Markers,
+                 progress: Callable[[dict[str, Any]], None] | None = None,
+                 max_cpus: float | None = None) -> None:
+        self.max_cpus = max_cpus
+        self.src, self.dst, self.route, self.cfg, self.state = src, dst, route, cfg, state
+        self.model, self.verify, self.progress, self.markers = model, verify, progress, markers
+        self.ledger = Ledger(state)
+        self.plan = Plan(route, src, state, self.ledger, move, verify)
+        self.nodes: dict[str, cluster.Node] = {}
+        self.flights: dict[Any, Flight] = {}
+        self.ep_res: dict[str, Resource] = {}
+        self.ep_used: dict[str, float] = {}
+        self.ep_users: dict[str, int] = {}
+        self.ep_sig: dict[tuple[str, str], Signal] = {}
+        self.throttled: set[tuple[str, str]] = set()
+        self.cut_at: dict[str, float] = {}  # endpoint estimate -> when it last went down
+        self.blocked: set[str] = set()  # endpoint estimates that held work back this tick
+        self.listing = Listing(src.spec, dst.spec, cfg, self.plan, self.ledger)
+        self.joining: dict[Any, tuple[cluster.NodeInfo, Any]] = {}
+        self.rejected: dict[str, float] = {}  # node id -> when to check it again
+        self.uid = self.rotation = 0
+        self.started = time.monotonic()
+        self.explore_until = self.next_discover = self.next_report = 0.0
+        self.idle_since = 0.0
+        self.claimed = False
+        self.stopping = ""
+        self.lost_since = 0.0
+        for ep, side in ((route.src_ep, "r"), (route.dst_ep, "w")):
+            prior = OPS_PRIORS.get(ep.split("://", 1)[0], (math.inf, math.inf))
+            self.ep_res[f"{ep}|{side}|ops"] = Resource(prior[side == "w"], floor=5.0)
+            self.ep_res[f"{ep}|{side}|bytes"] = Resource(math.inf, floor=1e6)
+            self.ep_sig[(ep, side)] = Signal()
+        if max_bps:
+            self.ep_res[f"{route.dst_ep}|w|bytes"] = Resource(max_bps, floor=1e6, ceiling=max_bps)
+
+    def add_nodes(self, found: dict[str, tuple[cluster.NodeInfo, Any, Preflight]]) -> list[str]:
+        problems = []
+        marked = [self.markers.written_for(store.spec) for store in (self.src, self.dst)]
+        for node_id, (info, probe, pf) in found.items():
+            for note in pf.notes:
+                log.warning("node %s: %s", info.ip, note)
+            why = cluster.usable(pf, *marked)
+            if why:
+                problems.append(f"node {info.ip}: {why}")
+                self.rejected[node_id] = time.monotonic() + RECHECK
+                ray.kill(probe)
+            else:
+                self.nodes[node_id] = cluster.new_node(info, probe, pf)
+        return problems
+
+    # -- choosing and sending units ----------------------------------------------------------
+
+    def _target(self) -> float:
+        if not self.explore_until or time.monotonic() < self.explore_until:
+            return 1.0  # the model is a guess until units report: keep early ones short
+        if self.listing.busy:
+            return TARGET
+        return min(TARGET, max(0.5, TARGET * self.ledger.remaining_fraction() / 0.1))
+
+    def _candidates(self, node: cluster.Node) -> list[Candidate]:
+        q, plan, route, model = self.plan.queues, self.plan, self.route, self.model
+        out = [meta_candidate(q, route, model)] if q.meta else []
+        budget, proc, target = node.mem_budget(), node.unit_cap(byte_dims(route)), self._target()
+        out += [files_candidate(q, i, route, model, target, budget, proc)
+                for i in range(len(LIMITS)) if q.count[i]]
+        cand = range_candidate(q, self._range_kind(), route, model, target, budget, proc)
+        if cand is None and plan.streams:
+            cand = candidate(RANGE, cost_of([plan.streams[0]], route, model), 1, route, model)
+        return [*out, cand] if cand else out
+
+    def _range_kind(self) -> OpKind:
+        return OpKind.COPY_PART if self.route.copy else OpKind.PART
+
+    def _work_left(self, cand: Candidate) -> float:
+        q = self.plan.queues
+        if cand.queue == RANGE:
+            return sum(lg.remaining for lg in q.open.values()) + sum(
+                -s for s, _, _ in self.plan.waiting)
+        return q.bytes[cand.queue] + q.count[cand.queue] * 256 * 1024
+
+    def _choose(self, node: cluster.Node, now: float) -> tuple[Candidate, float] | None:
+        node_caps = node.caps()
+        caps = {**node_caps, **{k: r.cap for k, r in self.ep_res.items()}}
+        used = {**node.demand, **self.ep_used}
+        scored = []
+        for cand in self._candidates(node):
+            nc = 1.0 if "adapt" in ABLATE else num_cpus(cand, node.cpu, node_caps)
+            if node.running and node.held + nc > node.limit + 1e-9:
+                node.blocked.add(tightest(cand, node_caps)[1])  # what set its num_cpus
+                continue
+            if node.running and node.mem_held + cand.memory > node.ray_mem:
+                continue
+            score = alignment(cand, caps, used)
+            if score is not None:
+                scored.append((score, cand, nc))
+            else:  # an endpoint estimate had no room left for it
+                self.blocked.update(k for k, need in cand.demand.items() if k in self.ep_res
+                                    and used.get(k, 0.0) > 0 and caps[k] - used[k] < need)
+        if not scored:
+            return None
+        if scored[0][1].queue == META:
+            return scored[0][1], scored[0][2]
+        if "pack" in ABLATE:
+            _, cand, nc = min(scored, key=lambda x: x[1].queue)
+            return cand, nc
+        if now < self.explore_until:  # see every kind of work early, so the model does too
+            self.rotation += 1
+            _, cand, nc = scored[self.rotation % len(scored)]
+            return cand, nc
+        best = max(s for s, _, _ in scored)
+        _, cand, nc = max((x for x in scored if x[0] >= 0.9 * best),
+                          key=lambda x: self._work_left(x[1]))
+        return cand, nc
+
+    def _take(self, cand: Candidate, node: cluster.Node) -> Candidate:
+        plan = self.plan
+        if cand.queue == META:
+            return take_meta(plan.queues, cand)
+        if cand.queue < RANGE:
+            return take_files(plan.queues, cand, self.route, self.model, node.mem_budget())
+        if plan.queues.largest() is None:
+            op = plan.streams.popleft()
+            real = candidate(RANGE, cost_of([op], self.route, self.model), 1, self.route,
+                             self.model)
+            real.ops = [op]
+            return real
+        real = take_parts(plan.queues, cand, self._range_kind(), self.route, self.model,
+                          self.route.caps)
+        for op in real.ops:
+            assert op.file is not None
+            self.state.part_started(op.file.rel, op.part, op.start, op.end)
+        return real
+
+    def _send(self, node: cluster.Node, cand: Candidate, now: float) -> None:
+        cand = self._take(cand, node)
+        nc = 1.0 if "adapt" in ABLATE else num_cpus(cand, node.cpu, node.caps())
+        memory = int(min(cand.memory, node.ray_mem / 2)) if node.ray_mem else cand.memory
+        rate = max((v for k, v in cand.demand.items() if k.endswith("|ops")), default=0.0)
+        self.uid += 1
+        unit = Unit(self.uid, cand.queue, cand.ops, cand.threads, self.src.spec, self.dst.spec,
+                    self.verify, self.cfg.overwrite == "never", 2 * rate or math.inf,
+                    cand.seconds, nc, memory, node.id)
+        self._launch(Flight(unit, cand, now, self.model.unit_scale(cand.queue)), node)
+        self.explore_until = self.explore_until or now + 2 * TARGET
+
+    def _launch(self, flight: Flight, node: cluster.Node) -> None:
+        unit = flight.unit
+        ref = run_unit.options(
+            num_cpus=unit.num_cpus, memory=unit.memory, max_retries=2, retry_exceptions=False,
+            scheduling_strategy=NodeAffinitySchedulingStrategy(node.id, soft=True),
+        ).remote(unit)
+        flight.refs[ref] = node
+        self.flights[ref] = flight
+        self._hold(flight, node, 1)
+
+    def _hold(self, flight: Flight, node: cluster.Node, sign: int) -> None:
+        node.held += sign * flight.unit.num_cpus
+        node.mem_held += sign * flight.unit.memory
+        node.running += sign
+        for k, v in flight.cand.demand.items():
+            used, users = (node.demand, node.users) if k in NODE_DIMS else (
+                self.ep_used, self.ep_users)
+            users[k] = users.get(k, 0) + sign
+            # Exactly zero once no unit uses it: a rounding residue would look like a unit in
+            # flight, and alignment() lets a unit past a full endpoint only when it is idle.
+            used[k] = used.get(k, 0.0) + sign * v if users[k] > 0 else 0.0
+
+    def _fill(self, now: float) -> None:
+        self.plan.open_uploads(max(8, 2 * len(self.nodes)))
+        idle = not self.listing.busy and not self.flights
+        self.plan.flush_deletes(self.src.caps.delete_batch, idle)
+        if not self.listing.busy and not self.claimed:
+            self.claimed = True
+            self.plan.abort_unclaimed()
+        for _ in range(1000):
+            open_nodes = [n for n in self.nodes.values() if n.takes(now)]
+            choice = None
+            for node in sorted(open_nodes, key=lambda n: n.held / n.limit):
+                choice = self._choose(node, now)
+                if choice is not None:
+                    self._send(node, choice[0], now)
+                    break
+            if choice is None:
+                return
+
+    def _speculate(self, now: float) -> None:
+        """Near the end, give whole-file units running far past their prediction a twin."""
+        if self.listing.busy or self.ledger.remaining_fraction() > 0.05 or len(self.nodes) < 2:
+            return
+        for flight in {id(f): f for f in self.flights.values()}.values():
+            slow = now - flight.sent > 4 * flight.unit.predicted + 5
+            if flight.done or len(flight.refs) > 1 or not slow or flight.unit.queue >= RANGE:
+                continue
+            busy = set(map(id, flight.refs.values()))
+            spare = [n for n in self.nodes.values() if n.alive and id(n) not in busy
+                     and n.running < n.cpu and n.held + flight.unit.num_cpus <= n.limit]
+            if spare:
+                self._launch(flight, min(spare, key=lambda n: n.held / n.limit))
+
+    # -- results -----------------------------------------------------------------------------
+
+    def _on_unit(self, ref: Any) -> None:
+        flight = self.flights.pop(ref)
+        node = flight.refs.pop(ref)
+        self._hold(flight, node, -1)
+        try:
+            result: UnitResult = ray.get(ref)
+        except TaskCancelledError:
+            return
+        except RayError as exc:
+            node.oom |= isinstance(exc, OutOfMemoryError)
+            if not flight.done and not flight.refs:  # no twin left to finish it
+                flight.done = True
+                self.plan.unit_failed(flight.unit.ops, f"{type(exc).__name__}: {exc}"[:1000])
+            return
+        if flight.done:
+            return
+        flight.done = True
+        self.ledger.unit_done(QUEUE_NAMES[flight.unit.queue], flight.unit.predicted,
+                              result.duration, time.monotonic() - flight.sent)
+        self.model.unit_done(flight.unit.queue, flight.unit.predicted / flight.scale,
+                             result.duration)
+        for other in flight.refs:
+            ray.cancel(other)  # the twin stops between ops; its writes are atomic
+        moved = max(result.bytes_read, result.bytes_written)
+        node.peak_unit = max(node.peak_unit, moved / max(result.duration, 1e-3))
+        self._learn(result, node, flight.sent)
+        for r in result.results:
+            self.plan.outcome(flight.unit.ops[r.index], r)
+            if r.outcome is Outcome.FATAL:
+                self.stopping = r.detail
+
+    def _learn(self, result: UnitResult, node: cluster.Node, sent: float) -> None:
+        """Feed the congestion signals, against the model as it was, then the model itself:
+        every unit, since a busy cluster (the aim) runs almost none with headroom to spare."""
+        for key, st in result.stats.items():
+            predicted = self.model.expected(key, st)
+            sig = self.ep_sig.get(self._side(key))
+            if sig is not None:
+                sig.add(st.t, predicted, st.n)
+            node.sig.add(st.t, predicted, st.n)
+        if "adapt" not in ABLATE:
+            self.model.update(result.stats, time.monotonic())
+        node.ops += sum(result.requests.values())
+        node.errors += result.transient
+        for ep, side in (self._side((e, s, "")) for e, s in result.throttles):
+            # Sent before the last cut, it was throttled at the old rate: that cut answered it.
+            if sent > self.cut_at.get(f"{ep}|{side}|ops", -math.inf):
+                self.throttled.add((ep, side))
+
+    def _side(self, key: StatKey) -> tuple[str, str]:
+        """The endpoint limit an op counts against: reads at the source, writes at the dest."""
+        ep, side, _ = key
+        if side in ("w", "c") or (side == "m" and ep == self.route.dst_ep):
+            return ep, "w"
+        return ep, "r"
+
+    # -- control -----------------------------------------------------------------------------
+
+    def _tick(self, now: float) -> None:
+        self._read_counters()
+        binding = False
+        for node in self.nodes.values():
+            if not node.alive:
+                continue
+            node.sig.tick()
+            node.breaker.record(now, node.ops, node.errors)
+            node.ops, node.errors = 0.0, 0.0
+            if "adapt" in ABLATE:
+                continue
+            retrans = 0.85 if node.rates.get("retrans", 0.0) > 0.02 else None
+            for dim in (*cluster.RATES, "cpu"):
+                admitted, r = node.demand.get(dim, 0.0), node.res[dim]
+                binding |= admitted >= 0.85 * r.cap
+                step(f"node {node.id[:8]} {dim}", r, admitted, node.sig,
+                      hard=retrans if dim in ("rx", "tx") else None, blocked=dim in node.blocked,
+                      measured=node.rates.get(dim, 0.0), units=node.users.get(dim, 0))
+            node.blocked.clear()
+            mem = node.res["mem"]
+            if node.oom:
+                mem.cap = max(mem.cap * 0.7, mem.floor)
+            elif node.mem_held >= 0.85 * mem.cap:
+                mem.cap = min(mem.cap * 1.05, mem.ceiling)
+            step(f"node {node.id[:8]} proc", node.res["proc"], node.peak_unit, node.sig,
+                  units=2)  # one unit's threads can reach a process's ceiling on their own
+            node.oom, node.peak_unit = False, 0.0
+        self._share()
+        for (ep, side), sig in self.ep_sig.items():
+            sig.tick()
+            if "adapt" in ABLATE:
+                continue
+            for kind in ("ops", "bytes"):
+                key = f"{ep}|{side}|{kind}"
+                hard = 0.7 if kind == "ops" and (ep, side) in self.throttled else None
+                if step(key, self.ep_res[key], self.ep_used.get(key, 0.0), sig, hard=hard,
+                        remote=not binding, units=self.ep_users.get(key, 0),
+                        blocked=key in self.blocked):
+                    self.cut_at[key] = now
+        self.throttled.clear()
+        self.blocked.clear()
+        self._report(now)
+        if now >= self.next_discover:
+            self.next_discover = now + 5.0
+            self._discover()
+        self.state.flush(now)
+        self.ledger.timeline(now - self.started, self.nodes, self.ep_res, self.ep_used,
+                             self.ep_users)
+        if self.progress:
+            self.progress(self.ledger.progress(now - self.started))
+
+    def _report(self, now: float) -> None:
+        """Log the controller's state every 30 s (-v); warn if work waits but nothing runs."""
+        waiting = not self.flights and not self.listing.running and not self.plan.empty()
+        self.idle_since = (self.idle_since or now) if waiting else 0.0
+        stalled = waiting and now - self.idle_since > 30 and not self.stopping
+        if now < self.next_report or not (stalled or log.isEnabledFor(logging.INFO)):
+            return
+        self.next_report = now + 30.0
+        q = self.plan.queues
+        nodes = "; ".join(n.describe() for n in self.nodes.values() if n.alive)
+        endpoints = "; ".join(f"{k} cap {r.cap:.3g} used {self.ep_used.get(k, 0.0):.3g} "
+                              f"by {self.ep_users.get(k, 0)}" for k, r in self.ep_res.items())
+        (log.warning if stalled else log.info)(
+            "%s: queues %s open %d meta %d waiting %d streams %d flights %d | %s | %s",
+            "stalled, work left but nothing running" if stalled else "state", q.count,
+            len(q.open), len(q.meta), len(self.plan.waiting), len(self.plan.streams),
+            len(self.flights), nodes, endpoints)
+
+    def _share(self) -> None:
+        """Leave room for other work on the cluster: CPUs held by anyone else are not ours."""
+        total = ray.cluster_resources().get("CPU", 0.0)
+        free = ray.available_resources().get("CPU", 0.0)
+        alive = [n for n in self.nodes.values() if n.alive]
+        others = max(0.0, total - free - sum(n.held for n in alive))
+        ours = min(1 - others / total, (self.max_cpus or total) / total) if total else 1.0
+        for n in alive:
+            n.limit = max(n.cpu * ours, min(1.0, n.cpu))
+        if alive:
+            self.lost_since = 0.0
+        else:
+            self.lost_since = self.lost_since or time.monotonic()
+            if time.monotonic() - self.lost_since > NO_NODES_GRACE:
+                self.stopping = "no live nodes for five minutes"
+
+    def _read_counters(self) -> None:
+        refs = {n.pending: n for n in self.nodes.values() if n.pending is not None}
+        ready = ray.wait(list(refs), num_returns=len(refs), timeout=0)[0] if refs else []
+        for ref in ready:
+            node = refs[ref]
+            node.pending = None
+            try:
+                node.absorb(ray.get(ref))
+            except RayError:
+                continue
+        for node in self.nodes.values():
+            if node.alive and node.pending is None:
+                node.pending = node.probe.counters.remote()
+
+    def _discover(self) -> None:
+        """Notice nodes that died or joined; check new ones before giving them work."""
+        alive = cluster.alive_nodes()
+        for node in self.nodes.values():
+            node.alive = node.id in alive
+        known = set(self.nodes) | {info.id for info, _ in self.joining.values()}
+        now = time.monotonic()
+        for node_id, info in alive.items():
+            if node_id not in known and self.rejected.get(node_id, 0.0) <= now:
+                probe = cluster.start_probe(node_id)
+                ref = probe.preflight.remote(self.src.spec, self.dst.spec, True, self.markers.name)
+                self.joining[ref] = (info, probe)
+        ready = ray.wait(list(self.joining), num_returns=len(self.joining), timeout=0)[0] if (
+            self.joining) else []
+        for ref in ready:
+            info, probe = self.joining.pop(ref)
+            try:
+                found = {info.id: (info, probe, ray.get(ref))}
+            except RayError:
+                continue
+            for problem in self.add_nodes(found):
+                log.warning("%s", problem)
+
+    # -- loop --------------------------------------------------------------------------------
+
+    def run(self, work: list[Work], dry_run: bool = False) -> None:
+        self.listing.todo.extend(work)
+        last_tick = 0.0
+        while True:
+            now = time.monotonic()
+            if now - last_tick >= 1.0:
+                last_tick = now
+                self._tick(now)
+                self._speculate(now)
+            self.listing.step([n for n in self.nodes.values() if n.alive], load=not dry_run)
+            if not self.stopping and not dry_run:
+                self._fill(now)
+            if not self.nodes and not self.stopping:
+                self.stopping = "no usable nodes"
+            listing = self.listing.todo or self.listing.running
+            finished = not listing and (dry_run or (not self.listing.busy and self.plan.empty()))
+            if not self.flights and not self.listing.running and (finished or self.stopping):
+                break
+            refs = [*self.flights, *self.listing.running]
+            if not refs:
+                time.sleep(0.05)
+                continue
+            ready, _ = ray.wait(refs, num_returns=1, timeout=0.1)
+            if ready:
+                ready = ray.wait(refs, num_returns=len(refs), timeout=0)[0]
+            for ref in ready:
+                if ref in self.listing.running:
+                    self.stopping = self.listing.done(ref) or self.stopping
+                elif ref in self.flights:
+                    self._on_unit(ref)
+
+    def cancel(self) -> None:
+        for ref in list(self.flights):
+            ray.cancel(ref, force=True)
+
+    def summary(self, **extra: Any) -> dict[str, Any]:
+        return self.ledger.summary(time.monotonic() - self.started, nodes=len(self.nodes),
+                                   stopped=self.stopping, **self.plan.summary(), **extra)

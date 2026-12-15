@@ -1,0 +1,211 @@
+"""Records shared by the driver, scan tasks and transfer tasks."""
+
+from __future__ import annotations
+
+import mimetypes
+from dataclasses import dataclass, field
+from enum import StrEnum
+
+
+class Kind(StrEnum):
+    """What went wrong, which decides whether retrying can help."""
+
+    TRANSIENT = "transient"
+    THROTTLED = "throttled"
+    NOT_FOUND = "not_found"
+    PRECONDITION = "precondition"
+    EXISTS = "exists"
+    PERMANENT = "permanent"
+
+
+class Scope(StrEnum):
+    """Who reacts to an error: the op, its node, its endpoint, or the whole run."""
+
+    OP = "op"
+    NODE = "node"
+    ENDPOINT = "endpoint"
+    RUN = "run"
+
+
+@dataclass(frozen=True, slots=True)
+class Classified:
+    kind: Kind
+    scope: Scope = Scope.OP
+    retry_after: float | None = None
+
+    @property
+    def retryable(self) -> bool:
+        """Worth trying again after a wait: a timeout, a 5xx or a throttle."""
+        return self.kind in (Kind.TRANSIENT, Kind.THROTTLED)
+
+
+class OpKind(StrEnum):
+    FILE = "file"  # read a whole file, write it
+    PART = "part"  # read a byte range, write one multipart part
+    STREAM = "stream"  # sequential ranges into a destination without multipart
+    COPY = "copy"  # server-side whole-object copy
+    COPY_PART = "copy_part"  # server-side ranged copy into a multipart part
+    RENAME = "rename"  # same-filesystem move
+    START = "start"  # open a multipart upload
+    FINALIZE = "finalize"  # complete a multipart upload
+    ABORT = "abort"  # abandon a multipart upload
+    DELETE = "delete"  # batched source deletes after a verified move
+
+
+class Outcome(StrEnum):
+    DONE = "done"
+    SKIPPED = "skipped"  # destination already has it (no-clobber)
+    VANISHED = "vanished"  # source deleted after the scan
+    CHANGED = "changed"  # source changed mid-copy; re-plan the file
+    RETRY = "retry"  # transient failure that outlived its retries
+    FAILED = "failed"  # permanent for this file
+    FATAL = "fatal"  # the whole run must stop
+
+
+@dataclass(frozen=True, slots=True)
+class Spec:
+    """A storage root plus backend options; hashable so each process caches one client."""
+
+    uri: str
+    options: tuple[tuple[str, str], ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class FileMeta:
+    rel: str  # path relative to the root, '/'-separated
+    size: int
+    mtime: float = 0.0  # source modification time (POSIX mtime, object LastModified)
+    changed: float = 0.0  # when this entry was last written (POSIX ctime, LastModified)
+    version: str | None = None  # etag, generation, or "ino:mtime_ns:size" for POSIX
+    type_key: str = "binary||"
+    crc32c: int | None = None
+    sparse: bool = False
+    mode: int | None = None
+    attrs: tuple[tuple[str, str], ...] = ()  # content headers and user metadata to carry
+    special: str = ""  # non-empty: not copied, and why (fifo, archived, name-too-long, ...)
+
+
+_TEXT = ("json", "xml", "csv", "yaml", "javascript", "x-sh", "toml", "sql")
+_ARCHIVE = ("zip", "gzip", "x-tar", "x-bzip2", "x-7z-compressed", "zstd", "x-xz", "x-rar")
+_COLUMNAR = (".parquet", ".orc", ".arrow", ".feather", ".avro", ".npy", ".npz", ".safetensors")
+_ARCHIVED_CLASSES = {"glacier", "deep_archive", "archive_tier"}
+
+
+def mime_class(name: str, content_type: str | None) -> str:
+    """Coarse MIME class from the content type, falling back to the file extension."""
+    lower = name.lower()
+    if lower.endswith(_COLUMNAR):
+        return "columnar"
+    ctype = content_type or mimetypes.guess_type(lower)[0] or ""
+    major, _, minor = ctype.partition("/")
+    if major in ("image", "video", "audio"):
+        return major
+    if major == "text" or any(t in minor for t in _TEXT):
+        return "text"
+    if any(a in minor for a in _ARCHIVE) or lower.endswith((".gz", ".zst", ".tgz", ".bz2")):
+        return "archive"
+    return "binary"
+
+
+def type_key(name: str, content_type: str | None, storage_class: str = "", enc: str = "") -> str:
+    """The model's type feature: MIME class, storage class and encryption kind."""
+    return f"{mime_class(name, content_type)}|{storage_class.lower()}|{enc.lower()}"
+
+
+def is_archived(storage_class: str) -> bool:
+    return storage_class.lower() in _ARCHIVED_CLASSES
+
+
+@dataclass(slots=True)
+class Op:
+    kind: OpKind
+    file: FileMeta | None = None
+    start: int = 0
+    end: int = 0
+    part: int = 0
+    upload_id: str | None = None
+    parts: tuple[tuple[int, str, int, int | None], ...] = ()  # (number, etag, size, crc32c)
+    crc32c: int | None = None  # whole-object CRC32C for FINALIZE
+    attrs: tuple[tuple[str, str], ...] = ()
+    rels: tuple[str, ...] = ()  # DELETE
+
+
+@dataclass(slots=True)
+class Unit:
+    """One Ray task: ops run by `threads` threads in one worker process."""
+
+    uid: int
+    queue: int
+    ops: list[Op]
+    threads: int
+    src: Spec
+    dst: Spec
+    verify: bool
+    no_clobber: bool
+    ops_rate: float  # op starts per second for this unit; inf means unlimited
+    predicted: float  # seconds
+    num_cpus: float = 0.0
+    memory: int = 0
+    node: str = ""
+
+
+@dataclass(slots=True)
+class Stats:
+    """Sufficient statistics for fitting time = a + s/b and cpu = c0 + c1*s."""
+
+    n: float = 0.0
+    s: float = 0.0
+    t: float = 0.0
+    ss: float = 0.0
+    st: float = 0.0
+    c: float = 0.0
+    sc: float = 0.0
+
+    def add(self, size: float, seconds: float, cpu: float) -> None:
+        self.n += 1
+        self.s += size
+        self.t += seconds
+        self.ss += size * size
+        self.st += size * seconds
+        self.c += cpu
+        self.sc += size * cpu
+
+    def merge(self, other: Stats, weight: float = 1.0) -> None:
+        self.n += other.n * weight
+        self.s += other.s * weight
+        self.t += other.t * weight
+        self.ss += other.ss * weight
+        self.st += other.st * weight
+        self.c += other.c * weight
+        self.sc += other.sc * weight
+
+    def scale(self, factor: float) -> None:
+        self.merge(self, factor - 1.0)
+
+
+StatKey = tuple[str, str, str]  # (endpoint, side, type_key); side is r, w, c (copy) or m (meta)
+
+
+@dataclass(slots=True)
+class OpResult:
+    index: int
+    outcome: Outcome
+    detail: str = ""
+    etag: str | None = None  # PART/COPY_PART etag, START upload id
+    crc32c: int | None = None
+    meta: FileMeta | None = None  # START: fresh source metadata
+    attrs: tuple[tuple[str, str], ...] = ()
+    failed_rels: tuple[str, ...] = ()  # DELETE
+
+
+@dataclass(slots=True)
+class UnitResult:
+    uid: int
+    duration: float
+    results: list[OpResult]
+    stats: dict[StatKey, Stats] = field(default_factory=dict)
+    bytes_read: int = 0
+    bytes_written: int = 0
+    requests: dict[tuple[str, str], int] = field(default_factory=dict)
+    throttles: dict[tuple[str, str], int] = field(default_factory=dict)
+    transient: int = 0

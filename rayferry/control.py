@@ -1,0 +1,166 @@
+"""Capacity estimates and the one rule that tunes all of them."""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any
+
+SHORT = 1 - math.exp(-1 / 5)  # per-second EWMA weight, ~5 s window
+BASELINE = 60  # ticks the lowest recent average is remembered
+BINDING = 0.85
+CONGESTED = 1.3
+MIN_OPS = 8.0
+WARMUP = 10  # ticks a signal must be ready before it can report congestion
+COOLDOWN = 5  # ticks between decreases: about one unit's run, so the last cut can show
+
+log = logging.getLogger("rayferry")
+
+
+@dataclass
+class Signal:
+    """Congestion: observed over predicted op time, a ~5 s average against a baseline: the
+    lowest that average has been in the last minute (as BBR takes its base delay from the
+    minimum RTT), but never below 1, which is how the endpoint behaved over the model's last
+    ~30 s: the short average rising above the longer picture of the same load.
+
+    Queueing raises op times above the baseline and keeps them there however slowly the load
+    grew. A model that predicts too fast by a steady factor, as it may while it learns a new
+    endpoint, lifts the baseline with it; one that predicts too slow is converging, and its
+    rise to 1 is not congestion. The first WARMUP ready ticks never count: workers starting
+    and connections opening make the first ops slow without anything being overloaded.
+    """
+
+    short: float = 1.0
+    lows: deque[float] = field(default_factory=lambda: deque(maxlen=BASELINE))
+    recent: float = 0.0  # ops seen in roughly the last 5 s
+    warm: int = 0  # consecutive ticks it has been ready
+    started: bool = False
+    _observed: float = 0.0
+    _predicted: float = 0.0
+    _ops: float = 0.0
+
+    def add(self, observed: float, predicted: float, ops: float) -> None:
+        self._observed += observed
+        self._predicted += predicted
+        self._ops += ops
+
+    def tick(self) -> None:
+        if self._predicted > 0:
+            ratio = self._observed / self._predicted
+            if not self.started:
+                self.short, self.started = ratio, True
+            self.short += SHORT * (ratio - self.short)
+        if self.started:  # every tick, data or not, so the window is a minute of time
+            self.lows.append(self.short)
+        self.recent = self.recent * (1 - SHORT) + self._ops
+        self.warm = self.warm + 1 if self.ready else 0
+        self._observed = self._predicted = self._ops = 0.0
+
+    @property
+    def ready(self) -> bool:
+        return self.recent >= MIN_OPS
+
+    @property
+    def congested(self) -> bool:
+        baseline = max(min(self.lows, default=1.0), 1.0)
+        return self.warm >= WARMUP and self.short > CONGESTED * baseline
+
+
+@dataclass
+class Resource:
+    """A capacity estimate. inf means no limit has been observed yet."""
+
+    cap: float
+    floor: float = 0.0
+    ceiling: float = math.inf
+    slow_start: bool = True
+    cooldown: int = 0  # ticks until the next decrease may happen
+    peaks: deque[float] = field(default_factory=lambda: deque(maxlen=10))
+
+    def tick(self, admitted: float, sig: Signal, hard: float | None = None,
+             remote: bool = False, measured: float | None = None, units: int = 2,
+             blocked: bool = False) -> str:
+        """One control step from this second's admitted demand and its congestion signal.
+
+        `admitted` is what the dispatcher let run against this estimate; `measured`, where a
+        counter exists, is what the hardware actually did. An estimate is binding when it is
+        85% used or `blocked`, the reason a waiting unit was not sent: units are coarse, and
+        CPU shares rounded up the ladder fill a node at ~80% of its estimates. Grow a binding
+        estimate while the hardware keeps up with what was admitted (85% of it, judged on the
+        latest second or the ~5 s mean, as counters are bursty) and nothing is congested:
+        x1.25 in slow start, then +5%. Once the hardware saturates it falls behind, and the
+        estimate stays within ~1.2x of what it delivers.
+
+        Decrease only an estimate that is binding, with `units` (at least two) running
+        against it, at most once per COOLDOWN ticks: x0.85 when congested, or down to the
+        measured 10 s peak if that is far below (burst credits running out). One unit alone
+        cannot congest anything by concurrency, and an estimate that is not binding is not
+        what limits the work. A remote bottleneck gives an endpoint with no estimate yet its
+        first one, 85% of the load it carries. Hard signals (throttles, retransmits) multiply
+        directly, also once per COOLDOWN: a unit reports throttles when it finishes, up to a
+        unit's run after the load that drew them, and those were answered by the last cut.
+        Returns why the estimate went down, or "".
+        """
+        measured = admitted if measured is None else measured
+        self.peaks.append(measured)
+        self.cooldown = max(0, self.cooldown - 1)
+        old, unknown = self.cap, math.isinf(self.cap)
+        peak = max(self.peaks)
+        binding = not unknown and (blocked or admitted >= BINDING * old)
+        recent = list(self.peaks)[-5:]
+        delivering = max(measured, sum(recent) / len(recent)) >= BINDING * min(old, admitted)
+        cut = sig.congested and not self.cooldown and units > 1
+        why = ""
+        if hard is not None:
+            base = measured if unknown else old
+            if base <= 0 or self.cooldown:
+                return ""
+            self.cap, why = base * hard, "hard signal"
+        elif cut and binding and peak > 0 and old > 1.5 * peak:
+            self.cap, why = peak, f"congested, down to the 10 s peak, {units} units"
+        elif cut and binding:
+            self.cap, why = old * 0.85, f"congested, {units} units"
+        elif cut and remote and unknown and admitted > 0:
+            self.cap, why = 0.85 * admitted, f"congested elsewhere, {units} units"
+        elif binding and delivering and sig.ready and not sig.congested:
+            self.cap = old * (1.25 if self.slow_start else 1.05)
+        else:
+            return ""
+        if self.cap < old:
+            self.slow_start, self.cooldown = False, COOLDOWN
+        self.cap = min(max(self.cap, self.floor), self.ceiling)
+        return why if self.cap < old else ""
+
+
+def step(name: str, res: Resource, admitted: float, sig: Signal, **kw: Any) -> str:
+    """One control step for an estimate; log why when it goes down, and return it."""
+    old = res.cap
+    if why := res.tick(admitted, sig, **kw):
+        log.info("%s %.3g -> %.3g: %s, ops %.2fx predicted", name, old, res.cap, why, sig.short)
+    return why
+
+
+@dataclass
+class Breaker:
+    """Stops sending work to a node whose transient error rate is high, then half-opens."""
+
+    level: int = 0
+    until: float = 0.0
+
+    def record(self, now: float, ops: float, errors: float) -> None:
+        if ops < 10:
+            return
+        if errors / ops > 0.2:
+            self.level += 1
+            self.until = now + min(5.0 * 2 ** (self.level - 1), 300.0)
+        elif self.level and now > self.until:
+            self.level -= 1
+
+    def allows(self, now: float, running: int) -> bool:
+        if now < self.until:
+            return False
+        half_open = self.level > 0 and now < self.until + 10.0
+        return not half_open or running == 0

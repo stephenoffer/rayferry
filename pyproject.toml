@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rayferry"
+version = "0.1.0"
+description = "Copy, move and sync files between clouds, buckets and disks with every machine in a Ray cluster."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = [
+    "ray>=2.40",
+    "pyarrow>=14",
+    "psutil>=5.9",
+    "google-crc32c>=1.5",
+    "fsspec>=2024.2",  # other stores, and the empty destination `rayferry scan` pairs with
+]
+
+[project.optional-dependencies]
+s3 = ["boto3>=1.36"]
+gcs = ["google-cloud-storage>=3", "google-auth>=2.20", "requests>=2.31"]
+azure = ["azure-storage-blob>=12.20", "azure-identity>=1.15"]
+all = ["rayferry[s3,gcs,azure]"]
+test = ["pytest>=8", "hypothesis>=6.100"]
+
+[project.urls]
+Repository = "https://github.com/stephenoffer/rayferry"
+
+[project.scripts]
+rayferry = "rayferry.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["rayferry"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+
+[tool.pyright]
+include = ["rayferry", "tests", "benchmarks", "examples"]
+pythonVersion = "3.11"
+typeCheckingMode = "standard"
+venvPath = "."
+venv = ".venv"
+
+[tool.pytest.ini_options]
+testpaths = ["tests/unit"]

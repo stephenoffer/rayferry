@@ -1,0 +1,229 @@
+"""The storage contract every backend implements, plus shared error classification."""
+
+from __future__ import annotations
+
+import base64
+import errno
+import os
+import socket
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Protocol
+
+from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec
+
+Attrs = Mapping[str, str]
+MiB = 1 << 20
+GiB = 1 << 30
+TiB = 1 << 40
+
+
+class SourceChanged(Exception):
+    """The source no longer matches the version the copy was pinned to."""
+
+
+class ChecksumMismatch(Exception):
+    """Bytes written do not match the CRC32C computed while reading."""
+
+
+@dataclass(frozen=True, slots=True)
+class Caps:
+    multipart: bool
+    min_part: int
+    max_part: int
+    max_parts: int
+    max_object: int
+    seekable: bool  # list_range: sorted keys with start-after semantics
+    conditional: bool  # race-free "write only if absent"
+    native_crc: bool  # the store verifies a CRC32C we send with the write
+    key_limit: int  # bytes per key (object stores) or per path (POSIX)
+    delete_batch: int
+    copy_part: bool = False  # server-side ranged copy into a multipart part
+
+
+class Writer(Protocol):
+    def write(self, data: bytes) -> None: ...
+    def commit(self, no_clobber: bool) -> None: ...
+    def abort(self) -> None: ...
+
+
+class Backend(Protocol):
+    """One storage root. Paths are relative to it and use '/'."""
+
+    spec: Spec
+    caps: Caps
+    endpoint: str  # key for rate limits and the cost model, e.g. "s3://bucket"
+    network: bool  # bytes cross the NIC (False for local disks)
+
+    def stat_root(self) -> str:
+        """'file', 'dir' or 'missing' for the root itself."""
+        ...
+
+    def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
+        """Entries directly under rel_dir ('' for the root) and its subdirectories."""
+        ...
+
+    def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
+        """Keys k with lo < k <= hi in sorted order, at most limit; True if more remain."""
+        ...
+
+    def head(self, rel: str) -> FileMeta | None:
+        """Fresh metadata, including content headers and user metadata in attrs."""
+        ...
+
+    def read(
+        self, rel: str, start: int, end: int | None, version: str | None,
+    ) -> tuple[bytes, dict[str, str]]:
+        """Bytes [start, end) (end None: to the end) and any content headers seen."""
+        ...
+
+    def write(
+        self, rel: str, data: bytes, attrs: Attrs, meta: FileMeta, no_clobber: bool,
+        crc: int | None,
+    ) -> None: ...
+
+    def open_write(self, rel: str, attrs: Attrs, meta: FileMeta) -> Writer: ...
+
+    def mkdir(self, rel_dir: str) -> None: ...
+
+    def flush(self) -> None:
+        """Make completed writes durable (POSIX directory fsync); no-op elsewhere."""
+        ...
+
+    def mpu_start(self, rel: str, attrs: Attrs, meta: FileMeta, crc: bool) -> str: ...
+
+    def mpu_part(
+        self, rel: str, upload_id: str, number: int, offset: int, data: bytes, crc: int | None,
+    ) -> str: ...
+
+    def mpu_complete(
+        self, rel: str, upload_id: str, parts: Sequence[tuple[int, str, int, int | None]],
+        attrs: Attrs, meta: FileMeta, crc: int | None, no_clobber: bool,
+    ) -> None: ...
+
+    def mpu_abort(self, rel: str, upload_id: str) -> None: ...
+
+    def can_copy_from(self, src: Backend) -> bool: ...
+
+    def copy(self, src: Backend, rel: str, meta: FileMeta, no_clobber: bool) -> None: ...
+
+    def copy_part(
+        self, src: Backend, rel: str, upload_id: str, number: int, start: int, end: int,
+        version: str | None,
+    ) -> str: ...
+
+    def rename_from(self, src: Backend, rel: str, meta: FileMeta, no_clobber: bool) -> None: ...
+
+    def delete(self, rels: Sequence[str]) -> list[str]:
+        """Delete paths. Raise what is worth retrying (deleting again is harmless); return
+        the paths that cannot be deleted. Missing paths count as deleted."""
+        ...
+
+    def classify(self, exc: BaseException) -> Classified: ...
+
+
+def option(spec: Spec, name: str, default: str | None = None) -> str | None:
+    return dict(spec.options).get(name, default)
+
+
+def secret(spec: Spec, name: str) -> str | None:
+    """Secrets are named by environment variable (`<name>_env`), never passed as values."""
+    var = option(spec, f"{name}_env")
+    return os.environ.get(var) if var else None
+
+
+def split_uri(uri: str) -> tuple[str, str, str]:
+    """(scheme, netloc, path) with no leading or trailing '/' on path; scheme '' is POSIX."""
+    if "://" not in uri:
+        return "", "", uri
+    scheme, rest = uri.split("://", 1)
+    netloc, _, path = rest.partition("/")
+    return scheme.lower(), netloc, path.strip("/")
+
+
+def join(prefix: str, rel: str) -> str:
+    return f"{prefix}/{rel}" if prefix and rel else prefix or rel
+
+
+def b64crc(crc: int) -> str:
+    return base64.b64encode(crc.to_bytes(4, "big")).decode()
+
+
+def crc_from_b64(value: str | None) -> int | None:
+    if not value:
+        return None
+    raw = base64.b64decode(value)
+    return int.from_bytes(raw, "big") if len(raw) == 4 else None
+
+
+_RUN_ERRNO = {errno.ENOSPC, errno.EDQUOT, errno.EROFS}
+_TRANSIENT_ERRNO = {
+    errno.EIO, errno.EAGAIN, errno.EINTR, errno.ETIMEDOUT, errno.ECONNRESET, errno.ECONNREFUSED,
+    errno.ECONNABORTED, errno.EPIPE, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN,
+    errno.ESTALE, errno.EBUSY,
+}
+
+
+def classify_os(exc: BaseException) -> Classified:
+    """Classification for exceptions every backend can see: OS, socket and our own."""
+    if isinstance(exc, SourceChanged):
+        return Classified(Kind.PRECONDITION)
+    if isinstance(exc, ChecksumMismatch):
+        return Classified(Kind.TRANSIENT)
+    if isinstance(exc, FileExistsError):
+        return Classified(Kind.EXISTS)
+    if isinstance(exc, FileNotFoundError):
+        return Classified(Kind.NOT_FOUND)
+    if isinstance(exc, PermissionError):
+        return Classified(Kind.PERMANENT)
+    if isinstance(exc, (TimeoutError, socket.timeout, ConnectionError)):
+        return Classified(Kind.TRANSIENT)
+    if isinstance(exc, OSError) and exc.errno is not None:
+        if exc.errno in _RUN_ERRNO:
+            return Classified(Kind.PERMANENT, Scope.RUN)
+        if exc.errno in _TRANSIENT_ERRNO:
+            return Classified(Kind.TRANSIENT)
+        return Classified(Kind.PERMANENT)
+    return Classified(Kind.PERMANENT)
+
+
+def delete_each(b: Backend, rels: Sequence[str], one: Callable[[str], object]) -> list[str]:
+    """Backend.delete for stores that delete one path per request."""
+    failed = []
+    for rel in rels:
+        try:
+            one(rel)
+        except Exception as exc:
+            c = b.classify(exc)
+            if c.retryable:
+                raise
+            if c.kind is not Kind.NOT_FOUND:
+                failed.append(rel)
+    return failed
+
+
+def http_class(status: int, retry_after: float | None = None) -> Classified:
+    """Classification by HTTP status, shared by the object-store backends."""
+    if status in (429, 503):
+        return Classified(Kind.THROTTLED, Scope.ENDPOINT, retry_after)
+    if status == 404:
+        return Classified(Kind.NOT_FOUND)
+    if status == 412:
+        return Classified(Kind.PRECONDITION)
+    if status == 401:
+        return Classified(Kind.TRANSIENT, Scope.NODE)
+    if status in (408, 409, 500, 502, 504) or status >= 500:
+        return Classified(Kind.TRANSIENT)
+    return Classified(Kind.PERMANENT)
+
+
+def retry_after(headers: Mapping[str, str] | None) -> float | None:
+    if not headers:
+        return None
+    for key, value in headers.items():
+        if key.lower() == "retry-after":
+            try:
+                return float(value)
+            except ValueError:
+                return None
+    return None

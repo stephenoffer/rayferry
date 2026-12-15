@@ -1,0 +1,48 @@
+# Running on a cluster
+
+Log in to any node of a Ray cluster and run the command there. That's all. Rayferry finds the cluster
+through `RAY_ADDRESS` or Ray's own discovery and uses each node that has CPUs. With no cluster to
+join, it starts Ray on the local machine.
+
+Its own code is sent to the workers for you. Its libraries aren't, so install them on all the nodes,
+including the one for your store (`boto3` for S3, say).
+
+Connecting from outside the cluster through Ray Client isn't supported. Submit a job instead:
+
+```bash
+ray job submit --address http://HEAD_NODE:8265 \
+  --runtime-env-json '{"pip": ["rayferry[all] @ git+https://github.com/stephenoffer/rayferry"]}' \
+  -- python -m rayferry.cli copy s3://source/data s3://dest/data
+```
+
+The job installs everything on the workers too. [`examples/ray_job.sh`](../examples/ray_job.sh)
+wraps this command.
+
+## Each node is checked first
+
+Before a node gets work, it has to list the source, then write and delete a small object at the
+destination. If large files will be split, it opens and aborts a multipart upload as well. For a
+local destination it writes 64 MiB, deletes it, and uses the speed as a starting estimate.
+
+A node that fails gets no work, and is checked again after 5 minutes. Nodes that join during the run
+go through the same checks and are then used. Scale up before you start, though: Rayferry doesn't
+ask an autoscaler for more nodes.
+
+## Local paths
+
+A local path is only useful to the nodes that can see it. Rayferry puts a marker file in the
+directory and looks for it from each node:
+
+- On a shared filesystem they all see the marker, so they all work.
+- On a local disk only the node running the command sees it. That node does the whole copy.
+
+## Sharing the cluster
+
+CPUs that other work already holds are left alone. Rayferry's tasks reserve theirs through Ray like
+any other. To keep some free from the start, set a cap:
+
+```bash
+rayferry copy s3://lake/events s3://lake/archive --max-cpus 128
+```
+
+`--max-gbps` caps bandwidth into the destination instead.

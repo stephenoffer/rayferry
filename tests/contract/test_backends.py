@@ -1,0 +1,215 @@
+"""One behavioural contract for every store. POSIX always runs; the others run when configured.
+
+RAYFERRY_TEST_S3       s3://bucket/prefix   (+ RAYFERRY_TEST_S3_ENDPOINT for a local server)
+RAYFERRY_TEST_GCS      gs://bucket/prefix   (+ STORAGE_EMULATOR_HOST for fake-gcs-server)
+RAYFERRY_TEST_AZURE    az://container/prefix (+ AZURE_STORAGE_CONNECTION_STRING, and
+                                              RAYFERRY_TEST_AZURE_URL for Azurite)
+RAYFERRY_TEST_SFTP     sftp://user@host:port/path (+ RAYFERRY_TEST_SFTP_PASSWORD)
+
+Each capability test runs on the stores that declare that capability, per the CAPS table;
+test_declared_capabilities checks the table against the backends themselves.
+"""
+
+from __future__ import annotations
+
+import os
+import uuid
+from collections.abc import Iterator
+from pathlib import Path
+
+import google_crc32c
+import pytest
+
+from rayferry.backends import open_backend
+from rayferry.backends.base import Backend, MiB
+from rayferry.meta import FileMeta, Kind, Spec
+
+ENV = {"s3": "RAYFERRY_TEST_S3", "gcs": "RAYFERRY_TEST_GCS", "azure": "RAYFERRY_TEST_AZURE",
+       "sftp": "RAYFERRY_TEST_SFTP"}
+CONFIGURED = ["posix", *(name for name, env in ENV.items() if os.environ.get(env))]
+CAPS = {
+    "posix": {"conditional", "versions", "multipart", "copy"},
+    "s3": {"conditional", "versions", "multipart", "copy", "seekable"},
+    "gcs": {"conditional", "versions", "multipart", "copy", "seekable"},
+    "azure": {"conditional", "versions", "multipart", "copy"},
+    "sftp": set(),
+}
+if os.environ.get("STORAGE_EMULATOR_HOST"):  # fake-gcs-server has no XML multipart API and
+    CAPS["gcs"] -= {"multipart", "versions"}  # ignores generation preconditions on reads
+
+
+def stores_with(capability: str) -> list[str]:
+    return [name for name in CONFIGURED if capability in CAPS[name]]
+
+
+def spec_for(name: str, tmp_path: Path, suffix: str) -> Spec:
+    if name == "posix":
+        return Spec(str(tmp_path / suffix))
+    opts: list[tuple[str, str]] = []
+    if name == "s3" and os.environ.get("RAYFERRY_TEST_S3_ENDPOINT"):
+        opts += [("endpoint_url", os.environ["RAYFERRY_TEST_S3_ENDPOINT"]),
+                 ("region", "us-east-1"), ("addressing_style", "path")]
+    if name == "azure":
+        opts += [("connection_string_env", "AZURE_STORAGE_CONNECTION_STRING")]
+        if os.environ.get("RAYFERRY_TEST_AZURE_URL"):
+            opts += [("account_url", os.environ["RAYFERRY_TEST_AZURE_URL"])]
+    if name == "sftp":
+        opts += [("password_env", "RAYFERRY_TEST_SFTP_PASSWORD")]
+    return Spec(f"{os.environ[ENV[name]]}/{suffix}", tuple(opts))
+
+
+def wipe(backend: Backend) -> None:
+    files, dirs = backend.list_dir("")
+    for d in dirs:
+        files += backend.list_dir(d)[0]
+    backend.delete([f.rel for f in files])
+
+
+@pytest.fixture
+def store(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Backend]:
+    backend = open_backend(spec_for(request.param, tmp_path, uuid.uuid4().hex[:12]))
+    backend.mkdir("")
+    yield backend
+    wipe(backend)
+
+
+def every(capability: str = "") -> pytest.MarkDecorator:
+    names = stores_with(capability) if capability else CONFIGURED
+    return pytest.mark.parametrize("store", names, indirect=True)
+
+
+def put(b: Backend, rel: str, data: bytes, **attrs: str) -> FileMeta:
+    parent = rel.rpartition("/")[0]
+    if parent:
+        b.mkdir(parent)
+    b.write(rel, data, dict(attrs), FileMeta(rel, len(data)), False, google_crc32c.value(data))
+    b.flush()
+    meta = b.head(rel)
+    assert meta is not None
+    return meta
+
+
+@pytest.mark.parametrize("name", CONFIGURED)
+def test_declared_capabilities(name: str, tmp_path: Path) -> None:
+    b = open_backend(spec_for(name, tmp_path, uuid.uuid4().hex[:12]))
+    other = open_backend(spec_for(name, tmp_path, uuid.uuid4().hex[:12]))
+    declared = {cap for cap, has in (("conditional", b.caps.conditional),
+                                     ("multipart", b.caps.multipart),
+                                     ("seekable", b.caps.seekable),
+                                     ("copy", other.can_copy_from(b))) if has}
+    expected = CAPS[name] - {"versions"}
+    if name == "gcs" and os.environ.get("STORAGE_EMULATOR_HOST"):
+        declared -= {"multipart"}
+    assert declared == expected
+
+
+@every()
+def test_write_head_read_list(store: Backend) -> None:
+    data = os.urandom(70_000)
+    meta = put(store, "dir/a.txt", data, content_type="text/plain")
+    assert meta.size == len(data)
+    assert store.read("dir/a.txt", 0, None, meta.version)[0] == data
+    assert store.read("dir/a.txt", 100, 2000, meta.version)[0] == data[100:2000]
+    files, _ = store.list_dir("dir")
+    assert [(f.rel, f.size) for f in files] == [("dir/a.txt", len(data))]
+    assert "dir" in store.list_dir("")[1]
+    assert store.head("dir/missing") is None
+
+
+@every()
+def test_empty_file(store: Backend) -> None:
+    meta = put(store, "empty", b"")
+    assert meta.size == 0
+    assert store.read("empty", 0, None, None)[0] == b""
+
+
+@every("conditional")
+def test_no_clobber_refuses_to_overwrite(store: Backend) -> None:
+    put(store, "x", b"one")
+    with pytest.raises(Exception) as err:
+        store.write("x", b"two", {}, FileMeta("x", 3), True, None)
+    assert store.classify(err.value).kind is Kind.EXISTS
+    assert store.read("x", 0, None, None)[0] == b"one"
+
+
+@every("versions")
+def test_reads_are_pinned_to_a_version(store: Backend) -> None:
+    old = put(store, "v", b"first version")
+    assert old.version is not None
+    put(store, "v", b"second, longer version")
+    with pytest.raises(Exception) as err:
+        store.read("v", 0, None, old.version)
+    assert store.classify(err.value).kind in (Kind.PRECONDITION, Kind.NOT_FOUND)
+
+
+@every("multipart")
+def test_multipart_any_order_with_checksums(store: Backend) -> None:
+    data = os.urandom(12 * MiB + 123)
+    ranges = [(1, 0, 5 * MiB), (2, 5 * MiB, 10 * MiB), (3, 10 * MiB, len(data))]
+    meta = FileMeta("mp/big", len(data))
+    store.mkdir("mp")
+    upload = store.mpu_start("mp/big", {"content_type": "application/x-test"}, meta, True)
+    parts = []
+    for number, start, end in reversed(ranges):
+        crc = google_crc32c.value(data[start:end])
+        etag = store.mpu_part("mp/big", upload, number, start, data[start:end], crc)
+        parts.append((number, etag, end - start, crc))
+    store.mpu_complete("mp/big", upload, tuple(sorted(parts)), {}, meta,
+                       google_crc32c.value(data), False)
+    assert store.read("mp/big", 0, None, None)[0] == data
+
+
+@every("multipart")
+def test_abort_leaves_nothing(store: Backend) -> None:
+    meta = FileMeta("ab", 6 * MiB)
+    upload = store.mpu_start("ab", {}, meta, False)
+    store.mpu_part("ab", upload, 1, 0, os.urandom(6 * MiB), None)
+    store.mpu_abort("ab", upload)
+    assert store.head("ab") is None
+
+
+@every("copy")
+def test_server_side_copy(store: Backend) -> None:
+    other = open_backend(Spec(store.spec.uri + "-copy", store.spec.options))
+    other.mkdir("")
+    data = os.urandom(11 * MiB)
+    meta = put(store, "c", data)
+    try:
+        other.copy(store, "c", meta, False)
+        assert other.read("c", 0, None, None)[0] == data
+        if other.caps.copy_part and "multipart" in CAPS[name_of(store)]:
+            other.delete(["c"])
+            upload = other.mpu_start("c", {}, meta, False)
+            first = other.copy_part(store, "c", upload, 1, 0, 6 * MiB, meta.version)
+            second = other.copy_part(store, "c", upload, 2, 6 * MiB, len(data), meta.version)
+            other.mpu_complete("c", upload, ((1, first, 6 * MiB, None),
+                                             (2, second, len(data) - 6 * MiB, None)),
+                               {}, meta, None, False)
+            assert other.read("c", 0, None, None)[0] == data
+    finally:
+        wipe(other)
+
+
+def name_of(store: Backend) -> str:
+    scheme = store.endpoint.split("://", 1)[0]
+    return {"file": "posix", "s3": "s3", "gs": "gcs", "az": "azure"}.get(scheme, "sftp")
+
+
+@every("seekable")
+def test_ranged_listing(store: Backend) -> None:
+    for i in range(10):
+        put(store, f"k{i}", b"x")
+    keys = [f.rel for f in store.list_range("", None, 100)[0]]
+    assert keys == [f"k{i}" for i in range(10)]
+    assert [f.rel for f in store.list_range("k3", "k6", 100)[0]] == ["k4", "k5", "k6"]
+    page, more = store.list_range("", None, 4)
+    assert len(page) == 4 and more
+
+
+@every()
+def test_delete_in_batches(store: Backend) -> None:
+    for i in range(5):
+        put(store, f"d{i}", b"x")
+    failed = store.delete([f"d{i}" for i in range(5)] + ["never-existed"])
+    assert failed == []
+    assert all(store.head(f"d{i}") is None for i in range(5))

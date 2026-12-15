@@ -1,0 +1,69 @@
+# How it works
+
+Copying a million small files is limited by how many requests a store accepts per second. Copying a
+few huge ones is limited by bandwidth. Most real datasets hold both. A tool that works through one
+kind at a time leaves the other limit idle, so Rayferry runs them side by side and keeps adjusting
+the mix.
+
+## List both sides together
+
+Each listing task takes a range of names, lists it at the source and the destination, and keeps
+only the files that need work. Nobody has to compare two full listings. Copying starts when the
+first ranges come back, while the rest are still being listed.
+
+S3 and Google Cloud Storage are split by key range, so a flat folder with a million files lists in
+parallel. Other stores are walked directory by directory.
+
+## Group files by size
+
+Files wait in queues: under 64 KiB, under 1 MiB, under 16 MiB and under 256 MiB. Anything from
+256 MiB up is cut into parts, which can go to different nodes. The file with the most bytes left is
+always cut next. Otherwise one giant file could end up finishing alone.
+
+One Ray task takes a batch from one queue, sized to run for about 5 seconds. Batches are shorter at
+the start, while Rayferry is still learning, and at the end, so nodes finish together.
+
+## Give each task the right share
+
+Each batch has a predicted use of five things on its node: network in, network out, disk reads, disk
+writes and CPU. The largest of those, as a fraction of what the node can do, sets the task's
+`num_cpus`.
+
+Say a batch would use an eighth of a 32-CPU node's network and almost no CPU. It asks Ray for 4
+CPUs, and Ray's normal scheduling then stops a ninth such batch from landing there. The number is
+rounded up to one of a fixed set of values so that Ray can reuse its worker processes.
+
+When a node has room, Rayferry picks the batch that best fits what is left on the node and at the
+stores.
+
+## Learn while running
+
+Two things are learned: how long requests take, and how much each node and store can handle.
+
+The time a request takes is modeled as a fixed cost plus a cost per byte, for each store and type of
+file. Every finished batch updates the model, and data from 30 seconds ago counts half as much as
+new data.
+
+Capacity is adjusted once a second. An estimate that is holding work back
+goes up while requests keep their speed. It comes down when requests slow, when a store throttles,
+or when the network starts resending packets. TCP finds the speed of a link in much the same way.
+
+What was learned is saved, so the next run between the same two places starts from it. `--profile`
+carries it to other places too.
+
+## Finish cleanly
+
+Near the end, a batch running far past its predicted time gets a second copy on another node, and
+the first to finish wins. Every write is atomic, so the two can't damage each other's files.
+
+## Where to look in the code
+
+| Module | Job |
+|---|---|
+| `scan.py`, `listing.py` | Paired listings |
+| `pack.py` | Queues, batches and `num_cpus` |
+| `model.py` | Request times |
+| `control.py` | Capacity estimates, and pausing bad nodes |
+| `dispatch.py` | The loop that ties these together |
+| `worker.py` | The Ray task that moves bytes |
+| `backends/` | One module per kind of store |

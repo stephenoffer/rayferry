@@ -1,0 +1,158 @@
+"""Endpoint cost model: per-op time a + s/b and CPU c0 + c1*s, fitted online.
+
+Each (endpoint, side, type) key keeps sufficient statistics that decay with time. Estimates
+are shrunk toward the (endpoint, side) parent and then toward a prior, with pseudo-counts, so
+a type that behaves like its parent collapses into it and an unseen one starts from it.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import asdict, dataclass
+
+from rayferry.meta import StatKey, Stats
+
+# Seconds: the model is a ~30 s picture of how each endpoint behaves now, under whatever load
+# the run puts on it, and the long window congestion is measured against (the signal is ~5 s).
+HALF_LIFE = 30.0
+
+
+@dataclass(frozen=True, slots=True)
+class Params:
+    a: float  # seconds per op
+    beta: float  # seconds per byte (1 / single-stream bandwidth)
+    c0: float  # CPU seconds per op
+    c1: float  # CPU seconds per byte
+
+    def time(self, size: float) -> float:
+        return self.a + size * self.beta
+
+    def cpu(self, size: float) -> float:
+        return self.c0 + size * self.c1
+
+
+_OBJECT = {
+    "r": Params(0.030, 1 / 80e6, 0.002, 1 / 1.5e9),
+    "w": Params(0.040, 1 / 60e6, 0.003, 1 / 1.2e9),
+    "c": Params(0.100, 1 / 50e6, 0.001, 0.0),  # S3 copies ran ~25 MB/s a request, 2,600 at once
+    "m": Params(0.040, 0.0, 0.002, 0.0),
+}
+PRIORS: dict[str, dict[str, Params]] = {
+    "s3": _OBJECT,
+    "gs": _OBJECT,
+    "az": _OBJECT,
+    "file": {
+        "r": Params(0.0005, 1 / 1e9, 0.0002, 1 / 4e9),
+        "w": Params(0.002, 1 / 5e8, 0.0003, 1 / 3e9),
+        "c": Params(0.001, 1 / 1e9, 0.0002, 1 / 8e9),
+        "m": Params(0.001, 0.0, 0.0002, 0.0),
+    },
+    "other": {
+        "r": Params(0.050, 1 / 30e6, 0.003, 1 / 1e9),
+        "w": Params(0.060, 1 / 25e6, 0.003, 1 / 1e9),
+        "c": Params(0.060, 1 / 25e6, 0.003, 1 / 1e9),
+        "m": Params(0.050, 0.0, 0.003, 0.0),
+    },
+}
+
+
+def endpoint_kind(endpoint: str) -> str:
+    scheme = endpoint.split("://", 1)[0]
+    return scheme if scheme in PRIORS else "other"
+
+
+def _fit(st: Stats, prior: Params) -> Params:
+    """Least squares on the decayed sums; the prior's slopes stand in when sizes barely vary."""
+    n = st.n
+    ms, mt, mc = st.s / n, st.t / n, st.c / n
+    var = st.ss / n - ms * ms
+    if n >= 3 and var > (0.1 * ms) ** 2 + 1.0:
+        beta = max((st.st / n - ms * mt) / var, 0.0)
+        c1 = max((st.sc / n - ms * mc) / var, 0.0)
+    else:
+        beta, c1 = prior.beta, prior.c1
+    a, c0 = mt - beta * ms, mc - c1 * ms
+    if a < 0:  # all of the time is explained by size
+        a, beta = 0.0, mt / ms if ms else beta
+    if c0 < 0:
+        c0, c1 = 0.0, mc / ms if ms else c1
+    return Params(a, beta, c0, c1)
+
+
+def _shrink(st: Stats | None, prior: Params, n0: float) -> Params:
+    if st is None or st.n < 1e-6:
+        return prior
+    fit = _fit(st, prior)
+    w = st.n / (st.n + n0)
+    return Params(*(w * x + (1 - w) * y for x, y in
+                    zip((fit.a, fit.beta, fit.c0, fit.c1),
+                        (prior.a, prior.beta, prior.c0, prior.c1), strict=True)))
+
+
+class Model:
+    """Forgets by time, counted only when a key gets new data: a key that goes idle keeps
+    what it learned, and when data comes again the time since weighs the old against it."""
+
+    def __init__(self, half_life: float = HALF_LIFE, n0: float = 20.0) -> None:
+        self.half_life, self.n0 = half_life, n0
+        self.stats: dict[StatKey, Stats] = {}
+        self.parents: dict[tuple[str, str], Stats] = {}
+        self.last: dict[tuple[str, ...], float] = {}  # when each key last got data
+        self.slow: dict[int, float] = {}  # per queue: unit time over what its ops predict
+        self._cache: dict[StatKey, Params] = {}
+
+    def update(self, stats: dict[StatKey, Stats], now: float) -> None:
+        for key, st in stats.items():
+            parent = (key[0], key[1])
+            for k, acc in ((key, self.stats.setdefault(key, Stats())),
+                           (parent, self.parents.setdefault(parent, Stats()))):
+                acc.scale(0.5 ** ((now - self.last.get(k, now)) / self.half_life))
+                acc.merge(st)
+                self.last[k] = now
+        self._cache.clear()
+
+    def unit_scale(self, queue: int) -> float:
+        """How much longer than its ops predict a unit of this queue takes: threads waiting
+        on each other, pacing and a wave's ragged end are time no per-op fit sees."""
+        return self.slow.get(queue, 1.0)
+
+    def unit_done(self, queue: int, unscaled: float, actual: float) -> None:
+        """A tenth of the way toward actual/unscaled time, in log space. Toward a target, not
+        by a ratio: units sent with the same old scale finish together, and each applying its
+        whole surprise would overshoot."""
+        if unscaled > 0 and actual > 0:
+            scale = self.unit_scale(queue) ** 0.9 * (actual / unscaled) ** 0.1
+            self.slow[queue] = min(max(scale, 0.5), 4.0)
+
+    def params(self, endpoint: str, side: str, tkey: str) -> Params:
+        key = (endpoint, side, tkey)
+        if key not in self._cache:
+            prior = PRIORS[endpoint_kind(endpoint)][side]
+            parent = _shrink(self.parents.get((endpoint, side)), prior, self.n0)
+            self._cache[key] = _shrink(self.stats.get(key), parent, self.n0)
+        return self._cache[key]
+
+    def predict(self, endpoint: str, side: str, tkey: str, size: float) -> tuple[float, float]:
+        p = self.params(endpoint, side, tkey)
+        return p.time(size), p.cpu(size)
+
+    def expected(self, key: StatKey, st: Stats) -> float:
+        """Total seconds the model expects for the ops summarized in st."""
+        p = self.params(*key)
+        return st.n * p.a + st.s * p.beta
+
+    def to_json(self, cap: float = 50.0) -> dict[str, list[dict[str, float | str]]]:
+        """Profile for warm starts, capped at `cap` ops per key so new runs adapt quickly."""
+        rows: list[dict[str, float | str]] = []
+        for (endpoint, side, tkey), st in self.stats.items():
+            scaled = Stats(**asdict(st))
+            if scaled.n > cap:
+                scaled.scale(cap / scaled.n)
+            rows.append({"endpoint": endpoint, "side": side, "type": tkey, **asdict(scaled)})
+        return {"stats": rows}
+
+    def load_json(self, data: dict[str, list[dict[str, float | str]]]) -> None:
+        for row in data.get("stats", []):
+            key = (str(row["endpoint"]), str(row["side"]), str(row["type"]))
+            st = Stats(**{f: float(row[f]) for f in ("n", "s", "t", "ss", "st", "c", "sc")})
+            self.update({key: st}, time.monotonic())

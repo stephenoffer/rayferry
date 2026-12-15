@@ -1,0 +1,101 @@
+"""The scan side of a run: ranges still to list, listings in flight, and the shards of small
+files they wrote, loaded into the plan as its size queues run low."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from itertools import zip_longest
+from typing import Any
+
+import ray
+from ray.exceptions import RayError, RayTaskError
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+from rayferry import cluster
+from rayferry.ledger import Ledger
+from rayferry.meta import Spec
+from rayferry.pack import LIMITS
+from rayferry.plan import Plan
+from rayferry.scan import ScanConfig, ScanInfo, Work, from_table, scan_task
+
+QUEUED_LOW = 20_000  # load scan shards below this many queued files
+# Shards loaded together, their files interleaved. Each shard is one contiguous key range;
+# interleaved, every unit reads (and writes) keys from as many places in the key space, which
+# an object store serves from as many partitions instead of one hot range at a time.
+SPREAD = 8
+RELIST = 3  # times a range is listed again after its node was lost
+
+
+class Listing:
+    def __init__(self, src: Spec, dst: Spec, cfg: ScanConfig, plan: Plan,
+                 ledger: Ledger) -> None:
+        self.src, self.dst, self.cfg, self.plan, self.ledger = src, dst, cfg, plan, ledger
+        self.todo: list[Work] = []
+        self.running: dict[Any, tuple[Any, Work]] = {}  # info ref -> (table ref, range)
+        self.lost: dict[int, int] = {}  # id(work): times its scan was lost with a node
+        self.early: set[Work] = set()  # listed on any node, before preflight
+        self.shards: list[tuple[Any, list[tuple[int, int]]]] = []
+        self.turn = 0
+
+    @property
+    def busy(self) -> bool:
+        return bool(self.todo or self.running or self.shards)
+
+    def step(self, nodes: list[cluster.Node], load: bool) -> None:
+        """Start listings, round robin over `nodes`, and load a shard if the queues run low.
+
+        Only nodes that passed preflight list: elsewhere a POSIX root may be another directory.
+        """
+        while self.todo and nodes and len(self.running) < max(4, 2 * len(nodes)):
+            work = self.todo.pop()
+            self.turn += 1
+            node = nodes[self.turn % len(nodes)]
+            refs: Any = scan_task.options(
+                scheduling_strategy=NodeAffinitySchedulingStrategy(node.id, soft=False),
+                max_retries=3, retry_exceptions=True,
+            ).remote(self.src, self.dst, work, self.cfg)  # num_returns=2: two refs
+            table, info = refs
+            self.running[info] = (table, work)
+        if not load or not self.shards:
+            return
+        queues = self.plan.queues
+        starved = [q for q in range(len(LIMITS)) if not queues.count[q]]
+        if sum(queues.count) >= QUEUED_LOW and not starved:
+            return
+        richness = [sum(h[q][0] for q in starved) or sum(c for c, _ in h) / 1e9
+                    for _, h in self.shards]
+        order = sorted(range(len(self.shards)), key=richness.__getitem__, reverse=True)
+        if sum(queues.count) < QUEUED_LOW or richness[order[0]] >= 1:
+            tables = [self.shards[i][0] for i in order[:SPREAD]]
+            for i in sorted(order[:SPREAD], reverse=True):
+                self.shards.pop(i)
+            lists = [from_table(t) for t in ray.get(tables)]
+            self.plan.add([f for group in zip_longest(*lists) for f in group if f is not None],
+                          count=False)
+
+    def adopt(self, started: Iterable[tuple[Work, Any]]) -> None:
+        """Take over listings started before preflight. One that fails, perhaps on a node
+        without access, is listed again on a node that passed."""
+        for work, (table, info) in started:
+            self.running[info] = (table, work)
+            self.early.add(work)
+
+    def done(self, info_ref: Any) -> str:
+        """Take a finished listing into the plan. Returns why the run must stop, or ""."""
+        table, work = self.running.pop(info_ref)
+        try:
+            info: ScanInfo = ray.get(info_ref)
+        except RayError as exc:  # its node or worker was lost, or it ran early: list again
+            if isinstance(exc, RayTaskError) and work not in self.early:  # failed after retries
+                return f"listing failed ({work}): {exc}"[:2000]
+            self.lost[id(work)] = lost = self.lost.get(id(work), 0) + 1
+            if lost > RELIST:
+                return f"listing failed ({work}): {exc}"[:2000]
+            self.todo.append(work)
+            return ""
+        self.todo.extend(info.work)
+        self.ledger.scanned(info)
+        self.plan.add(info.large, count=False)
+        if any(c for c, _ in info.hist):
+            self.shards.append((table, info.hist))
+        return ""

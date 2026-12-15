@@ -1,0 +1,113 @@
+# Command line
+
+```
+rayferry copy SRC DST [options]     copy what DST lacks or has differently
+rayferry move SRC DST [options]     copy, then delete each source file once its copy is safe
+rayferry sync SRC DST [options]     copy, then delete what DST has and SRC lacks
+rayferry scan SRC [options]         list SRC and report what a copy would move
+```
+
+## Recipes
+
+Copy across clouds and check every byte with CRC32C:
+
+```bash
+rayferry copy s3://data/train gs://backup/train --verify checksum
+```
+
+Make a bucket match a folder. Look first, and refuse to delete more than 1,000 files:
+
+```bash
+rayferry sync /mnt/data s3://backup/data --max-delete 1000 --dry-run
+rayferry sync /mnt/data s3://backup/data --max-delete 1000
+```
+
+Copy only Parquet files modified in the last day, and leave half of a 256-CPU cluster free:
+
+```bash
+rayferry copy s3://lake/events s3://lake/archive --include '*.parquet' --max-age 1d --max-cpus 128
+```
+
+Copy a list of files:
+
+```bash
+rayferry copy s3://ours/raw /mnt/nvme/raw --files-from wanted.txt
+```
+
+## Choosing files
+
+These work with every command, including `scan`.
+
+| Option | Meaning |
+|---|---|
+| `--include GLOB` | Only paths that match. Repeat it to allow several patterns. |
+| `--exclude GLOB` | Skip paths that match. Repeatable, and it wins over `--include`. |
+| `--min-size SIZE`, `--max-size SIZE` | Only files in this range. Units are binary: `512`, `64K`, `1.5G`, `10MiB`. |
+| `--min-age AGE`, `--max-age AGE` | Only files last modified at least, or at most, this long ago: `30s`, `15m`, `2h`, `7d`, `1w`. |
+| `--files-from FILE` | Only the paths in FILE, one per line, relative to SRC. `-` reads stdin and `#` starts a comment. |
+| `--symlinks follow\|skip` | Default `follow`. Links to directories are never followed, so there are no loops. |
+| `--src-opt KEY=VALUE` | An option for the source store. See [stores](stores.md). |
+
+Globs match the whole path relative to SRC, and `*` also matches `/`. So `*.parquet` finds Parquet
+files at any depth, and `logs/*` covers everything under `logs`.
+
+## Copying
+
+These work with `copy`, `move` and `sync`.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--overwrite if-different\|never\|always` | `if-different` | See below. |
+| `--verify size\|checksum` | `size` | `checksum` computes a CRC32C of every byte Rayferry reads. [What each store does with it](stores.md#checksums). |
+| `--server-side auto\|never` | `auto` | `auto` copies inside the store when both ends allow it. `never` sends every byte through the cluster. |
+| `--dry-run` | | List and report. Nothing is copied or deleted. |
+| `--max-cpus N` | all free CPUs | The most Ray CPUs to hold across the cluster. |
+| `--max-gbps N` | no cap | Cap on total bandwidth into the destination, in Gbit/s. |
+| `--max-delete N` | no cap | `sync` only. If more than N files would be deleted, delete none. |
+| `--state-dir PATH_OR_URI` | `~/.rayferry/<hash>` | Where the run keeps its [state](#state-directory). |
+| `--profile FILE` | | Load what an earlier run learned about speeds from FILE, and save the update there. |
+| `--abort-incomplete` | | If the run stops early, abort open multipart uploads instead of keeping them for resume. |
+| `--dst-opt KEY=VALUE` | | An option for the destination store. |
+
+`if-different` copies a file when the destination doesn't have it, when the sizes differ, or when
+both stores list a checksum and those differ. With no checksums to compare, it copies when the
+source was modified after the destination was written.
+
+`never` leaves every existing file alone. On S3, Google Cloud Storage, Azure and most filesystems
+the write itself is conditional, so a file that someone else creates during the run isn't replaced
+either. fsspec stores only get a check just before the write.
+
+## What `sync` deletes
+
+Deleting happens last, and only if every copy succeeded. Files that your filters leave out are left
+alone on both sides. If the source lists no files at all, nothing is deleted, because an empty
+source is more often a mistake than an instruction.
+
+## Output
+
+| Option | Meaning |
+|---|---|
+| `-q`, `--quiet` | No progress lines and no one-line summary. |
+| `-v`, `--verbose` | Log what the controller is doing every 30 seconds, and each estimate it lowers. |
+| `--json-progress` | One JSON progress object per second on stdout, before the summary. |
+| `--version` | Print the version. |
+
+Progress and logs go to stderr. Stdout carries only JSON. Its fields are described in the
+[Python API](python-api.md#the-summary).
+
+The exit code is 0 if everything was copied, 1 if any file failed or the run stopped early, and 2
+for a mistake in the command.
+
+## State directory
+
+Each pair of source and destination gets its own folder, so running the same command finds it
+again.
+
+| File | Contents |
+|---|---|
+| `summary.json` | The last run's summary |
+| `failures.parquet` | Every path that failed or was skipped, with the reason. Written only when there is something to list. |
+| `uploads.json` | Open multipart uploads and the parts that have arrived, for resume |
+| `profile.json` | Speeds learned so far, loaded at the next run |
+| `timeline.parquet` | One row per node per second: what it used and what it was estimated to handle |
+| `run.json` | When the run started, and which attempt it is |

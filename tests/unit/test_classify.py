@@ -1,0 +1,162 @@
+"""Each backend's errors map to the reaction they need: retry, slow down, skip, or stop."""
+
+import errno
+
+import pytest
+from azure.core import exceptions as az
+from botocore.exceptions import (
+    ClientError,
+    EndpointConnectionError,
+    NoCredentialsError,
+    PartialCredentialsError,
+)
+from google.api_core import exceptions as gexc
+
+from rayferry.backends.azure import Azure
+from rayferry.backends.base import SourceChanged, classify_os, delete_each, http_class
+from rayferry.backends.fsspec_ import Fsspec
+from rayferry.backends.gcs import GCS
+from rayferry.backends.posixfs import Posix
+from rayferry.backends.s3 import S3, _patient_session
+from rayferry.meta import Kind, Scope
+
+T, TH, NF, PRE, EX, P = (Kind.TRANSIENT, Kind.THROTTLED, Kind.NOT_FOUND, Kind.PRECONDITION,
+                         Kind.EXISTS, Kind.PERMANENT)
+
+
+def s3_error(code: str, status: int, headers: dict[str, str] | None = None) -> ClientError:
+    return ClientError({"Error": {"Code": code}, "ResponseMetadata": {
+        "HTTPStatusCode": status, "HTTPHeaders": headers or {}}}, "PutObject")
+
+
+@pytest.mark.parametrize(("exc", "kind", "scope"), [
+    (s3_error("SlowDown", 503, {"retry-after": "2"}), TH, Scope.ENDPOINT),
+    (s3_error("NoSuchKey", 404), NF, Scope.OP),
+    (s3_error("NoSuchUpload", 404), NF, Scope.OP),
+    (s3_error("PreconditionFailed", 412), PRE, Scope.OP),
+    (s3_error("AccessDenied", 403), P, Scope.OP),
+    (s3_error("InvalidObjectState", 403), P, Scope.OP),
+    (s3_error("ExpiredToken", 400), T, Scope.NODE),
+    (s3_error("NoSuchBucket", 404), P, Scope.RUN),
+    (s3_error("InternalError", 500), T, Scope.OP),
+    (s3_error("Weird", 502), T, Scope.OP),
+    (EndpointConnectionError(endpoint_url="https://x"), T, Scope.OP),
+    # Preflight proved the credentials: losing them later is a lookup that timed out.
+    (NoCredentialsError(), T, Scope.NODE),
+    (PartialCredentialsError(provider="env", cred_var="x"), P, Scope.RUN),
+])
+def test_s3(exc: BaseException, kind: Kind, scope: Scope) -> None:
+    c = object.__new__(S3).classify(exc)
+    assert (c.kind, c.scope) == (kind, scope)
+
+
+def test_s3_retry_after() -> None:
+    assert object.__new__(S3).classify(s3_error("SlowDown", 503, {"retry-after": "3"})
+                                        ).retry_after == 3.0
+
+
+@pytest.mark.parametrize(("exc", "kind", "scope"), [
+    (gexc.TooManyRequests("x"), TH, Scope.ENDPOINT),
+    (gexc.ServiceUnavailable("x"), TH, Scope.ENDPOINT),
+    (gexc.NotFound("x"), NF, Scope.OP),
+    (gexc.PreconditionFailed("x"), PRE, Scope.OP),
+    (gexc.Forbidden("x"), P, Scope.OP),
+    (gexc.InternalServerError("x"), T, Scope.OP),
+])
+def test_gcs(exc: BaseException, kind: Kind, scope: Scope) -> None:
+    c = object.__new__(GCS).classify(exc)
+    assert (c.kind, c.scope) == (kind, scope)
+
+
+def az_status(status: int) -> az.HttpResponseError:
+    exc = az.HttpResponseError(message="x")
+    exc.status_code = status
+    return exc
+
+
+@pytest.mark.parametrize(("exc", "kind", "scope"), [
+    (az.ResourceExistsError(message="x"), EX, Scope.OP),
+    (az.ResourceNotFoundError(message="x"), NF, Scope.OP),
+    (az.ResourceModifiedError(message="x"), PRE, Scope.OP),
+    (az_status(503), TH, Scope.ENDPOINT),
+    (az_status(500), T, Scope.OP),
+    (az_status(403), P, Scope.OP),
+    (az.ServiceRequestError("x"), T, Scope.OP),
+])
+def test_azure(exc: BaseException, kind: Kind, scope: Scope) -> None:
+    c = object.__new__(Azure).classify(exc)
+    assert (c.kind, c.scope) == (kind, scope)
+
+
+@pytest.mark.parametrize(("exc", "kind", "scope"), [
+    (SourceChanged("x"), PRE, Scope.OP),
+    (FileExistsError(), EX, Scope.OP),
+    (FileNotFoundError(), NF, Scope.OP),
+    (PermissionError(), P, Scope.OP),
+    (TimeoutError(), T, Scope.OP),
+    (OSError(errno.ENOSPC, "full"), P, Scope.RUN),
+    (OSError(errno.EDQUOT, "quota"), P, Scope.RUN),
+    (OSError(errno.EIO, "io"), T, Scope.OP),
+    (OSError(errno.ESTALE, "stale"), T, Scope.OP),
+    (ValueError("bug"), P, Scope.OP),
+])
+def test_os(exc: BaseException, kind: Kind, scope: Scope) -> None:
+    c = classify_os(exc)
+    assert (c.kind, c.scope) == (kind, scope)
+
+
+def test_fsspec_network_errors_are_transient() -> None:
+    timeout = type("ConnectTimeout", (Exception,), {})()
+    assert object.__new__(Fsspec).classify(timeout).kind is T
+
+
+@pytest.mark.parametrize(("status", "kind"), [
+    (429, TH), (503, TH), (404, NF), (412, PRE), (401, T), (408, T), (500, T), (400, P),
+    (403, P),
+])
+def test_http(status: int, kind: Kind) -> None:
+    assert http_class(status).kind is kind
+
+
+def test_deletes_raise_what_is_worth_retrying() -> None:
+    """A throttled delete must reach the worker's backoff, not vanish into a failed list."""
+    gcs = object.__new__(GCS)
+    errors = {"gone": gexc.NotFound("x"), "denied": gexc.Forbidden("x"),
+              "busy": gexc.TooManyRequests("x")}
+
+    def one(rel: str) -> None:
+        if rel in errors:
+            raise errors[rel]
+
+    assert delete_each(gcs, ["a", "gone", "denied", "b"], one) == ["denied"]
+    with pytest.raises(gexc.TooManyRequests):
+        delete_each(gcs, ["a", "busy"], one)
+
+
+def test_a_delete_that_cannot_succeed_fails_only_its_path() -> None:
+    """Held, leased or on a read-only mount: report the path, finish the rest of the move."""
+    posix = object.__new__(Posix)
+    errors: dict[str, Exception] = {
+        "gone": FileNotFoundError(), "denied": PermissionError(), "held": FileExistsError(),
+        "leased": SourceChanged("x"), "read-only": OSError(errno.EROFS, "ro"),
+        "slow": TimeoutError(),
+    }
+
+    def one(rel: str) -> None:
+        if rel in errors:
+            raise errors[rel]
+
+    names = ["a", "gone", "denied", "held", "leased", "read-only", "b"]
+    assert delete_each(posix, names, one) == ["denied", "held", "leased", "read-only"]
+    with pytest.raises(TimeoutError):
+        delete_each(posix, ["a", "slow"], one)
+
+
+def test_s3_looks_credentials_up_patiently(monkeypatch: pytest.MonkeyPatch) -> None:
+    """160 worker processes starting on one node asked EC2's metadata service once, for 1 s,
+    and 161 files were left uncopied. The user's own settings still win."""
+    monkeypatch.delenv("AWS_METADATA_SERVICE_NUM_ATTEMPTS", raising=False)
+    monkeypatch.setenv("AWS_METADATA_SERVICE_TIMEOUT", "2")
+    session = _patient_session()
+    assert session.get_config_variable("metadata_service_num_attempts") == 5
+    assert session.get_config_variable("metadata_service_timeout") == 2

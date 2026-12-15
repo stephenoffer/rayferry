@@ -1,0 +1,132 @@
+"""Bookkeeping and learning in the dispatcher (no Ray needed: only its pure parts run)."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+
+from rayferry import cluster, dispatch
+from rayferry.cluster import Node
+from rayferry.control import Resource, Signal
+from rayferry.dispatch import Dispatcher, Flight
+from rayferry.meta import Stats
+from rayferry.model import Model
+from rayferry.pack import alignment
+from rayferry.probe import Preflight
+
+EP = "file:///data|w|bytes"
+
+
+def test_finished_units_leave_no_demand_behind() -> None:
+    """Units finishing in another order than they started must not leave a rounding residue:
+    alignment() lets a unit past a full endpoint only when nothing else uses it."""
+    d = cast(Any, object.__new__(Dispatcher))
+    d.ep_used, d.ep_users = {}, {}
+    node = Node(id="n", cpu=8, ray_mem=1e9, probe=None, res={}, limit=8)
+    rates = [0.1, 0.2, 0.7, 1 / 3, 2 / 3, 3e8 / 7, 1.1e9 / 3]
+    flights = [Flight(cast(Any, SimpleNamespace(num_cpus=1.0, memory=1)),
+                      cast(Any, SimpleNamespace(demand={EP: r, "rx": r})), 0.0)
+               for r in rates]
+    for f in flights:
+        d._hold(f, node, 1)
+    for f in reversed(flights):
+        d._hold(f, node, -1)
+    assert d.ep_used[EP] == 0.0 and node.demand["rx"] == 0.0
+    big = cast(Any, SimpleNamespace(demand={EP: 5e8}))  # more than the endpoint's capacity
+    assert alignment(big, {EP: 1e8}, d.ep_used) is not None
+
+
+def test_every_finished_unit_teaches_the_model() -> None:
+    """A full cluster, the aim, sends almost every unit while its limits are busy. The model
+    once learned only from units sent into idle limits, so it stopped learning a few seconds
+    in and kept predicting tiny reads 1.5x too slow for the rest of a 1 TB run."""
+    d, node = learner()
+    key = ("s3://src", "r", "binary||")
+    for seconds in [0.03] + [0.01] * 9:  # the first unit is slow, the rest are not
+        d._learn(result({key: ops(seconds)}), node, 0.0)
+    assert d.model.params(*key).time(4096) < 0.015
+
+
+def test_the_signal_compares_ops_with_the_model_before_it_learns_them() -> None:
+    """Measured against a model that already holds them, slow ops would always look on time."""
+    d, node = learner()
+    d.ep_sig[("s3://src", "r")] = sig = Signal()
+    d._learn(result({("s3://src", "r", "binary||"): ops(0.06)}), node, 0.0)
+    sig.tick()
+    assert sig.short > 1.5  # 60 ms against the prior's ~30 ms
+
+
+def test_throttles_from_before_the_last_cut_are_ignored() -> None:
+    """A unit sent before an estimate's last cut was throttled at the old rate, and that cut
+    answered it: units report only when they finish, and late reports compounded the cut."""
+    d, node = learner()
+    d.cut_at["s3://src|r|ops"] = 10.0
+    d._learn(result({}, throttles={("s3://src", "r"): 3}), node, 5.0)
+    assert d.throttled == set()
+    d._learn(result({}, throttles={("s3://src", "r"): 3}), node, 11.0)
+    assert d.throttled == {("s3://src", "r")}
+
+
+def test_an_estimate_that_holds_work_back_is_binding() -> None:
+    """Two units of 218 reads/s fill 436 of a 560 estimate (78%) and a third does not fit:
+    use never reached the 85% an estimate needs to grow, and a 1 TB run idled 6 of 8 nodes
+    for ten minutes. Holding work back is what binding means."""
+    key = "s3://src|r|ops"
+    d, node = learner()
+    d.ep_res, d.ep_used, d.blocked = {key: Resource(560.0)}, {key: 436.0}, set()
+    d._candidates = lambda n: [SimpleNamespace(queue=0, demand={key: 218.0}, memory=1)]
+    assert d._choose(node, 0.0) is None
+    assert d.blocked == {key}
+
+
+def test_a_full_node_marks_the_estimate_that_set_the_refused_units_share() -> None:
+    d, _ = learner()
+    d.ep_res, d.ep_used, d.blocked = {}, {}, set()
+    node = cluster.new_node(cluster.NodeInfo("n", 32, 1e11, ""), None,
+                            Preflight(ok=True, cpu_limit=32.0, nic_bps=2e9, mem_limit=10**11))
+    node.held, node.running = 31.0, 5
+    d._candidates = lambda n: [SimpleNamespace(queue=0, demand={"rx": 2e8, "cpu": 0.5},
+                                               memory=1)]
+    assert d._choose(node, 0.0) is None  # 32 x 0.2 / 1.8 GB/s rounds up to 4: no room
+    assert node.blocked == {"rx"}
+
+
+def test_max_cpus_caps_each_nodes_share(monkeypatch: pytest.MonkeyPatch) -> None:
+    """--max-cpus 16 on two idle 32-CPU nodes: each may hold 8, leaving the rest free."""
+    d, _ = learner()
+    d.max_cpus, d.lost_since = 16.0, 0.0
+    monkeypatch.setattr(dispatch.ray, "cluster_resources", lambda: {"CPU": 64.0})
+    monkeypatch.setattr(dispatch.ray, "available_resources", lambda: {"CPU": 64.0})
+    d.nodes = {n: Node(id=n, cpu=32, ray_mem=1e9, probe=None, res={}, limit=32) for n in "ab"}
+    d._share()
+    assert [n.limit for n in d.nodes.values()] == [8.0, 8.0]
+
+
+def test_early_units_are_short() -> None:
+    """Until units report, the model is a guess: a copy prior ten times too fast once packed
+    hundreds of 4 s copies into units sized for 5 s, and they ran for 45."""
+    d, _ = learner()
+    d.explore_until = 0.0  # nothing sent yet
+    assert d._target() == 1.0
+    d.explore_until, d.listing = -1.0, SimpleNamespace(busy=True)  # exploring is over
+    assert d._target() == dispatch.TARGET
+
+
+def learner() -> tuple[Any, Node]:
+    d = cast(Any, object.__new__(Dispatcher))
+    d.model, d.ep_sig, d.throttled, d.cut_at = Model(), {}, set(), {}
+    d.route = SimpleNamespace(dst_ep="s3://dst")
+    return d, Node(id="n", cpu=8, ray_mem=1e9, probe=None, res={}, limit=8)
+
+
+def ops(seconds: float, n: int = 100) -> Stats:
+    st = Stats()
+    for _ in range(n):
+        st.add(4096, seconds, 0.0005)
+    return st
+
+
+def result(stats: dict[Any, Stats], throttles: dict[Any, int] | None = None) -> Any:
+    return SimpleNamespace(stats=stats, requests={}, transient=0, throttles=throttles or {})

@@ -1,0 +1,385 @@
+"""Amazon S3 and S3-compatible stores (MinIO, Ceph RGW, NetApp StorageGRID, ...)."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Sequence
+from dataclasses import replace
+from typing import Any
+from urllib.parse import urlparse
+
+import boto3
+import botocore.session
+from botocore import UNSIGNED
+from botocore.config import Config
+from botocore.exceptions import (
+    ClientError,
+    CredentialRetrievalError,
+    HTTPClientError,
+    NoCredentialsError,
+    PartialCredentialsError,
+)
+from botocore.exceptions import ConnectionError as BotoConnectionError
+
+from rayferry.backends.base import (
+    Attrs,
+    Caps,
+    GiB,
+    MiB,
+    SourceChanged,
+    TiB,
+    Writer,
+    b64crc,
+    classify_os,
+    http_class,
+    join,
+    option,
+    retry_after,
+    secret,
+    split_uri,
+)
+from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec, is_archived, type_key
+
+_THROTTLE = {
+    "SlowDown", "Throttling", "ThrottlingException", "RequestLimitExceeded", "TooManyRequests",
+    "TooManyRequestsException", "RequestThrottled", "ServiceUnavailable", "503",
+}
+_NODE = {"ExpiredToken", "ExpiredTokenException", "RequestTimeTooSkewed", "TokenRefreshRequired"}
+_RUN = {"NoSuchBucket", "InvalidAccessKeyId", "AccountProblem", "AllAccessDisabled",
+        "InvalidBucketName", "QuotaExceeded"}
+_NOT_FOUND = {"NoSuchKey", "NoSuchUpload", "NotFound", "404"}
+_PRECONDITION = {"PreconditionFailed", "InvalidPart", "InvalidPartOrder", "412"}
+_TRANSIENT = {"InternalError", "RequestTimeout", "ConditionalRequestConflict", "OperationAborted"}
+
+_HEADERS = {  # our attr name -> boto3 parameter / response field
+    "content_type": "ContentType",
+    "content_encoding": "ContentEncoding",
+    "cache_control": "CacheControl",
+    "content_disposition": "ContentDisposition",
+    "content_language": "ContentLanguage",
+}
+
+
+def _attrs_from(resp: dict[str, Any]) -> dict[str, str]:
+    out = {k: resp[v] for k, v in _HEADERS.items() if resp.get(v)}
+    out.update({f"meta:{k}": v for k, v in (resp.get("Metadata") or {}).items()})
+    return out
+
+
+def _headers(attrs: Attrs) -> dict[str, Any]:
+    out: dict[str, Any] = {v: attrs[k] for k, v in _HEADERS.items() if attrs.get(k)}
+    meta = {k[5:]: v for k, v in attrs.items() if k.startswith("meta:")}
+    if meta:
+        out["Metadata"] = meta
+    return out
+
+
+def _patient_session() -> botocore.session.Session:
+    """A botocore session that asks EC2's metadata service for credentials five times, 5 s
+    each, not once for 1 s: many worker processes starting together make it slow. The AWS_*
+    environment variables for these settings still win."""
+    session = botocore.session.Session()
+    for name, env in (("metadata_service_num_attempts", "AWS_METADATA_SERVICE_NUM_ATTEMPTS"),
+                      ("metadata_service_timeout", "AWS_METADATA_SERVICE_TIMEOUT")):
+        if env not in os.environ:
+            session.set_config_variable(name, 5)
+    return session
+
+
+class S3:
+    def __init__(self, spec: Spec) -> None:
+        _, netloc, self.prefix = split_uri(spec.uri)
+        user, _, self.bucket = netloc.rpartition("@")  # s3://anonymous@bucket, as in pyarrow
+        self.spec = spec
+        self.endpoint_url = option(spec, "endpoint_url")
+        self.profile = option(spec, "profile")
+        flag = lambda name, default: option(spec, name, default) == "true"  # noqa: E731
+        self.anonymous = user == "anonymous" or flag("anonymous", "false")
+        session = boto3.Session(botocore_session=_patient_session(), profile_name=self.profile,
+                                region_name=option(spec, "region"))
+        config = Config(
+            max_pool_connections=int(option(spec, "max_pool", "128") or 128),
+            retries={"max_attempts": 1, "mode": "standard"},  # rayferry owns retries
+            connect_timeout=10,
+            read_timeout=float(option(spec, "read_timeout", "120") or 120),
+            tcp_keepalive=True,
+            request_checksum_calculation="when_required",
+            response_checksum_validation="when_required",
+            s3={"addressing_style": option(spec, "addressing_style", "auto")},
+            use_fips_endpoint=flag("fips", "false"),
+            use_dualstack_endpoint=flag("dualstack", "false"),
+            user_agent_extra="rayferry",
+            signature_version=UNSIGNED if self.anonymous else None,  # public buckets
+        )
+        self.client = session.client("s3", endpoint_url=self.endpoint_url, config=config,
+                                     verify=option(spec, "ca_bundle") or None)
+        host = urlparse(self.endpoint_url).netloc if self.endpoint_url else ""
+        self.endpoint = f"s3://{host + '/' if host else ''}{self.bucket}"
+        self.network = True
+        self.read_kw: dict[str, Any] = {}
+        if flag("requester_pays", "false"):
+            self.read_kw["RequestPayer"] = "requester"
+        sse_c = secret(spec, "sse_c_key")
+        self.sse_c: dict[str, Any] = (
+            {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": sse_c} if sse_c else {})
+        self.write_kw: dict[str, Any] = {**self.read_kw, **self.sse_c}
+        for opt, param in (("storage_class", "StorageClass"), ("sse", "ServerSideEncryption"),
+                           ("kms_key_id", "SSEKMSKeyId"), ("acl", "ACL")):
+            if value := option(spec, opt):
+                self.write_kw[param] = value
+        express = self.bucket.endswith("--x-s3")  # directory buckets list unsorted
+        # AWS allows 50 TB objects (10,000 parts of up to 5 GiB); compatible stores vary.
+        default_max = 50 * 10**12 if not self.endpoint_url else 5 * TiB
+        self.caps = Caps(
+            multipart=True, min_part=5 * MiB, max_part=5 * GiB, max_parts=10_000,
+            max_object=int(option(spec, "max_object", str(default_max)) or default_max),
+            seekable=not express, conditional=flag("conditional", "true"),
+            native_crc=flag("checksums", "true"), key_limit=1024, delete_batch=1000,
+            copy_part=True,
+        )
+
+    def key(self, rel: str) -> str:
+        return join(self.prefix, rel)
+
+    def _base(self, rel_dir: str = "") -> str:
+        base = join(self.prefix, rel_dir)
+        return f"{base}/" if base else ""
+
+    def _meta(self, rel: str, obj: dict[str, Any]) -> FileMeta:
+        storage_class = obj.get("StorageClass", "") or ""
+        # A key ending in "/" (a directory marker) is an ordinary empty object between object
+        # stores; the scan turns it into a directory for POSIX destinations.
+        special = "archived" if is_archived(storage_class) else ""
+        modified = obj["LastModified"].timestamp()
+        return FileMeta(
+            rel=rel, size=obj.get("Size", obj.get("ContentLength", 0)), mtime=modified,
+            changed=modified, version=obj.get("ETag"),
+            type_key=type_key(rel, obj.get("ContentType"), storage_class,
+                              obj.get("ServerSideEncryption", "") or ""),
+            special=special,
+        )
+
+    def stat_root(self) -> str:
+        if not self.prefix:
+            return "dir"
+        children = self.client.list_objects_v2(Bucket=self.bucket, Prefix=self._base(),
+                                                MaxKeys=1, **self.read_kw)
+        if children.get("KeyCount", 0):
+            return "dir"
+        return "file" if self.head("") is not None else "missing"
+
+    def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
+        root, base = self._base(), self._base(rel_dir)
+        files: list[FileMeta] = []
+        dirs: list[str] = []
+        pages = self.client.get_paginator("list_objects_v2").paginate(
+            Bucket=self.bucket, Prefix=base, Delimiter="/", **self.read_kw)
+        for page in pages:
+            files += [self._meta(o["Key"][len(root):], o) for o in page.get("Contents", [])
+                      if o["Key"] != base]
+            dirs += [p["Prefix"][len(root):].rstrip("/") for p in page.get("CommonPrefixes", [])]
+        return files, dirs
+
+    def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
+        root = self._base()
+        kw: dict[str, Any] = {"Bucket": self.bucket, "Prefix": root, **self.read_kw}
+        if lo:
+            kw["StartAfter"] = root + lo
+        out: list[FileMeta] = []
+        for page in self.client.get_paginator("list_objects_v2").paginate(**kw):
+            for obj in page.get("Contents", []):
+                rel = obj["Key"][len(root):]
+                if hi is not None and rel > hi:
+                    return out, False
+                out.append(self._meta(rel, obj))
+                if len(out) >= limit:
+                    return out, True
+        return out, False
+
+    def head(self, rel: str) -> FileMeta | None:
+        try:
+            resp = self.client.head_object(Bucket=self.bucket, Key=self.key(rel),
+                                           **self.read_kw, **self.sse_c)
+        except ClientError as exc:
+            if self.classify(exc).kind is Kind.NOT_FOUND:
+                return None
+            raise
+        return replace(self._meta(rel, resp), attrs=tuple(sorted(_attrs_from(resp).items())))
+
+    def read(
+        self, rel: str, start: int, end: int | None, version: str | None,
+    ) -> tuple[bytes, dict[str, str]]:
+        kw: dict[str, Any] = {"Bucket": self.bucket, "Key": self.key(rel), **self.read_kw,
+                              **self.sse_c}
+        if version:
+            kw["IfMatch"] = version
+        if start or end is not None:
+            kw["Range"] = f"bytes={start}-{'' if end is None else end - 1}"
+        resp = self.client.get_object(**kw)
+        data = resp["Body"].read()
+        if end is not None and len(data) != end - start:
+            raise SourceChanged(f"{rel}: expected {end - start} bytes, got {len(data)}")
+        return data, _attrs_from(resp)
+
+    def _exists_error(self, exc: ClientError, rel: str, no_clobber: bool) -> BaseException:
+        """A 412 on a no-clobber write means the destination exists, not that the source moved."""
+        if no_clobber and self.classify(exc).kind is Kind.PRECONDITION:
+            if self.head(rel) is not None:
+                return FileExistsError(rel)
+            return SourceChanged(rel)
+        return exc
+
+    def write(
+        self, rel: str, data: bytes, attrs: Attrs, meta: FileMeta, no_clobber: bool,
+        crc: int | None,
+    ) -> None:
+        kw = {"Bucket": self.bucket, "Key": self.key(rel), "Body": data, **_headers(attrs),
+              **self.write_kw}
+        if no_clobber and self.caps.conditional:
+            kw["IfNoneMatch"] = "*"
+        if crc is not None and self.caps.native_crc:
+            kw["ChecksumCRC32C"] = b64crc(crc)
+        try:
+            self.client.put_object(**kw)
+        except ClientError as exc:
+            raise self._exists_error(exc, rel, no_clobber) from exc
+
+    def open_write(self, rel: str, attrs: Attrs, meta: FileMeta) -> Writer:
+        raise NotImplementedError("S3 uses multipart uploads for large files")
+
+    def mkdir(self, rel_dir: str) -> None:
+        return None
+
+    def flush(self) -> None:
+        return None
+
+    def mpu_start(self, rel: str, attrs: Attrs, meta: FileMeta, crc: bool) -> str:
+        kw = {"Bucket": self.bucket, "Key": self.key(rel), **_headers(attrs), **self.write_kw}
+        if crc and self.caps.native_crc:
+            kw.update(ChecksumAlgorithm="CRC32C", ChecksumType="FULL_OBJECT")
+        return self.client.create_multipart_upload(**kw)["UploadId"]
+
+    def mpu_part(
+        self, rel: str, upload_id: str, number: int, offset: int, data: bytes, crc: int | None,
+    ) -> str:
+        kw = {"Bucket": self.bucket, "Key": self.key(rel), "UploadId": upload_id,
+              "PartNumber": number, "Body": data, **self.read_kw, **self.sse_c}
+        if crc is not None and self.caps.native_crc:
+            kw["ChecksumCRC32C"] = b64crc(crc)
+        return self.client.upload_part(**kw)["ETag"]
+
+    def mpu_complete(
+        self, rel: str, upload_id: str, parts: Sequence[tuple[int, str, int, int | None]],
+        attrs: Attrs, meta: FileMeta, crc: int | None, no_clobber: bool,
+    ) -> None:
+        checked = crc is not None and self.caps.native_crc
+        plist = [
+            {"PartNumber": n, "ETag": etag,
+             **({"ChecksumCRC32C": b64crc(pcrc)} if checked and pcrc is not None else {})}
+            for n, etag, _, pcrc in sorted(parts)
+        ]
+        kw = {"Bucket": self.bucket, "Key": self.key(rel), "UploadId": upload_id,
+              "MultipartUpload": {"Parts": plist}, **self.read_kw, **self.sse_c}
+        if checked and crc is not None:
+            kw.update(ChecksumCRC32C=b64crc(crc), ChecksumType="FULL_OBJECT")
+        if no_clobber and self.caps.conditional:
+            kw["IfNoneMatch"] = "*"
+        try:
+            self.client.complete_multipart_upload(**kw)
+        except ClientError as exc:
+            raise self._exists_error(exc, rel, no_clobber) from exc
+
+    def mpu_abort(self, rel: str, upload_id: str) -> None:
+        try:
+            self.client.abort_multipart_upload(Bucket=self.bucket, Key=self.key(rel),
+                                               UploadId=upload_id, **self.read_kw)
+        except ClientError as exc:
+            if self.classify(exc).kind is not Kind.NOT_FOUND:
+                raise
+
+    def can_copy_from(self, src: object) -> bool:
+        # Only an anonymous read of a public source is known to work, not our identity's.
+        return (isinstance(src, S3) and src.endpoint_url == self.endpoint_url
+                and src.profile == self.profile and src.sse_c == self.sse_c
+                and not src.anonymous)
+
+    def _source(self, src: S3, rel: str, version: str | None) -> dict[str, Any]:
+        kw: dict[str, Any] = {"CopySource": {"Bucket": src.bucket, "Key": src.key(rel)}}
+        if version:
+            kw["CopySourceIfMatch"] = version
+        if src.sse_c:
+            kw.update(CopySourceSSECustomerAlgorithm="AES256",
+                      CopySourceSSECustomerKey=src.sse_c["SSECustomerKey"])
+        return kw
+
+    def copy(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
+        assert isinstance(src, S3)
+        kw = {"Bucket": self.bucket, "Key": self.key(rel), "MetadataDirective": "COPY",
+              **self._source(src, rel, meta.version), **self.write_kw}
+        if no_clobber and self.caps.conditional:
+            kw["IfNoneMatch"] = "*"
+        try:
+            self.client.copy_object(**kw)
+        except ClientError as exc:
+            raise self._exists_error(exc, rel, no_clobber) from exc
+
+    def copy_part(
+        self, src: object, rel: str, upload_id: str, number: int, start: int, end: int,
+        version: str | None,
+    ) -> str:
+        assert isinstance(src, S3)
+        resp = self.client.upload_part_copy(
+            Bucket=self.bucket, Key=self.key(rel), UploadId=upload_id, PartNumber=number,
+            CopySourceRange=f"bytes={start}-{end - 1}", **self._source(src, rel, version),
+            **self.read_kw, **self.sse_c)
+        return resp["CopyPartResult"]["ETag"]
+
+    def rename_from(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
+        raise NotImplementedError("S3 has no rename")
+
+    def delete(self, rels: Sequence[str]) -> list[str]:
+        failed: list[str] = []
+        for i in range(0, len(rels), 1000):
+            batch = rels[i:i + 1000]
+            resp = self.client.delete_objects(
+                Bucket=self.bucket, Delete={"Objects": [{"Key": self.key(r)} for r in batch],
+                                            "Quiet": True}, **self.read_kw)
+            root = self._base()
+            for e in resp.get("Errors", []):
+                err = ClientError({"Error": {"Code": e.get("Code", ""),  # e.g. SlowDown
+                                             "Message": e.get("Message", "")}}, "DeleteObjects")
+                c = self.classify(err)
+                if c.retryable:
+                    raise err
+                if c.kind is not Kind.NOT_FOUND:
+                    failed.append(e["Key"][len(root):])
+        return failed
+
+    def classify(self, exc: BaseException) -> Classified:
+        if isinstance(exc, ClientError):
+            code = str(exc.response.get("Error", {}).get("Code", ""))
+            meta = exc.response.get("ResponseMetadata", {})
+            status = int(meta.get("HTTPStatusCode", 0) or 0)
+            wait = retry_after(meta.get("HTTPHeaders"))
+            if code in _THROTTLE:
+                return Classified(Kind.THROTTLED, Scope.ENDPOINT, wait)
+            if code in _NODE:
+                return Classified(Kind.TRANSIENT, Scope.NODE)
+            if code in _RUN:
+                return Classified(Kind.PERMANENT, Scope.RUN)
+            if code in _NOT_FOUND:
+                return Classified(Kind.NOT_FOUND)
+            if code in _PRECONDITION:
+                return Classified(Kind.PRECONDITION)
+            if code in _TRANSIENT:
+                return Classified(Kind.TRANSIENT)
+            return http_class(status, wait) if status else Classified(Kind.PERMANENT)
+        if isinstance(exc, PartialCredentialsError):
+            return Classified(Kind.PERMANENT, Scope.RUN)
+        # Every node passed preflight with working credentials, so failing to find them later
+        # is a lookup that timed out (EC2's metadata service throttles), not missing ones.
+        if isinstance(exc, (NoCredentialsError, CredentialRetrievalError)):
+            return Classified(Kind.TRANSIENT, Scope.NODE)
+        if isinstance(exc, (BotoConnectionError, HTTPClientError)):
+            return Classified(Kind.TRANSIENT)
+        return classify_os(exc)

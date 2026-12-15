@@ -1,0 +1,131 @@
+import math
+
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from rayferry.backends.base import Caps, GiB, MiB, TiB
+from rayferry.meta import FileMeta, Op, OpKind
+from rayferry.model import Model
+from rayferry.pack import (
+    LADDER,
+    LIMITS,
+    MAX_PART,
+    MIN_PART,
+    RANGE,
+    Candidate,
+    Large,
+    Queues,
+    Route,
+    files_candidate,
+    ladder,
+    mem_round,
+    queue_of,
+    take_files,
+)
+
+S3 = Caps(multipart=True, min_part=5 * MiB, max_part=5 * GiB, max_parts=10_000,
+          max_object=5 * TiB, seekable=True, conditional=True, native_crc=True,
+          key_limit=1024, delete_batch=1000, copy_part=True)
+AZURE = Caps(multipart=True, min_part=1, max_part=4000 * MiB, max_parts=50_000,
+             max_object=190 * TiB, seekable=False, conditional=True, native_crc=False,
+             key_limit=1024, delete_batch=256, copy_part=True)
+POSIX = Caps(multipart=True, min_part=1, max_part=1 << 62, max_parts=1 << 31,
+             max_object=1 << 62, seekable=False, conditional=True, native_crc=False,
+             key_limit=4095, delete_batch=1000, copy_part=True)
+
+
+def carve_all(size: int, targets: list[int], caps: Caps) -> list[tuple[int, int, int]]:
+    large = Large(FileMeta("f", size))
+    parts = []
+    while large.offset < size:
+        parts.append(large.carve(targets[len(parts) % len(targets)], caps))
+        assert len(parts) <= caps.max_parts
+    return parts
+
+
+def check(parts: list[tuple[int, int, int]], size: int, caps: Caps) -> None:
+    offset = 0
+    for i, (number, start, end) in enumerate(parts):
+        assert number == i + 1
+        assert start == offset and end > start
+        assert end - start <= caps.max_part
+        if i < len(parts) - 1:
+            assert end - start >= caps.min_part
+        offset = end
+    assert offset == size
+    assert len(parts) <= caps.max_parts
+
+
+targets = st.lists(st.integers(MIN_PART, MAX_PART), min_size=1, max_size=20)
+
+
+@given(size=st.integers(1, 64 * GiB), targets=targets,
+       caps=st.sampled_from([S3, AZURE, POSIX]))
+@settings(max_examples=300, deadline=None)
+def test_parts_cover_the_file_within_limits(size: int, targets: list[int], caps: Caps) -> None:
+    check(carve_all(size, targets, caps), size, caps)
+
+
+@given(size=st.integers(1 * TiB, 5 * TiB), target=st.integers(MIN_PART, MAX_PART),
+       caps=st.sampled_from([S3, AZURE]))
+@settings(max_examples=20, deadline=None)
+def test_huge_files_fit_the_part_count(size: int, target: int, caps: Caps) -> None:
+    check(carve_all(size, [target], caps), size, caps)
+
+
+def test_redo_returns_the_same_range() -> None:
+    large = Large(FileMeta("f", 100 * MiB))
+    first = large.carve(16 * MiB, S3)
+    large.carve(16 * MiB, S3)
+    large.redo.append(first[0])
+    assert large.carve(64 * MiB, S3) == first
+
+
+@given(st.floats(0, 64), st.sampled_from([1.0, 2.0, 8.0, 32.0, 96.0]))
+def test_ladder_rounds_up_to_a_few_values(x: float, cpu: float) -> None:
+    level = ladder(x, cpu)
+    assert level <= cpu
+    assert level >= min(x, cpu) - 1e-9
+    assert level in LADDER or level == cpu
+
+
+@given(st.integers(0, 1 << 40))
+def test_memory_rounds_to_a_power_of_two(n: int) -> None:
+    m = mem_round(n)
+    assert m >= max(n, 1) and m >= 64 * MiB
+    assert m & (m - 1) == 0
+
+
+def test_queue_boundaries() -> None:
+    assert queue_of(0) == 0
+    assert queue_of(LIMITS[0] - 1) == 0
+    assert queue_of(LIMITS[0]) == 1
+    assert queue_of(LIMITS[-1]) == RANGE
+    assert math.isclose(LADDER[0], 1 / 64) and LADDER[-1] == 16
+
+
+def test_a_big_file_at_the_head_of_a_queue_is_a_unit_of_its_own() -> None:
+    """Units are sized from the queue's average file; the head can be far bigger."""
+    queues = Queues()
+    for i in range(100):
+        queues.push(Op(OpKind.COPY, FileMeta(f"small{i}", 20 * MiB)))
+    queues.push(Op(OpKind.COPY, FileMeta("huge", 4 * GiB)), front=True)
+    route = Route("gs://a", "gs://b", True, True, True, False, False, S3)
+    cand = Candidate(queue=3, n=40, threads=8, seconds=5.0, demand={}, memory=0)
+    unit = take_files(queues, cand, route, Model(), 1 << 30)
+    assert [op.file.rel for op in unit.ops if op.file] == ["huge"]
+    cand = Candidate(queue=3, n=40, threads=8, seconds=5.0, demand={}, memory=0)
+    assert len(take_files(queues, cand, route, Model(), 1 << 30).ops) == 40
+
+
+def test_copies_inside_a_store_run_whole_waves_on_many_threads() -> None:
+    """11,651 copies of ~96 MB inside S3, ~4 s each, went in units of ~16 copies: each lasted
+    as long as its slowest, its other threads idle. Such ops only wait on the store, so a
+    unit runs 128 threads, and only whole waves."""
+    route = Route("s3://a", "s3://b", True, True, True, False, False, S3)
+    queues = Queues()
+    for i in range(1000):
+        queues.push(Op(OpKind.COPY, FileMeta(f"f{i}", 96_000_000)))
+    cand = files_candidate(queues, 3, route, Model(), 5.0, 1 << 30, 5e8)
+    assert cand.threads == 128
+    assert cand.n % 128 == 0

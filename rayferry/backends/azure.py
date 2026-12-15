@@ -1,0 +1,328 @@
+"""Azure Blob Storage (block blobs), including ADLS Gen2 accounts through the blob endpoint."""
+
+from __future__ import annotations
+
+import base64
+import os
+import uuid
+from collections.abc import Sequence
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
+import requests
+from azure.core import MatchConditions
+from azure.core.exceptions import (
+    ClientAuthenticationError,
+    HttpResponseError,
+    ResourceExistsError,
+    ResourceModifiedError,
+    ResourceNotFoundError,
+    ServiceRequestError,
+    ServiceResponseError,
+)
+from azure.core.pipeline.transport import RequestsTransport
+from azure.storage.blob import (
+    BlobBlock,
+    BlobPrefix,
+    BlobSasPermissions,
+    BlobServiceClient,
+    ContentSettings,
+    generate_blob_sas,
+)
+from requests.adapters import HTTPAdapter
+
+from rayferry.backends.base import (
+    Attrs,
+    Caps,
+    MiB,
+    SourceChanged,
+    TiB,
+    Writer,
+    classify_os,
+    delete_each,
+    http_class,
+    join,
+    option,
+    retry_after,
+    secret,
+    split_uri,
+)
+from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec, type_key
+
+_CRC_KEY = "rayferry_crc32c"
+_FIELDS = ("content_type", "content_encoding", "cache_control", "content_disposition",
+           "content_language")
+
+
+def _settings(attrs: Attrs) -> ContentSettings:
+    return ContentSettings(
+        content_type=attrs.get("content_type"), content_encoding=attrs.get("content_encoding"),
+        cache_control=attrs.get("cache_control"),
+        content_disposition=attrs.get("content_disposition"),
+        content_language=attrs.get("content_language"),
+    )
+
+
+def _metadata(attrs: Attrs, crc: int | None) -> dict[str, str]:
+    meta = {k[5:]: v for k, v in attrs.items() if k.startswith("meta:")}
+    if crc is not None:
+        meta[_CRC_KEY] = str(crc)
+    return meta
+
+
+def _attrs(settings: Any, metadata: dict[str, str] | None) -> dict[str, str]:
+    out = {f: getattr(settings, f) for f in _FIELDS if settings and getattr(settings, f, None)}
+    out.update({f"meta:{k}": v for k, v in (metadata or {}).items() if k != _CRC_KEY})
+    return out
+
+
+def _block_id(upload_id: str, number: int) -> str:
+    return base64.b64encode(f"{upload_id}{number:08d}".encode()).decode()
+
+
+class Azure:
+    def __init__(self, spec: Spec) -> None:
+        scheme, netloc, path = split_uri(spec.uri)
+        self.spec = spec
+        if scheme in ("abfs", "abfss"):  # container@account.dfs.core.windows.net/prefix
+            container, _, host = netloc.partition("@")
+            account, prefix = host.split(".")[0], path
+            account_url = f"https://{account}.blob.core.windows.net"
+        elif scheme == "az":  # az://container/prefix with the account from options or env
+            container, prefix = netloc, path
+            account = option(spec, "account") or os.environ.get("AZURE_STORAGE_ACCOUNT", "")
+            account_url = option(spec, "account_url") or f"https://{account}.blob.core.windows.net"
+        else:  # https://account.blob.core.windows.net/container/prefix
+            container, _, prefix = path.partition("/")
+            account, account_url = netloc.split(".")[0], f"https://{netloc}"
+        session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=64, pool_maxsize=64,
+                                                max_retries=0)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
+        transport = RequestsTransport(session=session, session_owner=False,
+                                      connection_timeout=10, read_timeout=120)
+        common: dict[str, Any] = {"transport": transport, "retry_total": 0,
+                                  "max_single_put_size": 256 * MiB}
+        self.account_key = secret(spec, "account_key")
+        self.sas = secret(spec, "sas_token")
+        self.token_credential: Any = None
+        if conn := secret(spec, "connection_string"):
+            service = BlobServiceClient.from_connection_string(conn, **common)
+            self.account_key = self.account_key or (service.credential and getattr(
+                service.credential, "account_key", None))
+        elif self.account_key or self.sas:
+            service = BlobServiceClient(account_url, credential=self.account_key or self.sas,
+                                        **common)
+        else:
+            from azure.identity import DefaultAzureCredential
+
+            self.token_credential = DefaultAzureCredential()
+            service = BlobServiceClient(account_url, credential=self.token_credential, **common)
+        self.account = service.account_name or account
+        self.container_name, self.prefix = container, prefix
+        self.container = service.get_container_client(container)
+        self.tier = option(spec, "tier")
+        self.endpoint = f"az://{self.account}/{container}"
+        self.network = True
+        self.caps = Caps(
+            multipart=True, min_part=1, max_part=4000 * MiB, max_parts=50_000,
+            max_object=190 * TiB, seekable=False, conditional=True, native_crc=False,
+            key_limit=1024, delete_batch=256, copy_part=True,
+        )
+
+    def key(self, rel: str) -> str:
+        return join(self.prefix, rel)
+
+    def _client(self, rel: str) -> Any:
+        return self.container.get_blob_client(self.key(rel))
+
+    def _meta(self, rel: str, props: Any) -> FileMeta:
+        tier = str(props.blob_tier or "")
+        storage_class = "archive_tier" if tier.lower() == "archive" else tier
+        metadata = props.metadata or {}
+        crc = metadata.get(_CRC_KEY)
+        modified = props.last_modified.timestamp() if props.last_modified else 0.0
+        return FileMeta(
+            rel=rel, size=props.size or 0, mtime=modified, changed=modified, version=props.etag,
+            type_key=type_key(rel, props.content_settings.content_type, storage_class,
+                              "scope" if props.encryption_scope else ""),
+            crc32c=int(crc) if crc and crc.isdigit() else None,
+            attrs=tuple(sorted(_attrs(props.content_settings, metadata).items())),
+            special="archived" if storage_class == "archive_tier" else "",
+        )
+
+    def stat_root(self) -> str:
+        if not self.prefix:
+            return "dir"
+        if any(True for _ in self.container.list_blobs(name_starts_with=self.prefix + "/",
+                                                        results_per_page=1)):
+            return "dir"
+        return "file" if self.head("") is not None else "missing"
+
+    def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
+        root = f"{self.prefix}/" if self.prefix else ""
+        base = join(self.prefix, rel_dir)
+        base = f"{base}/" if base else ""
+        files: list[FileMeta] = []
+        dirs: list[str] = []
+        for item in self.container.walk_blobs(name_starts_with=base or None, delimiter="/",
+                                              include=["metadata"]):
+            if isinstance(item, BlobPrefix):
+                dirs.append(item.name[len(root):].rstrip("/"))
+            elif item.name != base:
+                files.append(self._meta(item.name[len(root):], item))
+        return files, dirs
+
+    def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
+        raise NotImplementedError("Azure listings are walked, not ranged")
+
+    def head(self, rel: str) -> FileMeta | None:
+        try:
+            return self._meta(rel, self._client(rel).get_blob_properties())
+        except ResourceNotFoundError:
+            return None
+
+    def read(
+        self, rel: str, start: int, end: int | None, version: str | None,
+    ) -> tuple[bytes, dict[str, str]]:
+        kw: dict[str, Any] = {"max_concurrency": 1}
+        if version:
+            kw.update(etag=version, match_condition=MatchConditions.IfNotModified)
+        if start or end is not None:
+            kw.update(offset=start, length=None if end is None else end - start)
+        stream = self._client(rel).download_blob(**kw)
+        data = stream.readall()
+        if end is not None and len(data) != end - start:
+            raise SourceChanged(f"{rel}: expected {end - start} bytes, got {len(data)}")
+        props = stream.properties
+        return data, _attrs(props.content_settings, props.metadata)
+
+    def _exists(self, rel: str, no_clobber: bool) -> dict[str, Any]:
+        return {"match_condition": MatchConditions.IfMissing} if no_clobber else {}
+
+    def write(
+        self, rel: str, data: bytes, attrs: Attrs, meta: FileMeta, no_clobber: bool,
+        crc: int | None,
+    ) -> None:
+        kw: dict[str, Any] = {"standard_blob_tier": self.tier} if self.tier else {}
+        try:
+            # Azure has no CRC32C of its own; with --verify checksum it checks an MD5 per request.
+            self._client(rel).upload_blob(
+                data, length=len(data), overwrite=not no_clobber, max_concurrency=1,
+                validate_content=crc is not None, content_settings=_settings(attrs),
+                metadata=_metadata(attrs, crc), **kw)
+        except (ResourceExistsError, ResourceModifiedError) as exc:
+            if no_clobber:
+                raise FileExistsError(rel) from exc
+            raise
+
+    def open_write(self, rel: str, attrs: Attrs, meta: FileMeta) -> Writer:
+        raise NotImplementedError("Azure uses block uploads for large files")
+
+    def mkdir(self, rel_dir: str) -> None:
+        return None
+
+    def flush(self) -> None:
+        return None
+
+    def mpu_start(self, rel: str, attrs: Attrs, meta: FileMeta, crc: bool) -> str:
+        return uuid.uuid4().hex[:16]  # blocks are staged against the blob; nothing to open
+
+    def mpu_part(
+        self, rel: str, upload_id: str, number: int, offset: int, data: bytes, crc: int | None,
+    ) -> str:
+        block = _block_id(upload_id, number)
+        self._client(rel).stage_block(block, data, length=len(data),
+                                      validate_content=crc is not None)
+        return block
+
+    def mpu_complete(
+        self, rel: str, upload_id: str, parts: Sequence[tuple[int, str, int, int | None]],
+        attrs: Attrs, meta: FileMeta, crc: int | None, no_clobber: bool,
+    ) -> None:
+        kw: dict[str, Any] = {"standard_blob_tier": self.tier} if self.tier else {}
+        try:
+            self._client(rel).commit_block_list(
+                [BlobBlock(block_id=etag) for _, etag, _, _ in sorted(parts)],
+                content_settings=_settings(attrs), metadata=_metadata(attrs, crc),
+                **self._exists(rel, no_clobber), **kw)
+        except (ResourceExistsError, ResourceModifiedError) as exc:
+            if no_clobber:
+                raise FileExistsError(rel) from exc
+            raise
+
+    def mpu_abort(self, rel: str, upload_id: str) -> None:
+        return None  # Azure discards uncommitted blocks after seven days
+
+    def can_copy_from(self, src: object) -> bool:
+        return isinstance(src, Azure) and src.account == self.account and (
+            bool(src.account_key or src.sas or src.token_credential))
+
+    def _source(self, rel: str) -> tuple[str, dict[str, Any]]:
+        """A URL the destination service can read, with whatever auth it needs."""
+        url = self._client(rel).url
+        if self.account_key:
+            sas = generate_blob_sas(self.account, self.container_name, self.key(rel),
+                                    account_key=self.account_key,
+                                    permission=BlobSasPermissions(read=True),
+                                    expiry=datetime.now(UTC) + timedelta(hours=2))
+            return f"{url}?{sas}", {}
+        if self.sas:
+            return f"{url}?{self.sas.lstrip('?')}", {}
+        token = self.token_credential.get_token("https://storage.azure.com/.default").token
+        return url, {"source_authorization": f"Bearer {token}"}
+
+    def copy(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
+        assert isinstance(src, Azure)
+        url, auth = src._source(rel)
+        kw: dict[str, Any] = {**auth}
+        if meta.version:
+            kw.update(source_etag=meta.version,
+                      source_match_condition=MatchConditions.IfNotModified)
+        try:
+            self._client(rel).upload_blob_from_url(url, overwrite=not no_clobber, **kw)
+        except (ResourceExistsError, ResourceModifiedError) as exc:
+            if no_clobber and self.head(rel) is not None:
+                raise FileExistsError(rel) from exc
+            raise SourceChanged(rel) from exc
+
+    def copy_part(
+        self, src: object, rel: str, upload_id: str, number: int, start: int, end: int,
+        version: str | None,
+    ) -> str:
+        assert isinstance(src, Azure)
+        url, auth = src._source(rel)
+        block = _block_id(upload_id, number)
+        self._client(rel).stage_block_from_url(block, url, source_offset=start,
+                                               source_length=end - start, **auth)
+        return block
+
+    def rename_from(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
+        raise NotImplementedError("block blobs have no rename")
+
+    def delete(self, rels: Sequence[str]) -> list[str]:
+        return delete_each(self, rels, lambda rel: self._client(rel).delete_blob())
+
+    def classify(self, exc: BaseException) -> Classified:
+        if isinstance(exc, ResourceExistsError):
+            return Classified(Kind.EXISTS)
+        if isinstance(exc, ResourceNotFoundError):
+            if getattr(exc, "error_code", None) == "ContainerNotFound":
+                return Classified(Kind.PERMANENT, Scope.RUN)
+            return Classified(Kind.NOT_FOUND)
+        if isinstance(exc, ResourceModifiedError):
+            return Classified(Kind.PRECONDITION)
+        if isinstance(exc, HttpResponseError):
+            status = int(exc.status_code or 0)
+            raw = getattr(exc.response, "headers", None)
+            headers = dict(raw) if raw is not None else None
+            if isinstance(exc, ClientAuthenticationError) and status == 401:
+                return Classified(Kind.TRANSIENT, Scope.NODE)
+            return http_class(status, retry_after(headers)) if status else Classified(
+                Kind.TRANSIENT)
+        if isinstance(exc, (ServiceRequestError, ServiceResponseError)):
+            return Classified(Kind.TRANSIENT)
+        if type(exc).__name__ == "CredentialUnavailableError":
+            return Classified(Kind.PERMANENT, Scope.RUN)
+        return classify_os(exc)

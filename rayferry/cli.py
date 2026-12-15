@@ -1,0 +1,191 @@
+"""rayferry copy|move|sync|scan: the command line."""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import logging
+import os
+import re
+import sys
+import time
+from typing import IO, Any
+
+from rayferry import TransferError, __version__, transfer
+
+GB = 1e9
+SIZES = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40, "p": 1 << 50}
+SECONDS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}
+
+
+def size(text: str) -> int:
+    """Bytes from 512, 64K, 1.5G or 10MiB: binary units, as rclone uses."""
+    m = re.fullmatch(r"\s*([\d.]+)\s*([kmgtp]?)(i?b)?\s*", text, re.IGNORECASE)
+    if not m:
+        raise argparse.ArgumentTypeError(f"not a size: {text!r} (try 512, 64K, 1.5G)")
+    return int(float(m[1]) * SIZES[m[2].lower()])
+
+
+def duration(text: str) -> float:
+    """Seconds from 90, 30s, 15m, 2h, 7d or 1w."""
+    m = re.fullmatch(r"\s*([\d.]+)\s*([smhdw]?)\s*", text, re.IGNORECASE)
+    if not m:
+        raise argparse.ArgumentTypeError(f"not a duration: {text!r} (try 30s, 15m, 7d)")
+    return float(m[1]) * SECONDS[m[2].lower()]
+
+
+def _pairs(values: list[str]) -> dict[str, str]:
+    out = {}
+    for item in values:
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise argparse.ArgumentTypeError(f"expected key=value, got {item!r}")
+        out[key] = value
+    return out
+
+
+def _parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="rayferry", description=__doc__)
+    p.add_argument("--version", action="version", version=f"rayferry {__version__}")
+    sub = p.add_subparsers(dest="command", required=True)
+    scan = sub.add_parser("scan", help="list SRC and report what a copy would move")
+    scan.add_argument("src")
+    helps = {"copy": "copy everything under SRC to DST", "move": "move everything under SRC "
+             "to DST", "sync": "copy, then delete what DST has and SRC lacks"}
+    for name, text in helps.items():
+        c = sub.add_parser(name, help=text)
+        c.add_argument("src")
+        c.add_argument("dst")
+        c.add_argument("--overwrite", choices=("never", "if-different", "always"),
+                       default="if-different")
+        c.add_argument("--verify", choices=("size", "checksum"), default="size")
+        c.add_argument("--server-side", choices=("auto", "never"), default="auto")
+        c.add_argument("--max-gbps", type=float, help="cap on total bandwidth, Gbit/s")
+        c.add_argument("--state-dir", help="where run state goes (a path or URI)")
+        c.add_argument("--profile", help="learned performance profile to load and save")
+        c.add_argument("--dry-run", action="store_true", help="scan and report, copy nothing")
+        c.add_argument("--abort-incomplete", action="store_true",
+                       help="abort open multipart uploads if the run stops early")
+        c.add_argument("--dst-opt", action="append", default=[], metavar="KEY=VALUE")
+        c.add_argument("--max-cpus", type=float,
+                       help="most Ray CPUs to hold across the cluster (default: all free)")
+        if name == "sync":
+            c.add_argument("--max-delete", type=int, metavar="N",
+                           help="delete nothing if the mirror would delete more than N files")
+    for c in sub.choices.values():
+        c.add_argument("--include", action="append", default=[], metavar="GLOB")
+        c.add_argument("--exclude", action="append", default=[], metavar="GLOB")
+        c.add_argument("--symlinks", choices=("follow", "skip"), default="follow")
+        c.add_argument("--min-size", type=size, default=0, help="skip smaller files (64K, 1G)")
+        c.add_argument("--max-size", type=size, help="skip larger files")
+        c.add_argument("--min-age", type=duration, help="skip files modified more recently (15m)")
+        c.add_argument("--max-age", type=duration, help="skip files modified longer ago (7d)")
+        c.add_argument("--files-from", type=argparse.FileType("r"), metavar="FILE",
+                       help="copy only the paths listed, one per line, relative to SRC (- reads "
+                            "stdin; # starts a comment)")
+        c.add_argument("--src-opt", action="append", default=[], metavar="KEY=VALUE")
+        c.add_argument("--json-progress", action="store_true",
+                       help="one JSON object per second on stdout")
+        c.add_argument("-q", "--quiet", action="store_true", help="no progress lines")
+        c.add_argument("-v", "--verbose", action="store_true")
+    return p
+
+
+class Progress:
+    def __init__(self, as_json: bool, out: IO[str]) -> None:
+        self.as_json, self.out, self.last, self.files = as_json, out, 0.0, 0
+
+    def __call__(self, p: dict[str, Any]) -> None:
+        if self.as_json:
+            print(json.dumps(p), file=self.out, flush=True)
+            return
+        now = time.monotonic()
+        if now - self.last < 5.0:
+            return
+        files_per_s = (p["files"] - self.files) / (now - self.last) if self.last else 0.0
+        self.last, self.files = now, p["files"]
+        print(f"[{p['t']:7.0f}s] {p['files']:,}/{p['files_planned']:,} files  "
+              f"{p['bytes'] / GB:,.1f}/{p['bytes_planned'] / GB:,.1f} GB  "
+              f"{p['bytes_per_s'] / GB:.2f} GB/s  {files_per_s:,.0f} files/s  "
+              f"same {p['same']:,}  failed {p['failed']:,}{eta(p, files_per_s)}",
+              file=sys.stderr, flush=True)
+
+
+def eta(p: dict[str, Any], files_per_s: float) -> str:
+    """Time left at the current rates: whichever of bytes and files will take longer, since
+    a run of many small files can have its bytes done long before its files."""
+    left = [(p[f"{k}_planned"] - p[k]) / rate for k, rate in
+            (("bytes", p["bytes_per_s"]), ("files", files_per_s)) if rate > 0]
+    if not left or p["files"] >= p["files_planned"]:
+        return ""
+    seconds = max(left)
+    return f"  ~{seconds / 60:.0f} min left" if seconds >= 90 else f"  ~{seconds:.0f} s left"
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the command. Only its JSON reaches stdout: for the run, file descriptor 1 points at
+    stderr, so whatever else writes there (a native library, Ray) cannot break `| jq`."""
+    sys.stdout.flush()
+    saved = os.dup(1)
+    os.dup2(2, 1)
+    try:  # and Python-level writes, wherever sys.stdout points (pytest, an embedding host)
+        with os.fdopen(os.dup(saved), "w") as out, contextlib.redirect_stdout(sys.stderr):
+            return _main(argv, out)
+    finally:
+        sys.stdout.flush()
+        os.dup2(saved, 1)
+        os.close(saved)
+
+
+def _main(argv: list[str] | None, out: IO[str]) -> int:
+    args = _parser().parse_args(argv)
+    logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    files = None
+    if args.files_from:
+        with args.files_from as f:
+            files = [line for line in f.read().splitlines() if not line.lstrip().startswith("#")]
+    common: dict[str, Any] = {
+        "include": args.include, "exclude": args.exclude, "symlinks": args.symlinks,
+        "src_options": _pairs(args.src_opt), "min_size": args.min_size,
+        "max_size": args.max_size, "min_age": args.min_age, "max_age": args.max_age,
+        "files_from": files,
+        "progress": None if args.quiet and not args.json_progress else Progress(
+            args.json_progress, out),
+    }
+    try:
+        if args.command == "scan":  # pair with an empty in-memory destination: everything counts
+            summary = transfer(args.src, "memory://rayferry-scan", dry_run=True, **common)
+        else:
+            summary = transfer(
+                args.src, args.dst, move=args.command == "move", overwrite=args.overwrite,
+                verify=args.verify, server_side=args.server_side, max_gbps=args.max_gbps,
+                dst_options=_pairs(args.dst_opt), state_dir=args.state_dir,
+                profile=args.profile, dry_run=args.dry_run,
+                abort_incomplete=args.abort_incomplete, max_cpus=args.max_cpus,
+                mirror=args.command == "sync", max_delete=getattr(args, "max_delete", None),
+                **common)
+    except (TransferError, ValueError) as exc:
+        print(f"rayferry: {exc}", file=sys.stderr)
+        return 1
+    if not args.quiet:
+        print(describe(summary), file=sys.stderr)
+    print(json.dumps(summary, indent=1), file=out, flush=True)
+    return 1 if summary.get("failed") else 0
+
+
+def describe(s: dict[str, Any]) -> str:
+    """The summary in one line, for people; the JSON on stdout is for programs."""
+    verb = "would copy" if s.get("dry_run") else "copied"
+    planned = f"{s['files_planned']:,} files, {s['bytes_planned'] / GB:,.1f} GB"
+    done = (f"{s['files']:,} files, {s['bytes'] / GB:,.1f} GB in {s['seconds']:,.0f} s "
+            f"({s['bytes_per_s'] * 8 / GB:.2f} Gbit/s)")
+    rest = ", ".join(f"{s[k]:,} {k}" for k in ("same", "skipped", "failed", "deleted", "removed")
+                     if s.get(k))
+    return f"rayferry: {verb} {planned if s.get('dry_run') else done}" + (
+        f"; {rest}" if rest else "") + (f"; see {s['state_dir']}" if s.get("failed") else "")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

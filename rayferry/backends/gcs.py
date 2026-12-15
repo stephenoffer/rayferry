@@ -1,0 +1,315 @@
+"""Google Cloud Storage. Multipart uses the XML API through google-auth's AuthorizedSession."""
+
+from __future__ import annotations
+
+import os
+import xml.etree.ElementTree as ET
+from collections.abc import Sequence
+from typing import Any
+from urllib.parse import quote
+from xml.sax.saxutils import escape
+
+import google.auth
+import requests
+from google.api_core import exceptions as gexc
+from google.auth import exceptions as auth_exc
+from google.auth.credentials import AnonymousCredentials
+from google.auth.transport.requests import AuthorizedSession
+from google.cloud import storage
+from requests.adapters import HTTPAdapter
+
+from rayferry.backends.base import (
+    Attrs,
+    Caps,
+    ChecksumMismatch,
+    GiB,
+    MiB,
+    SourceChanged,
+    TiB,
+    Writer,
+    b64crc,
+    classify_os,
+    crc_from_b64,
+    delete_each,
+    http_class,
+    join,
+    option,
+    retry_after,
+    split_uri,
+)
+from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec, type_key
+
+_FIELDS = ("content_type", "content_encoding", "cache_control", "content_disposition",
+           "content_language")
+_XML_HEADERS = {"content_type": "Content-Type", "content_encoding": "Content-Encoding",
+                "cache_control": "Cache-Control", "content_disposition": "Content-Disposition",
+                "content_language": "Content-Language"}
+
+
+# google-cloud-storage documents None as "no retries" but annotates these parameters narrowly.
+NO_RETRY: Any = None
+NO_CHECKSUM: Any = None
+TIMEOUT: Any = (10, 120)
+
+
+class GCSHTTPError(Exception):
+    def __init__(self, status: int, body: str, headers: dict[str, str]) -> None:
+        super().__init__(f"HTTP {status}: {body}")
+        self.status, self.headers = status, headers
+
+
+def _attrs(blob: storage.Blob) -> tuple[tuple[str, str], ...]:
+    out = {f: getattr(blob, f) for f in _FIELDS if getattr(blob, f)}
+    out.update({f"meta:{k}": v for k, v in (blob.metadata or {}).items()})
+    return tuple(sorted(out.items()))
+
+
+class GCS:
+    def __init__(self, spec: Spec) -> None:
+        _, self.bucket_name, self.prefix = split_uri(spec.uri)
+        self.spec = spec
+        api = option(spec, "endpoint") or os.environ.get("STORAGE_EMULATOR_HOST")
+        if api:
+            creds: Any = AnonymousCredentials()
+            project = option(spec, "project") or "rayferry"
+        else:
+            creds, project = google.auth.default(
+                scopes=["https://www.googleapis.com/auth/devstorage.full_control"])
+            project = option(spec, "project") or project
+        self.session = AuthorizedSession(creds)
+        adapter = HTTPAdapter(pool_connections=64, pool_maxsize=64,
+                                                max_retries=0)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
+        self.client = storage.Client(project=project, credentials=creds, _http=self.session,
+                                     client_options={"api_endpoint": api} if api else None)
+        self.user_project = option(spec, "user_project")
+        self.bucket = self.client.bucket(self.bucket_name, user_project=self.user_project)
+        self.xml = (api or "https://storage.googleapis.com").rstrip("/")
+        self.kms = option(spec, "kms_key_name")
+        self.storage_class = option(spec, "storage_class")
+        self.endpoint = f"gs://{self.bucket_name}"
+        self.network = True
+        self.caps = Caps(
+            multipart=True, min_part=5 * MiB, max_part=5 * GiB, max_parts=10_000,
+            max_object=5 * TiB, seekable=True, conditional=True, native_crc=True,
+            key_limit=1024, delete_batch=100, copy_part=False,
+        )
+
+    def key(self, rel: str) -> str:
+        return join(self.prefix, rel)
+
+    def _base(self, rel_dir: str = "") -> str:
+        base = join(self.prefix, rel_dir)
+        return f"{base}/" if base else ""
+
+    def _meta(self, rel: str, blob: storage.Blob) -> FileMeta:
+        modified = blob.updated.timestamp() if blob.updated else 0.0
+        return FileMeta(
+            rel=rel, size=blob.size or 0, mtime=modified, changed=modified,
+            version=str(blob.generation) if blob.generation else None,
+            type_key=type_key(rel, blob.content_type, blob.storage_class or "",
+                              "kms" if blob.kms_key_name else ""),
+            crc32c=crc_from_b64(blob.crc32c), attrs=_attrs(blob),
+        )
+
+    def stat_root(self) -> str:
+        if not self.prefix:
+            return "dir"
+        children = self.client.list_blobs(self.bucket, prefix=self._base(), max_results=1,
+                                          retry=NO_RETRY)
+        if any(True for _ in children):
+            return "dir"
+        return "file" if self.head("") is not None else "missing"
+
+    def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
+        root, base = self._base(), self._base(rel_dir)
+        pages = self.client.list_blobs(self.bucket, prefix=base or None, delimiter="/",
+                                       page_size=1000, retry=NO_RETRY)
+        files = [self._meta(b.name[len(root):], b) for b in pages if b.name != base]
+        prefixes: set[str] = getattr(pages, "prefixes", set())
+        dirs = [p[len(root):].rstrip("/") for p in sorted(prefixes)]
+        return files, dirs
+
+    def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
+        root = self._base()
+        # end_offset is exclusive, so ask for everything below hi's successor and stop past hi.
+        end = root + hi[:-1] + chr(ord(hi[-1]) + 1) if hi and ord(hi[-1]) < 0x10FFFF else None
+        blobs = self.client.list_blobs(
+            self.bucket, prefix=root or None, start_offset=root + lo if lo else None,
+            end_offset=end, page_size=1000, retry=NO_RETRY)
+        out: list[FileMeta] = []
+        for blob in blobs:
+            rel = blob.name[len(root):]
+            if rel == lo:  # start_offset is inclusive; ranges are start-after
+                continue
+            if hi is not None and rel > hi:
+                return out, False
+            out.append(self._meta(rel, blob))
+            if len(out) >= limit:
+                return out, True
+        return out, False
+
+    def head(self, rel: str) -> FileMeta | None:
+        blob = self.bucket.get_blob(self.key(rel), retry=NO_RETRY)
+        return None if blob is None else self._meta(rel, blob)
+
+    def read(
+        self, rel: str, start: int, end: int | None, version: str | None,
+    ) -> tuple[bytes, dict[str, str]]:
+        kw: dict[str, Any] = {"raw_download": True, "checksum": NO_CHECKSUM, "retry": NO_RETRY}
+        if version:
+            kw["if_generation_match"] = int(version)
+        if start or end is not None:  # GCS ranges are inclusive at the end
+            kw.update(start=start, end=None if end is None else end - 1)
+        data = self.bucket.blob(self.key(rel)).download_as_bytes(**kw)
+        if end is not None and len(data) != end - start:
+            raise SourceChanged(f"{rel}: expected {end - start} bytes, got {len(data)}")
+        return data, {}
+
+    def _blob(self, rel: str, attrs: Attrs) -> storage.Blob:
+        blob = self.bucket.blob(self.key(rel), kms_key_name=self.kms)
+        for field in _FIELDS:
+            if attrs.get(field):
+                setattr(blob, field, attrs[field])
+        meta = {k[5:]: v for k, v in attrs.items() if k.startswith("meta:")}
+        if meta:
+            blob.metadata = meta
+        if self.storage_class:
+            blob.storage_class = self.storage_class
+        return blob
+
+    def write(
+        self, rel: str, data: bytes, attrs: Attrs, meta: FileMeta, no_clobber: bool,
+        crc: int | None,
+    ) -> None:
+        blob = self._blob(rel, attrs)
+        if crc is not None:
+            blob.crc32c = b64crc(crc)  # sent with the upload; the server rejects a mismatch
+        try:
+            blob.upload_from_string(
+                data, content_type=attrs.get("content_type") or "application/octet-stream",
+                if_generation_match=0 if no_clobber else None, checksum=NO_CHECKSUM, retry=NO_RETRY)
+        except gexc.PreconditionFailed as exc:
+            raise FileExistsError(rel) from exc
+
+    def open_write(self, rel: str, attrs: Attrs, meta: FileMeta) -> Writer:
+        raise NotImplementedError("GCS uses multipart uploads for large files")
+
+    def mkdir(self, rel_dir: str) -> None:
+        return None
+
+    def flush(self) -> None:
+        return None
+
+    def _url(self, rel: str) -> str:
+        return f"{self.xml}/{self.bucket_name}/{quote(self.key(rel), safe='/~')}"
+
+    def _request(self, method: str, url: str, **kw: Any) -> requests.Response:
+        headers = kw.pop("headers", {})
+        if self.user_project:
+            headers["x-goog-user-project"] = self.user_project
+        resp = self.session.request(method, url, headers=headers, timeout=TIMEOUT, **kw)
+        if resp.status_code >= 300:
+            raise GCSHTTPError(resp.status_code, resp.text[:300], dict(resp.headers))
+        return resp
+
+    def mpu_start(self, rel: str, attrs: Attrs, meta: FileMeta, crc: bool) -> str:
+        headers = {h: attrs[k] for k, h in _XML_HEADERS.items() if attrs.get(k)}
+        headers.update({f"x-goog-meta-{k[5:]}": v for k, v in attrs.items()
+                        if k.startswith("meta:")})
+        if self.storage_class:
+            headers["x-goog-storage-class"] = self.storage_class
+        if self.kms:
+            headers["x-goog-encryption-kms-key-name"] = self.kms
+        resp = self._request("POST", self._url(rel) + "?uploads", headers=headers)
+        node = ET.fromstring(resp.content).find(".//{*}UploadId")
+        if node is None or not node.text:
+            raise GCSHTTPError(500, "no UploadId in response", {})
+        return node.text
+
+    def mpu_part(
+        self, rel: str, upload_id: str, number: int, offset: int, data: bytes, crc: int | None,
+    ) -> str:
+        headers = {"x-goog-hash": f"crc32c={b64crc(crc)}"} if crc is not None else {}
+        resp = self._request(
+            "PUT", f"{self._url(rel)}?partNumber={number}&uploadId={quote(upload_id)}",
+            data=data, headers=headers)
+        return resp.headers["ETag"]
+
+    def mpu_complete(
+        self, rel: str, upload_id: str, parts: Sequence[tuple[int, str, int, int | None]],
+        attrs: Attrs, meta: FileMeta, crc: int | None, no_clobber: bool,
+    ) -> None:
+        body = "".join(f"<Part><PartNumber>{n}</PartNumber><ETag>{escape(etag)}</ETag></Part>"
+                       for n, etag, _, _ in sorted(parts))
+        headers = {"x-goog-if-generation-match": "0"} if no_clobber else {}
+        try:
+            self._request("POST", f"{self._url(rel)}?uploadId={quote(upload_id)}",
+                          data=f"<CompleteMultipartUpload>{body}</CompleteMultipartUpload>",
+                          headers=headers)
+        except GCSHTTPError as exc:
+            if exc.status == 412 and no_clobber:
+                raise FileExistsError(rel) from exc
+            raise
+        if crc is not None:
+            blob = self.bucket.get_blob(self.key(rel), retry=NO_RETRY)
+            if blob is not None and crc_from_b64(blob.crc32c) != crc:
+                blob.delete(if_generation_match=blob.generation, retry=NO_RETRY)
+                raise ChecksumMismatch(rel)
+
+    def mpu_abort(self, rel: str, upload_id: str) -> None:
+        try:
+            self._request("DELETE", f"{self._url(rel)}?uploadId={quote(upload_id)}")
+        except GCSHTTPError as exc:
+            if exc.status != 404:
+                raise
+
+    def can_copy_from(self, src: object) -> bool:
+        return isinstance(src, GCS) and src.xml == self.xml
+
+    def copy(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
+        assert isinstance(src, GCS)
+        source = src.bucket.blob(src.key(rel))
+        dest = self._blob(rel, {})
+        token = None
+        try:
+            while True:
+                token, _, _ = dest.rewrite(
+                    source, token=token,
+                    if_source_generation_match=int(meta.version) if meta.version else None,
+                    if_generation_match=0 if no_clobber else None, retry=NO_RETRY)
+                if token is None:
+                    return
+        except gexc.PreconditionFailed as exc:
+            if no_clobber and self.head(rel) is not None:
+                raise FileExistsError(rel) from exc
+            raise SourceChanged(rel) from exc
+
+    def copy_part(
+        self, src: object, rel: str, upload_id: str, number: int, start: int, end: int,
+        version: str | None,
+    ) -> str:
+        raise NotImplementedError("GCS rewrites whole objects server-side")
+
+    def rename_from(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
+        raise NotImplementedError("GCS has no rename")
+
+    def delete(self, rels: Sequence[str]) -> list[str]:
+        return delete_each(self, rels,
+                           lambda rel: self.bucket.delete_blob(self.key(rel), retry=NO_RETRY))
+
+    def classify(self, exc: BaseException) -> Classified:
+        if isinstance(exc, GCSHTTPError):
+            return http_class(exc.status, retry_after(exc.headers))
+        if isinstance(exc, gexc.GoogleAPICallError):
+            resp = exc.response
+            headers = dict(resp.headers) if resp is not None and hasattr(resp, "headers") else None
+            return http_class(int(exc.code or 500), retry_after(headers))
+        if isinstance(exc, auth_exc.DefaultCredentialsError):
+            return Classified(Kind.PERMANENT, Scope.RUN)
+        if isinstance(exc, auth_exc.RefreshError):
+            return Classified(Kind.TRANSIENT, Scope.NODE)
+        if isinstance(exc, (auth_exc.TransportError, requests.exceptions.RequestException)):
+            return Classified(Kind.TRANSIENT)
+        return classify_os(exc)

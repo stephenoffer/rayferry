@@ -1,0 +1,69 @@
+# Python API
+
+```python
+import rayferry
+
+summary = rayferry.transfer("s3://source/data", "/mnt/nvme/data", verify="checksum")
+```
+
+`transfer(src, dst, **options)` does what the command line does and returns the summary as a dict.
+If Ray is already initialized it uses that session. Otherwise it joins a running cluster, or starts
+Ray on this machine.
+
+## Options
+
+All are keyword-only. Those with a command-line twin behave [the same way](cli.md).
+
+| Argument | Default | Notes |
+|---|---|---|
+| `move` | `False` | Delete each source file once its copy is safe. |
+| `mirror` | `False` | What `sync` does. Can't be combined with `move`. |
+| `max_delete` | `None` | With `mirror`, delete nothing if more files than this would go. |
+| `overwrite` | `"if-different"` | Or `"never"`, `"always"`. |
+| `verify` | `"size"` | Or `"checksum"`. |
+| `server_side` | `"auto"` | Or `"never"`. |
+| `include`, `exclude` | `()` | Lists of globs. |
+| `min_size`, `max_size` | `0`, `None` | Bytes. |
+| `min_age`, `max_age` | `None` | Seconds. |
+| `files_from` | `None` | An iterable of paths relative to `src`. |
+| `symlinks` | `"follow"` | Or `"skip"`. |
+| `max_cpus` | `None` | Ray CPUs to hold across the cluster. |
+| `max_gbps` | `None` | Gbit/s into the destination. |
+| `src_options`, `dst_options` | `None` | Dicts of [store options](stores.md), with string values. |
+| `state_dir`, `profile` | `None` | As on the command line. |
+| `dry_run`, `abort_incomplete` | `False` | As on the command line. |
+| `progress` | `None` | A function called about once a second with a dict. |
+
+## The summary
+
+| Key | Meaning |
+|---|---|
+| `files`, `bytes` | Copied in this run |
+| `seconds`, `bytes_per_s` | How long it took, and the average rate |
+| `files_planned`, `bytes_planned` | What the listing said needed copying |
+| `listed`, `same` | Files seen at the source, and those already at the destination |
+| `failed` | Files that could not be copied, or source files a move could not delete |
+| `skipped` | Files that appeared at the destination during an `overwrite="never"` run |
+| `vanished` | Files deleted from the source after they were listed |
+| `special` | Files that can't be copied as they are, such as FIFOs and archived objects |
+| `deleted` | Source files deleted by a move. 0 when the files were renamed instead. |
+| `removed` | Destination files deleted by `mirror`, or that a dry run would delete |
+| `route` | `streamed`, `server-side` or `rename` |
+| `nodes`, `ray` | Nodes used, and whether Ray was `existing`, a `cluster` or `local` |
+| `attempt` | 1 for a new run, more for a resumed one |
+| `state_dir` | Where the [state files](cli.md#state-directory) are |
+| `first_problems` | The first ten problems, as text |
+
+The progress dict has `t` (seconds so far), `files`, `bytes`, `bytes_per_s` over the last 10
+seconds, the two `_planned` totals and the same counters. The planned totals grow while the source
+is still being listed.
+
+## Errors
+
+`transfer` returns normally when some files fail, so check `summary["failed"]`. It raises:
+
+- `rayferry.TransferError` if the run can't start (the source is missing, or no node can reach both
+  ends) or stops early. Running the same call again resumes.
+- `ValueError` for options that don't make sense, such as `mirror` with `move`.
+
+[`examples/report_progress.py`](../examples/report_progress.py) handles all three outcomes.

@@ -1,0 +1,286 @@
+"""The Ray task that moves bytes: one unit's ops on a thread pool, with retries and timing."""
+
+from __future__ import annotations
+
+import contextlib
+import math
+import random
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any, TypeVar
+
+import google_crc32c
+import ray
+
+from rayferry.backends import open_backend
+from rayferry.backends.base import Backend, MiB
+from rayferry.meta import (
+    Classified,
+    FileMeta,
+    Kind,
+    Op,
+    OpKind,
+    OpResult,
+    Outcome,
+    Scope,
+    StatKey,
+    Stats,
+    Unit,
+    UnitResult,
+)
+
+ATTEMPTS = 8
+BACKOFF_BASE, BACKOFF_CAP = 0.1, 20.0
+RETRY_WINDOW = 600.0  # no new attempt this long after an op first started
+STREAM_CHUNK = 64 * MiB
+T = TypeVar("T")
+
+
+class PhaseError(Exception):
+    def __init__(self, side: str, endpoint: str, classified: Classified, exc: BaseException):
+        super().__init__(f"{side}:{endpoint}: {type(exc).__name__}: {exc}"[:500])
+        self.side, self.endpoint, self.classified = side, endpoint, classified
+
+
+class TokenBucket:
+    """Limits op starts per second across the unit's threads. The burst is a second's worth
+    and at least one op per thread, so the first wave starts at once, as predicted."""
+
+    def __init__(self, rate: float, threads: int) -> None:
+        self.rate, self.burst = rate, max(rate, threads, 1.0)
+        self.tokens, self.stamp = self.burst, time.monotonic()
+        self.lock = threading.Lock()
+
+    def take(self) -> None:
+        if math.isinf(self.rate):
+            return
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                self.tokens = min(self.burst, self.tokens + (now - self.stamp) * self.rate)
+                self.stamp = now
+                if self.tokens >= 1.0:
+                    self.tokens -= 1.0
+                    return
+                wait = (1.0 - self.tokens) / self.rate
+            time.sleep(wait)
+
+
+class Meter:
+    """Thread-safe counters a unit returns: per-key sufficient statistics and error counts."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.stats: dict[StatKey, Stats] = {}
+        self.requests: dict[tuple[str, str], int] = {}
+        self.throttles: dict[tuple[str, str], int] = {}
+        self.read = self.written = self.transient = 0
+
+    def timed(self, backend: Backend, side: str, tkey: str, size: int,
+              fn: Callable[..., T], *args: Any) -> T:
+        t, c = time.perf_counter(), time.thread_time()
+        try:
+            result = fn(*args)
+        except PhaseError:
+            raise
+        except Exception as exc:
+            raise PhaseError(side, backend.endpoint, backend.classify(exc), exc) from exc
+        seconds, cpu = time.perf_counter() - t, time.thread_time() - c
+        with self.lock:
+            self.stats.setdefault((backend.endpoint, side, tkey), Stats()).add(size, seconds, cpu)
+            key = (backend.endpoint, side)
+            self.requests[key] = self.requests.get(key, 0) + 1
+            if side == "r":
+                self.read += size
+            elif side == "w":
+                self.written += size
+        return result
+
+    def failed(self, err: PhaseError) -> None:
+        with self.lock:
+            self.transient += 1
+            if err.classified.kind is Kind.THROTTLED:
+                key = (err.endpoint, err.side)
+                self.throttles[key] = self.throttles.get(key, 0) + 1
+
+
+def _crc(data: bytes, verify: bool) -> int | None:
+    return google_crc32c.value(data) if verify else None
+
+
+@dataclass(frozen=True, slots=True)
+class Ctx:
+    unit: Unit
+    src: Backend
+    dst: Backend
+    meter: Meter
+
+
+def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    tkey = f.type_key
+    data, attrs = (b"", {}) if f.size == 0 and f.version else x.meter.timed(
+        x.src, "r", tkey, f.size, x.src.read, f.rel, 0, None, f.version)
+    if f.version and len(data) != f.size:
+        raise PhaseError("r", x.src.endpoint, Classified(Kind.PRECONDITION),
+                         ValueError(f"size {len(data)} != {f.size}"))
+    crc = _crc(data, x.unit.verify)
+    if crc is not None and f.crc32c is not None and f.version and crc != f.crc32c:
+        raise PhaseError("r", x.src.endpoint, Classified(Kind.TRANSIENT),
+                         ValueError("source CRC32C mismatch"))
+    x.meter.timed(x.dst, "w", tkey, len(data), x.dst.write, f.rel, data,
+                  {**dict(f.attrs), **attrs}, f, x.unit.no_clobber, crc)
+    return OpResult(i, Outcome.DONE, crc32c=crc)
+
+
+def _part(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    data, _ = x.meter.timed(x.src, "r", f.type_key, op.end - op.start, x.src.read, f.rel,
+                            op.start, op.end, f.version)
+    crc = _crc(data, x.unit.verify)
+    etag = x.meter.timed(x.dst, "w", f.type_key, len(data), x.dst.mpu_part, f.rel,
+                         op.upload_id, op.part, op.start, data, crc)
+    return OpResult(i, Outcome.DONE, etag=etag, crc32c=crc)
+
+
+def _copy(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    x.meter.timed(x.dst, "c", f.type_key, f.size, x.dst.copy, x.src, f.rel, f,
+                  x.unit.no_clobber)
+    return OpResult(i, Outcome.DONE)
+
+
+def _copy_part(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    etag = x.meter.timed(x.dst, "c", f.type_key, op.end - op.start, x.dst.copy_part, x.src,
+                         f.rel, op.upload_id, op.part, op.start, op.end, f.version)
+    return OpResult(i, Outcome.DONE, etag=etag)
+
+
+def _rename(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    x.meter.timed(x.dst, "c", f.type_key, f.size, x.dst.rename_from, x.src, f.rel, f,
+                  x.unit.no_clobber)
+    return OpResult(i, Outcome.DONE)
+
+
+def _start(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    fresh = x.meter.timed(x.src, "m", "", 0, x.src.head, f.rel)
+    if fresh is None:
+        return OpResult(i, Outcome.VANISHED)
+    attrs = fresh.attrs or f.attrs
+    upload = x.meter.timed(x.dst, "m", "", 0, x.dst.mpu_start, f.rel, dict(attrs), fresh,
+                           x.unit.verify)
+    return OpResult(i, Outcome.DONE, etag=upload, meta=fresh, attrs=attrs)
+
+
+def _finalize(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    x.meter.timed(x.dst, "m", "", 0, x.dst.mpu_complete, f.rel, op.upload_id, op.parts,
+                  dict(op.attrs), f, op.crc32c, x.unit.no_clobber)
+    return OpResult(i, Outcome.DONE)
+
+
+def _abort(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    x.meter.timed(x.dst, "m", "", 0, x.dst.mpu_abort, f.rel, op.upload_id)
+    return OpResult(i, Outcome.DONE)
+
+
+def _stream_op(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    return OpResult(i, Outcome.DONE, crc32c=_stream(f, x.unit, x.src, x.dst, x.meter))
+
+
+HANDLERS: dict[OpKind, Callable[[int, Op, FileMeta, Ctx], OpResult]] = {
+    OpKind.FILE: _file, OpKind.PART: _part, OpKind.STREAM: _stream_op, OpKind.COPY: _copy,
+    OpKind.COPY_PART: _copy_part, OpKind.RENAME: _rename, OpKind.START: _start,
+    OpKind.FINALIZE: _finalize, OpKind.ABORT: _abort,
+}
+
+
+def _execute(i: int, op: Op, x: Ctx, bucket: TokenBucket) -> OpResult:
+    bucket.take()
+    if op.kind is OpKind.DELETE:
+        failed = x.meter.timed(x.src, "m", "", 0, x.src.delete, op.rels)
+        return OpResult(i, Outcome.DONE, failed_rels=tuple(failed))
+    assert op.file is not None
+    return HANDLERS[op.kind](i, op, op.file, x)
+
+
+def _stream(f: FileMeta, unit: Unit, src: Backend, dst: Backend, meter: Meter) -> int | None:
+    """Sequential ranges into a destination that has no multipart upload."""
+    writer = meter.timed(dst, "m", "", 0, dst.open_write, f.rel, dict(f.attrs), f)
+    crc: int | None = 0 if unit.verify else None
+    try:
+        for off in range(0, f.size, STREAM_CHUNK):
+            end = min(off + STREAM_CHUNK, f.size)
+            data, _ = meter.timed(src, "r", f.type_key, end - off, src.read, f.rel, off, end,
+                                  f.version)
+            if crc is not None:
+                crc = google_crc32c.extend(crc, data)
+            meter.timed(dst, "w", f.type_key, len(data), writer.write, data)
+        meter.timed(dst, "m", "", 0, writer.commit, unit.no_clobber)
+    except BaseException:
+        with contextlib.suppress(Exception):
+            writer.abort()
+        raise
+    return crc
+
+
+def _outcome(i: int, op: Op, err: PhaseError, stop: threading.Event) -> OpResult:
+    c, detail = err.classified, str(err)
+    if c.scope is Scope.RUN:
+        stop.set()
+        return OpResult(i, Outcome.FATAL, detail)
+    if c.kind is Kind.EXISTS:
+        return OpResult(i, Outcome.SKIPPED, detail)
+    if c.kind is Kind.NOT_FOUND:
+        source_side = err.side == "r" or op.kind in (OpKind.COPY, OpKind.RENAME)
+        return OpResult(i, Outcome.VANISHED if source_side else Outcome.CHANGED, detail)
+    if c.kind is Kind.PRECONDITION:
+        return OpResult(i, Outcome.CHANGED, detail)
+    if c.retryable:
+        return OpResult(i, Outcome.RETRY, detail)
+    return OpResult(i, Outcome.FAILED, detail)
+
+
+def _run_op(i: int, op: Op, x: Ctx, bucket: TokenBucket, stop: threading.Event) -> OpResult:
+    started = time.monotonic()
+    for attempt in range(ATTEMPTS):
+        if stop.is_set():
+            return OpResult(i, Outcome.RETRY, "run stopping")
+        try:
+            return _execute(i, op, x, bucket)
+        except PhaseError as err:
+            if not err.classified.retryable or err.classified.scope is Scope.RUN:
+                return _outcome(i, op, err, stop)
+            x.meter.failed(err)
+            if attempt + 1 == ATTEMPTS or time.monotonic() - started > RETRY_WINDOW:
+                return _outcome(i, op, err, stop)
+            delay = random.uniform(0, min(BACKOFF_CAP, BACKOFF_BASE * 2 ** attempt))
+            time.sleep(max(delay, err.classified.retry_after or 0.0))
+        except Exception as exc:  # a defect here must not fail the unit's other ops
+            return OpResult(i, Outcome.FAILED, f"internal error: {exc!r}"[:1000])
+    return OpResult(i, Outcome.RETRY, "attempts exhausted")
+
+
+@ray.remote
+def run_unit(unit: Unit) -> UnitResult:
+    """Execute a unit. Resources, placement and system retries are set by the dispatcher."""
+    started = time.monotonic()
+    src, dst = open_backend(unit.src), open_backend(unit.dst)
+    meter, bucket, stop = Meter(), TokenBucket(unit.ops_rate, unit.threads), threading.Event()
+    ctx = Ctx(unit, src, dst, meter)
+
+    def one(item: tuple[int, Op]) -> OpResult:
+        return _run_op(item[0], item[1], ctx, bucket, stop)
+
+    if unit.threads <= 1:
+        results = [one(item) for item in enumerate(unit.ops)]
+    else:
+        with ThreadPoolExecutor(unit.threads) as pool:
+            results = list(pool.map(one, enumerate(unit.ops)))
+    dst.flush()
+    if any(op.kind is OpKind.RENAME for op in unit.ops):
+        src.flush()
+    return UnitResult(
+        uid=unit.uid, duration=time.monotonic() - started, results=results, stats=meter.stats,
+        bytes_read=meter.read, bytes_written=meter.written, requests=meter.requests,
+        throttles=meter.throttles, transient=meter.transient,
+    )

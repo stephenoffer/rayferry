@@ -1,0 +1,178 @@
+"""What happens to each file as results come back: retries, multipart progress, resume."""
+
+import os
+from pathlib import Path
+from typing import Any, cast
+
+import google_crc32c
+import pytest
+
+from rayferry.backends.base import GiB, MiB
+from rayferry.ledger import Ledger
+from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome
+from rayferry.pack import Route
+from rayferry.plan import MAX_TRIES, Plan
+from rayferry.state import State
+from tests.unit.test_pack import S3
+
+
+class Source:
+    """Stands in for the source store: head() returns whatever is set for a path."""
+
+    def __init__(self) -> None:
+        self.files: dict[str, FileMeta] = {}
+
+    def head(self, rel: str) -> FileMeta | None:
+        return self.files.get(rel)
+
+
+ROUTE = Route("s3://a", "s3://b", True, True, False, False, False, S3)
+
+
+Setup = tuple[Plan, Ledger, State, Source]
+
+
+@pytest.fixture
+def setup(tmp_path: Path) -> Setup:
+    state = State(str(tmp_path / "state"), "s3://a", "s3://b", {})
+    ledger, src = Ledger(state), Source()
+    return Plan(ROUTE, cast(Any, src), state, ledger, move=True, verify=True), ledger, state, src
+
+
+def queued(plan: Plan) -> list[Op]:
+    return [op for q in plan.queues.files for op in q]
+
+
+def test_small_file_done_schedules_its_delete(setup: Setup) -> None:
+    plan, ledger, _, _ = setup
+    f = FileMeta("a", 10, version="v")
+    plan.add([f])
+    [op] = queued(plan)
+    plan.outcome(op, OpResult(0, Outcome.DONE))
+    assert ledger.done_files == 1 and ledger.done_bytes == 10
+    assert plan.deletes == ["a"]
+
+
+def test_retries_then_gives_up(setup: Setup) -> None:
+    plan, ledger, _, _ = setup
+    plan.add([FileMeta("a", 10)])
+    for _ in range(MAX_TRIES):
+        op = plan.queues.take(0, 1)[0]
+        plan.outcome(op, OpResult(0, Outcome.RETRY, "timeout"))
+        assert queued(plan) == [op]
+    plan.outcome(plan.queues.take(0, 1)[0], OpResult(0, Outcome.RETRY, "timeout"))
+    assert not queued(plan)
+    assert ledger.counts["failed"] == 1 and ledger.planned_files == 0
+
+
+def test_changed_source_is_planned_again_from_fresh_metadata(setup: Setup) -> None:
+    plan, ledger, _, src = setup
+    plan.add([FileMeta("a", 10, version="v1")])
+    src.files["a"] = FileMeta("a", 12, version="v2")
+    plan.outcome(plan.queues.take(0, 1)[0], OpResult(0, Outcome.CHANGED))
+    [op] = queued(plan)
+    assert op.file == src.files["a"]
+    assert ledger.planned_files == 1 and ledger.planned_bytes == 12
+
+
+@pytest.mark.parametrize(("outcome", "count"), [
+    (Outcome.VANISHED, "vanished"), (Outcome.SKIPPED, "skipped"), (Outcome.FAILED, "failed")])
+def test_settled_outcomes(setup: Setup, outcome: Outcome, count: str) -> None:
+    plan, ledger, _, _ = setup
+    plan.add([FileMeta("a", 10)])
+    plan.outcome(plan.queues.take(0, 1)[0], OpResult(0, outcome, "why"))
+    assert ledger.counts[count] == 1 and ledger.planned_files == 0
+    assert plan.deletes == []
+
+
+def run_parts(plan: Plan, data: bytes, part: int) -> None:
+    ops = []
+    while (large := plan.queues.largest()) is not None:
+        number, start, end = large.carve(part, S3)
+        plan.queues.reheap(large.meta.rel)
+        ops.append(Op(OpKind.PART, large.meta, start, end, number, large.upload_id))
+    for op in reversed(ops):  # results arrive in any order
+        crc = google_crc32c.value(data[op.start:op.end])
+        plan.outcome(op, OpResult(0, Outcome.DONE, etag=f"e{op.part}", crc32c=crc))
+
+
+def test_large_file_lifecycle(setup: Setup) -> None:
+    plan, ledger, state, _ = setup
+    data = os.urandom(260 * MiB)
+    f = FileMeta("big", len(data), version="v1")
+    plan.add([f])
+    plan.open_uploads(8)
+    start = plan.queues.meta.popleft()
+    assert start.kind is OpKind.START
+    plan.outcome(start, OpResult(0, Outcome.DONE, etag="u1", meta=f))
+    assert state.uploads["big"]["upload_id"] == "u1"
+    run_parts(plan, data, 64 * MiB)
+    [fin] = list(plan.queues.meta)
+    assert fin.kind is OpKind.FINALIZE and fin.upload_id == "u1"
+    assert [p[0] for p in fin.parts] == list(range(1, len(fin.parts) + 1))
+    assert sum(p[2] for p in fin.parts) == len(data)
+    assert fin.crc32c == google_crc32c.value(data)
+    plan.queues.meta.clear()
+    plan.outcome(fin, OpResult(0, Outcome.DONE))
+    assert "big" not in plan.queues.open and "big" not in state.uploads
+    assert ledger.done_files == 1 and ledger.done_bytes == len(data)
+    assert plan.deletes == ["big"] and plan.empty() is False
+    plan.flush_deletes(1000, final=True)
+    assert plan.queues.meta[0].rels == ("big",)
+
+
+def test_a_part_that_keeps_failing_abandons_the_upload(setup: Setup) -> None:
+    plan, ledger, state, _ = setup
+    f = FileMeta("big", GiB, version="v1")
+    plan.add([f])
+    plan.open_uploads(8)
+    plan.outcome(plan.queues.meta.popleft(), OpResult(0, Outcome.DONE, etag="u1", meta=f))
+    large = plan.queues.largest()
+    assert large is not None
+    number, start, end = large.carve(64 * MiB, S3)
+    op = Op(OpKind.PART, f, start, end, number, "u1")
+    for _ in range(MAX_TRIES):
+        plan.outcome(op, OpResult(0, Outcome.RETRY, "reset"))
+        assert large.carve(64 * MiB, S3)[0] == number  # the same part comes back
+    plan.outcome(op, OpResult(0, Outcome.RETRY, "reset"))
+    assert "big" not in plan.queues.open and "big" not in state.uploads
+    assert plan.queues.meta[-1].kind is OpKind.ABORT
+    assert ledger.counts["failed"] == 1
+
+
+def test_resume_keeps_finished_parts(setup: Setup) -> None:
+    plan, _, state, _ = setup
+    f = FileMeta("big", 300 * MiB, version="v1")
+    state.upload_opened("big", "u1", f.size, "v1", ())
+    state.part_started("big", 1, 0, 100 * MiB)
+    state.part_started("big", 2, 100 * MiB, 200 * MiB)
+    state.part_done("big", 1, "e1", 7)
+    plan.add([f])
+    large = plan.queues.open["big"]
+    assert large.upload_id == "u1" and large.offset == 200 * MiB
+    assert large.done == {1: ("e1", 7)} and large.redo == [2]
+    assert large.carve(64 * MiB, S3) == (2, 100 * MiB, 200 * MiB)
+
+
+def test_stale_upload_is_aborted(setup: Setup) -> None:
+    plan, _, state, _ = setup
+    state.upload_opened("big", "old", 999, "v0", ())
+    plan.add([FileMeta("big", 300 * MiB, version="v1")])
+    assert plan.queues.meta[0].kind is OpKind.ABORT and plan.queues.meta[0].upload_id == "old"
+    assert plan.waiting
+
+
+def test_unclaimed_uploads_are_aborted(setup: Setup) -> None:
+    plan, _, state, _ = setup
+    state.upload_opened("gone", "u9", 999, "v0", ())
+    plan.abort_unclaimed()
+    assert plan.queues.meta[0].kind is OpKind.ABORT and "gone" not in state.uploads
+
+
+def test_deletes_go_out_in_batches(setup: Setup) -> None:
+    plan, _, _, _ = setup
+    plan.deletes = [f"f{i}" for i in range(2500)]
+    plan.flush_deletes(1000, final=False)
+    assert [len(op.rels) for op in plan.queues.meta] == [1000, 1000]
+    plan.flush_deletes(1000, final=True)
+    assert [len(op.rels) for op in plan.queues.meta] == [1000, 1000, 500]

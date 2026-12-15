@@ -1,0 +1,216 @@
+"""The control rule on a simulated resource: does each estimate settle near the real capacity?"""
+
+import math
+import statistics
+from collections import deque
+from collections.abc import Callable
+
+from rayferry.control import BASELINE, WARMUP, Breaker, Resource, Signal
+
+
+def simulate(capacity: Callable[[int], float], ticks: int, start: float,
+             throttles: bool = False, report_delay: int = 1,
+             ) -> tuple[list[float], list[float], int]:
+    """A work-limited resource: the dispatcher admits up to the estimate each second.
+
+    Ops slow down in proportion to how far admitted demand exceeds capacity. The prediction
+    stays the uncongested time, so the observed/predicted ratio is the slowdown: a model too
+    slow to absorb it, the hardest case for the rule (the real model takes ~30 s).
+    Throttles are reported for report_delay ticks, as units report them when they finish.
+    """
+    res, sig = Resource(start, floor=1.0), Signal()
+    caps, rates, throttled, over = [], [], 0, deque(maxlen=report_delay)
+    for t in range(ticks):
+        c = capacity(t)
+        admitted = res.cap
+        slowdown = max(1.0, admitted / c)
+        sig.add(slowdown * 100, 100, 100)
+        sig.tick()
+        over.append(throttles and admitted > c)
+        throttled += over[-1]
+        hard = 0.7 if any(over) else None
+        res.tick(admitted, sig, hard, measured=None if throttles else min(admitted, c))
+        caps.append(res.cap)
+        rates.append(min(admitted, c))
+    return caps, rates, throttled
+
+
+def test_nic_settles_near_capacity() -> None:
+    caps, rates, _ = simulate(lambda t: 1000.0, 300, 300.0)
+    steady = rates[60:]
+    assert statistics.mean(steady) >= 0.95 * 1000
+    assert max(caps[60:]) <= 1.35 * 1000
+    assert statistics.pstdev(steady) / statistics.mean(steady) < 0.05
+
+
+def test_reaches_capacity_quickly_from_a_low_prior() -> None:
+    _, rates, _ = simulate(lambda t: 1000.0, 60, 100.0)
+    assert rates[-1] >= 0.9 * 1000
+
+
+def test_throttled_endpoint_stays_near_its_limit() -> None:
+    caps, rates, throttled = simulate(lambda t: 500.0, 300, 1750.0, throttles=True)
+    assert statistics.mean(rates[30:]) >= 0.8 * 500
+    assert throttled / 300 <= 0.2
+    assert max(caps[60:]) <= 1.3 * 500
+
+
+def test_late_throttle_reports_cut_once() -> None:
+    """Units report throttles when they finish, up to a unit's run after the load that drew
+    them: those reports were already answered by the last cut and must not compound it."""
+    caps, rates, _ = simulate(lambda t: 500.0, 300, 1750.0, throttles=True, report_delay=5)
+    assert min(caps[60:]) >= 0.6 * 500
+    assert statistics.mean(rates[60:]) >= 0.75 * 500
+
+
+def test_burst_credits_running_out() -> None:
+    caps, rates, _ = simulate(lambda t: 1000.0 if t < 120 else 500.0, 300, 300.0)
+    assert max(caps[150:]) <= 1.35 * 500
+    assert statistics.mean(rates[150:]) >= 0.9 * 500
+
+
+def ticks(sig: Signal, ratios: list[float], ops: float = 100) -> None:
+    for ratio in ratios:
+        sig.add(ratio, 1.0, ops)
+        sig.tick()
+
+
+def test_signal_needs_enough_ops_before_acting() -> None:
+    """About five ops in any 5 s is too few to trust: a sharp rise is not acted on."""
+    sig = Signal()
+    for ratio in [1.0] * 20 + [3.0] * 10:
+        ticks(sig, [ratio], ops=1)
+        assert not sig.ready and not sig.congested
+
+
+def test_no_congestion_during_warm_up() -> None:
+    sig = Signal()
+    ticks(sig, [1.0] * 3 + [3.0] * (WARMUP - 4))
+    assert not sig.congested  # a sharp rise, but one ready tick short of WARMUP
+    ticks(sig, [3.0])
+    assert sig.congested
+
+
+def test_a_model_converging_from_pessimistic_priors_is_not_congestion() -> None:
+    """Ops faster than predicted at first, then as predicted once the model has learned."""
+    sig = Signal()
+    for i in range(40):
+        ticks(sig, [min(1.0, 0.5 + 0.05 * i)])
+        assert not sig.congested
+
+
+def test_the_baseline_is_the_last_minute_of_time() -> None:
+    """Load that stays up longer than the window is the new normal (growth past the hardware
+    is held back by measured delivery and throttles). Seconds in which no op finished count
+    toward the minute: by ops alone, the uncongested start would still be in the window."""
+    sig = congested_signal()
+    for _ in range(BASELINE // 2 + 3):  # ops finish every other second
+        ticks(sig, [3.0], ops=10)
+        sig.tick()
+    assert sig.ready and not sig.congested
+
+
+def test_breaker_opens_on_errors_then_half_opens() -> None:
+    b = Breaker()
+    b.record(0.0, 100, 50)
+    assert not b.allows(1.0, 0)
+    assert b.allows(6.0, 0)  # half open: one unit at a time
+    assert not b.allows(6.0, 1)
+    b.record(20.0, 100, 0)
+    assert b.level == 0 and b.allows(20.0, 3)
+
+
+def congested_signal() -> Signal:
+    sig = Signal()
+    for ratio in [1.0] * 12 + [3.0] * 3:  # as predicted past warm-up, then three times slower
+        sig.add(ratio, 1.0, 100)
+        sig.tick()
+    assert sig.congested
+    return sig
+
+
+def test_a_steadily_wrong_model_is_not_congestion() -> None:
+    """A model still learning an endpoint can be off by a constant factor: no load change."""
+    sig = Signal()
+    for _ in range(60):
+        sig.add(3.0, 1.0, 100)
+        sig.tick()
+    assert sig.ready and not sig.congested
+
+
+def test_an_unused_estimate_is_left_alone() -> None:
+    """A disk an S3 -> S3 copy never touches measures only background I/O: no evidence."""
+    res, sig = Resource(5e8, floor=1e6), congested_signal()
+    for _ in range(30):
+        sig.add(3.0, 1.0, 100)
+        sig.tick()
+        res.tick(0.0, sig, measured=2e5)
+    assert res.cap == 5e8
+
+
+def test_slow_first_ops_are_not_congestion() -> None:
+    """Workers starting and a model on its priors make the first ops slow; the counters lag."""
+    res, sig = Resource(800.0, floor=1.0), Signal()
+    for t in range(8):
+        sig.add(300.0, 100.0, 50)
+        sig.tick()
+        res.tick(res.cap, sig, measured=100.0 * t)
+    assert res.cap >= 800.0
+
+
+def test_remote_congestion_cuts_only_an_endpoint_carrying_the_load() -> None:
+    sig = congested_signal()
+    known, unknown = Resource(500.0, floor=1.0), Resource(math.inf, floor=1.0)
+    for _ in range(30):
+        sig.add(3.0, 1.0, 100)
+        sig.tick()
+        known.tick(0.0, sig, remote=True)
+        unknown.tick(0.0, sig, remote=True)
+    assert known.cap == 500.0 and math.isinf(unknown.cap)
+    known.tick(100.0, sig, remote=True)  # lightly used: not what is congested
+    unknown.tick(400.0, sig, remote=True)  # a first limit: just under the load it carries
+    assert known.cap == 500.0 and unknown.cap == 0.85 * 400.0
+
+
+def test_one_unit_alone_does_not_shrink_an_estimate() -> None:
+    """Packing lets one unit past a full estimate; cutting further cannot reduce that load."""
+    res, sig = Resource(100.0, floor=1.0), congested_signal()
+    for _ in range(30):
+        sig.add(3.0, 1.0, 100)
+        sig.tick()
+        res.tick(400.0, sig, measured=90.0, units=1)
+    assert res.cap == 100.0
+
+
+def test_decreases_wait_for_the_last_one_to_take_effect() -> None:
+    res, sig, reasons = Resource(1000.0, floor=1.0), congested_signal(), []
+    for _ in range(20):  # binding, delivering and congested throughout: cuts at 0, 5, 10, 15
+        sig.add(3.0, 1.0, 100)
+        sig.tick()
+        reasons.append(res.tick(res.cap, sig, measured=res.cap))
+    assert [r for r in reasons if r] == ["congested, 2 units"] * 4
+    assert math.isclose(res.cap, 1000.0 * 0.85**4)
+
+
+def test_delivery_is_judged_over_seconds_not_one() -> None:
+    """Disk writes land in bursts (0.1 to 1,160 MB/s second to second on one node): a slow
+    second must not hold back an estimate the last few seconds show is in full use."""
+    res, sig = Resource(1000.0), Signal()
+    ticks(sig, [1.0] * 12)
+    for measured in (1300.0, 600.0, 1300.0, 600.0):
+        res.tick(0.0, sig, measured=measured)  # not yet binding: nothing changes
+    res.tick(1000.0, sig, measured=600.0)  # binding; the last five seconds average 880
+    assert res.cap > 1000.0
+
+
+def test_an_estimate_that_held_work_back_grows_while_the_hardware_keeps_up() -> None:
+    """CPU shares rounded up the ladder filled a node at 80% of its NIC estimate: never the
+    85% that growth needed, so a 1.56 GB/s NIC stayed at 1 GB/s. The estimate that set the
+    refused unit's share is binding, and grows while what was admitted is delivered."""
+    sig = Signal()
+    ticks(sig, [1.0] * 12)
+    keeps_up, behind, idle = Resource(1000.0), Resource(1000.0), Resource(1000.0)
+    keeps_up.tick(800.0, sig, measured=790.0, blocked=True)
+    behind.tick(800.0, sig, measured=500.0, blocked=True)  # the hardware is the limit
+    idle.tick(800.0, sig, measured=790.0)  # nothing waited on it
+    assert keeps_up.cap > 1000.0 and behind.cap == idle.cap == 1000.0

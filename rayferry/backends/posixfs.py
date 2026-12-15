@@ -1,0 +1,418 @@
+"""POSIX filesystems: local disks, NFS, Lustre, GPFS and SMB mounts."""
+
+from __future__ import annotations
+
+import contextlib
+import errno
+import os
+import stat
+import uuid
+from collections.abc import Iterator, Sequence
+
+import google_crc32c
+import psutil
+
+from rayferry.backends.base import (
+    Attrs,
+    Caps,
+    ChecksumMismatch,
+    SourceChanged,
+    Writer,
+    classify_os,
+    delete_each,
+    join,
+    option,
+    split_uri,
+)
+from rayferry.meta import Classified, FileMeta, Spec, type_key
+
+NETWORK_FS = {
+    "nfs", "nfs4", "lustre", "gpfs", "cifs", "smb3", "smbfs", "ceph", "glusterfs", "beegfs",
+    "9p", "afpfs", "webdav", "davfs", "fuse.s3fs", "fuse.gcsfuse", "fuse.goofys",
+    "fuse.mountpoint-s3", "fuse.juicefs", "fuse.sshfs", "fuse.rclone", "fuse.blobfuse",
+}
+_BLOCK = 1 << 16
+_CHUNK = 64 << 20
+_NO_KERNEL_COPY = {errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.EBADF}
+_NO_LINK = {errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EMLINK}
+
+
+def _umask() -> int:
+    mask = os.umask(0)
+    os.umask(mask)
+    return mask
+
+
+_FILE_MODE = 0o666 & ~_umask()
+
+
+def fstype(path: str) -> str:
+    """Filesystem type of the mount holding path ('' if unknown)."""
+    path = os.path.realpath(path)
+    best, kind = "", ""
+    for part in psutil.disk_partitions(all=True):
+        mount = part.mountpoint.rstrip("/") or "/"
+        inside = path == mount or path.startswith(mount.rstrip("/") + "/")
+        if inside and len(mount) > len(best):
+            best, kind = mount, part.fstype.lower()
+    return kind
+
+
+def _version(st: os.stat_result) -> str:
+    return f"{st.st_ino}:{st.st_mtime_ns}:{st.st_size}"
+
+
+def _write_all(fd: int, data: bytes | memoryview, offset: int) -> None:
+    view = memoryview(data)
+    while view:
+        n = os.pwrite(fd, view, offset)
+        view, offset = view[n:], offset + n
+
+
+def _write_holes(fd: int, data: bytes, offset: int) -> None:
+    """Write data but leave all-zero 64 KiB blocks as holes (the file is pre-sized)."""
+    view = memoryview(data)
+    for i in range(0, len(data), _BLOCK):
+        j = min(i + _BLOCK, len(data))
+        if data.count(0, i, j) != j - i:
+            _write_all(fd, view[i:j], offset + i)
+
+
+def _pread(fd: int, start: int, n: int) -> bytes:
+    chunks: list[bytes] = []
+    while n > 0:
+        chunk = os.pread(fd, n, start)
+        if not chunk:
+            raise SourceChanged("file shrank while reading")
+        chunks.append(chunk)
+        start, n = start + len(chunk), n - len(chunk)
+    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+
+
+def _crc_of(fd: int, start: int, end: int) -> int:
+    crc = 0
+    for off in range(start, end, _CHUNK):
+        crc = google_crc32c.extend(crc, _pread(fd, off, min(_CHUNK, end - off)))
+    return crc
+
+
+def _extents(fd: int, start: int, end: int) -> Iterator[tuple[int, int]]:
+    """The parts of [start, end) that hold data, leaving out holes where the filesystem
+    reports them; without SEEK_DATA support, all of it."""
+    seek_data, seek_hole = getattr(os, "SEEK_DATA", None), getattr(os, "SEEK_HOLE", None)
+    pos = start
+    while pos < end:
+        if seek_data is None or seek_hole is None:
+            yield pos, end
+            return
+        try:
+            data = os.lseek(fd, pos, seek_data)
+            hole = os.lseek(fd, data, seek_hole)
+        except OSError as exc:
+            if exc.errno != errno.ENXIO:  # e.g. EINVAL: this filesystem cannot say
+                yield pos, end
+                return
+            if os.fstat(fd).st_size < end:
+                raise SourceChanged("file shrank while copying") from exc
+            return  # only a hole is left
+        if data >= end:
+            return
+        yield data, min(hole, end)
+        pos = hole
+
+
+def _kernel_copy(src_fd: int, dst_fd: int, start: int, end: int, out: int) -> None:
+    """Copy the data in [start, end) of src_fd to offset out of dst_fd, in the kernel when
+    possible. Holes are skipped; callers size the destination first, so they stay holes."""
+    for lo, hi in _extents(src_fd, start, end):
+        _copy_range(src_fd, dst_fd, lo, hi, out + lo - start)
+
+
+def _copy_range(src_fd: int, dst_fd: int, start: int, end: int, out: int) -> None:
+    pos = start
+    copy_file_range = getattr(os, "copy_file_range", None)  # Linux only
+    if copy_file_range is not None:
+        try:
+            while pos < end:
+                n = copy_file_range(src_fd, dst_fd, end - pos, pos, out + pos - start)
+                if n == 0:
+                    raise SourceChanged("file shrank while copying")
+                pos += n
+            return
+        except OSError as exc:
+            if exc.errno not in _NO_KERNEL_COPY:
+                raise
+    while pos < end:
+        data = _pread(src_fd, pos, min(_CHUNK, end - pos))
+        _write_all(dst_fd, data, out + pos - start)
+        pos += len(data)
+
+
+class Posix:
+    def __init__(self, spec: Spec) -> None:
+        scheme, netloc, path = split_uri(spec.uri)
+        self.spec = spec
+        self.root = os.path.abspath(path if scheme == "" else "/" + join(netloc, path))
+        self.endpoint = f"file://{self.root}"
+        self.symlinks = option(spec, "symlinks", "follow")
+        self.network = fstype(self.root) in NETWORK_FS
+        self.caps = Caps(
+            multipart=True, min_part=1, max_part=1 << 62, max_parts=1 << 31, max_object=1 << 62,
+            seekable=False, conditional=True, native_crc=False, key_limit=4095,
+            delete_batch=1000, copy_part=True,
+        )
+        self._dirs: set[str] = set()
+
+    def path(self, rel: str) -> str:
+        return os.path.join(self.root, rel) if rel else self.root
+
+    def _meta(self, rel: str, st: os.stat_result) -> FileMeta:
+        special = ""
+        if not stat.S_ISREG(st.st_mode):
+            special = "fifo" if stat.S_ISFIFO(st.st_mode) else (
+                "socket" if stat.S_ISSOCK(st.st_mode) else "device")
+        blocks = getattr(st, "st_blocks", None)
+        return FileMeta(
+            rel=rel, size=st.st_size, mtime=st.st_mtime, changed=st.st_ctime,
+            version=_version(st), type_key=type_key(rel, None),
+            sparse=blocks is not None and blocks * 512 + _BLOCK < st.st_size,
+            mode=stat.S_IMODE(st.st_mode), special=special,
+        )
+
+    def stat_root(self) -> str:
+        if os.path.isfile(self.root):
+            return "file"
+        return "dir" if os.path.isdir(self.root) else "missing"
+
+    def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
+        files: list[FileMeta] = []
+        dirs: list[str] = []
+        try:
+            entries = os.scandir(self.path(rel_dir))
+        except (FileNotFoundError, NotADirectoryError):
+            return files, dirs
+        except PermissionError:  # report the directory rather than fail the listing
+            return [FileMeta(rel_dir or ".", 0, special="permission-denied")], dirs
+        with entries:
+            for entry in entries:
+                rel = join(rel_dir, entry.name)
+                try:
+                    if entry.is_symlink():
+                        if self.symlinks == "skip":
+                            files.append(FileMeta(rel, 0, special="symlink"))
+                            continue
+                        if entry.is_dir():  # never follow directory links: no cycles
+                            files.append(FileMeta(rel, 0, special="dir-symlink"))
+                            continue
+                    elif entry.is_dir(follow_symlinks=False):
+                        dirs.append(rel)
+                        continue
+                    files.append(self._meta(rel, entry.stat()))
+                except FileNotFoundError:
+                    files.append(FileMeta(rel, 0, special="broken-symlink"))
+                except PermissionError:
+                    files.append(FileMeta(rel, 0, special="permission-denied"))
+        return files, dirs
+
+    def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
+        raise NotImplementedError("POSIX listings are walked, not ranged")
+
+    def head(self, rel: str) -> FileMeta | None:
+        try:
+            return self._meta(rel, os.stat(self.path(rel)))
+        except FileNotFoundError:
+            return None
+
+    def read(
+        self, rel: str, start: int, end: int | None, version: str | None,
+    ) -> tuple[bytes, dict[str, str]]:
+        fd = os.open(self.path(rel), os.O_RDONLY)
+        try:
+            before = os.fstat(fd)
+            if version and _version(before) != version:
+                raise SourceChanged(rel)
+            stop = before.st_size if end is None else end
+            data = _pread(fd, start, stop - start)
+            if _version(os.fstat(fd)) != _version(before):
+                raise SourceChanged(rel)
+            return data, {}
+        finally:
+            os.close(fd)
+
+    def _tmp(self, final: str, tag: str) -> str:
+        head, tail = os.path.split(final)
+        return os.path.join(head, f".{tail}.rayferry-{tag}.tmp")
+
+    def _place(self, tmp: str, final: str, meta: FileMeta, no_clobber: bool) -> None:
+        """Give the finished temp file its mode and mtime, then move it into place."""
+        try:
+            os.chmod(tmp, meta.mode if meta.mode is not None else _FILE_MODE)
+            if meta.mtime:
+                ns = int(meta.mtime * 1e9)
+                os.utime(tmp, ns=(ns, ns))
+            if not no_clobber:
+                os.replace(tmp, final)
+            else:
+                try:
+                    os.link(tmp, final)  # fails if final exists: no check-then-write race
+                    os.unlink(tmp)
+                except OSError as exc:
+                    if exc.errno not in _NO_LINK:
+                        raise
+                    if os.path.lexists(final):
+                        raise FileExistsError(final) from exc
+                    os.replace(tmp, final)
+        except BaseException:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            raise
+        self._dirs.add(os.path.dirname(final))
+
+    def write(
+        self, rel: str, data: bytes, attrs: Attrs, meta: FileMeta, no_clobber: bool,
+        crc: int | None,
+    ) -> None:
+        final = self.path(rel)
+        tmp = self._tmp(final, uuid.uuid4().hex[:12])
+        fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            if meta.sparse:
+                os.ftruncate(fd, len(data))
+                _write_holes(fd, data, 0)
+            else:
+                _write_all(fd, data, 0)
+            os.fsync(fd)
+            if crc is not None and _crc_of(fd, 0, len(data)) != crc:
+                raise ChecksumMismatch(rel)
+        except BaseException:
+            os.close(fd)
+            os.unlink(tmp)
+            raise
+        os.close(fd)
+        self._place(tmp, final, meta, no_clobber)
+
+    def open_write(self, rel: str, attrs: Attrs, meta: FileMeta) -> Writer:
+        raise NotImplementedError("POSIX uses multipart writes for large files")
+
+    def mkdir(self, rel_dir: str) -> None:
+        os.makedirs(self.path(rel_dir), exist_ok=True)
+
+    def flush(self) -> None:
+        dirs, self._dirs = self._dirs, set()
+        for d in dirs:
+            fd = os.open(d, os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            except OSError as exc:  # some filesystems refuse fsync on directories
+                if exc.errno not in (errno.EINVAL, errno.EBADF, errno.ENOTSUP):
+                    raise
+            finally:
+                os.close(fd)
+
+    def mpu_start(self, rel: str, attrs: Attrs, meta: FileMeta, crc: bool) -> str:
+        upload_id = uuid.uuid4().hex[:16]
+        fd = os.open(self._tmp(self.path(rel), upload_id), os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                     0o600)
+        try:
+            os.ftruncate(fd, meta.size)
+        finally:
+            os.close(fd)
+        return upload_id
+
+    def mpu_part(
+        self, rel: str, upload_id: str, number: int, offset: int, data: bytes, crc: int | None,
+    ) -> str:
+        fd = os.open(self._tmp(self.path(rel), upload_id), os.O_WRONLY)
+        try:
+            _write_holes(fd, data, offset)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return str(number)
+
+    def mpu_complete(
+        self, rel: str, upload_id: str, parts: Sequence[tuple[int, str, int, int | None]],
+        attrs: Attrs, meta: FileMeta, crc: int | None, no_clobber: bool,
+    ) -> None:
+        final = self.path(rel)
+        tmp = self._tmp(final, upload_id)
+        if crc is not None:
+            fd = os.open(tmp, os.O_RDONLY)
+            try:
+                if _crc_of(fd, 0, meta.size) != crc:
+                    raise ChecksumMismatch(rel)
+            finally:
+                os.close(fd)
+        self._place(tmp, final, meta, no_clobber)
+
+    def mpu_abort(self, rel: str, upload_id: str) -> None:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self._tmp(self.path(rel), upload_id))
+
+    def can_copy_from(self, src: object) -> bool:
+        return isinstance(src, Posix)
+
+    def _open_pinned(self, src: Posix, rel: str, version: str | None) -> int:
+        fd = os.open(src.path(rel), os.O_RDONLY)
+        if version and _version(os.fstat(fd)) != version:
+            os.close(fd)
+            raise SourceChanged(rel)
+        return fd
+
+    def copy(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
+        assert isinstance(src, Posix)
+        final = self.path(rel)
+        tmp = self._tmp(final, uuid.uuid4().hex[:12])
+        sfd = self._open_pinned(src, rel, meta.version)
+        try:
+            dfd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                os.ftruncate(dfd, meta.size)
+                _kernel_copy(sfd, dfd, 0, meta.size, 0)
+                os.fsync(dfd)
+            except BaseException:
+                os.unlink(tmp)
+                raise
+            finally:
+                os.close(dfd)
+            if meta.version and _version(os.fstat(sfd)) != meta.version:
+                os.unlink(tmp)
+                raise SourceChanged(rel)
+        finally:
+            os.close(sfd)
+        self._place(tmp, final, meta, no_clobber)
+
+    def copy_part(
+        self, src: object, rel: str, upload_id: str, number: int, start: int, end: int,
+        version: str | None,
+    ) -> str:
+        assert isinstance(src, Posix)
+        sfd = self._open_pinned(src, rel, version)
+        try:
+            dfd = os.open(self._tmp(self.path(rel), upload_id), os.O_WRONLY)
+            try:
+                _kernel_copy(sfd, dfd, start, end, start)
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        finally:
+            os.close(sfd)
+        return str(number)
+
+    def rename_from(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
+        assert isinstance(src, Posix)
+        source, final = src.path(rel), self.path(rel)
+        if meta.version and _version(os.stat(source)) != meta.version:
+            raise SourceChanged(rel)
+        if no_clobber:
+            os.link(source, final)
+            os.unlink(source)
+        else:
+            os.rename(source, final)
+        self._dirs.update((os.path.dirname(final), os.path.dirname(source)))
+
+    def delete(self, rels: Sequence[str]) -> list[str]:
+        return delete_each(self, rels, lambda rel: os.unlink(self.path(rel)))
+
+    def classify(self, exc: BaseException) -> Classified:
+        return classify_os(exc)

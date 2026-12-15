@@ -1,0 +1,153 @@
+"""End to end on one machine's Ray: POSIX to POSIX with awkward inputs, resume and move."""
+
+import hashlib
+import os
+import random
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from rayferry import transfer
+from rayferry.backends.base import MiB
+
+
+def digest(root: Path) -> dict[str, str]:
+    """Regular files under root (file symlinks followed, directory symlinks not)."""
+    out = {}
+    for dirpath, _, names in os.walk(root):
+        for name in names:
+            path = Path(dirpath, name)
+            if path.is_file():
+                out[str(path.relative_to(root))] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return out
+
+
+@pytest.fixture(scope="module")
+def source(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    root = tmp_path_factory.mktemp("src")
+    rng = random.Random(7)
+    (root / "a.txt").write_text("hello\n")
+    (root / "empty").write_bytes(b"")
+    deep = root.joinpath(*[f"d{i}" for i in range(30)])
+    deep.mkdir(parents=True)
+    (deep / "leaf").write_bytes(b"x" * 1000)
+    (root / "uni").mkdir()
+    (root / "uni" / "héllo wörld ✓ 文件.bin").write_bytes(rng.randbytes(5000))
+    (root / "many").mkdir()
+    for i in range(1500):
+        (root / "many" / f"f{i:05d}").write_bytes(rng.randbytes(rng.randrange(1, 9000)))
+    (root / "mid.bin").write_bytes(rng.randbytes(20 * MiB))
+    (root / "big.bin").write_bytes(os.urandom(300 * MiB))  # multipart-sized; too big for rng
+    with open(root / "sparse.img", "wb") as f:
+        f.truncate(64 * MiB)
+        f.seek(32 * MiB)
+        f.write(rng.randbytes(MiB))
+    os.symlink(root / "a.txt", root / "link-to-a")
+    os.symlink(root, root / "loop")  # a directory link back to the root: not followed
+    os.mkfifo(root / "fifo")  # never opened, reported as skipped
+    return root
+
+
+@pytest.mark.parametrize("server_side", ["auto", "never"])
+def test_copy_then_resync(source: Path, tmp_path: Path, server_side: str) -> None:
+    dst = tmp_path / "dst"
+    summary = transfer(str(source), str(dst), server_side=server_side, verify="checksum",
+                       state_dir=str(tmp_path / "state"))
+    assert summary["failed"] == 0, summary
+    assert summary["special"] == 2  # the FIFO and the directory link
+    assert digest(dst) == digest(source)
+    assert not (dst / "fifo").exists() and not (dst / "loop").exists()
+    # holes stay holes: skipped zero blocks when streamed, SEEK_DATA extents in kernel copies
+    assert os.stat(dst / "sparse.img").st_blocks * 512 < 16 * MiB
+    again = transfer(str(source), str(dst), state_dir=str(tmp_path / "state"))
+    assert again["files"] == 0 and again["same"] == summary["files"]
+
+
+def test_single_file(source: Path, tmp_path: Path) -> None:
+    dst = tmp_path / "one"
+    summary = transfer(str(source / "mid.bin"), str(dst))
+    assert summary["files"] == 1
+    assert (dst / "mid.bin").read_bytes() == (source / "mid.bin").read_bytes()
+
+
+def test_overwrite_never_keeps_existing(source: Path, tmp_path: Path) -> None:
+    dst = tmp_path / "keep"
+    dst.mkdir()
+    (dst / "a.txt").write_text("mine")
+    transfer(str(source), str(dst), overwrite="never", include=["a.txt", "empty"])
+    assert (dst / "a.txt").read_text() == "mine"
+    assert (dst / "empty").exists()
+
+
+def test_move_deletes_only_what_was_copied(tmp_path: Path) -> None:
+    src, dst = tmp_path / "msrc", tmp_path / "mdst"
+    src.mkdir()
+    for i in range(50):
+        (src / f"f{i}").write_bytes(os.urandom(100 + i))
+    expected = digest(src)
+    summary = transfer(str(src), str(dst), move=True)
+    assert summary["failed"] == 0
+    assert digest(dst) == expected
+    assert not any(p.is_file() for p in src.rglob("*"))
+
+
+@pytest.mark.skipif(not os.path.isdir("/dev/shm"), reason="needs a second filesystem")
+def test_move_across_filesystems(tmp_path: Path) -> None:
+    src = Path("/dev/shm") / f"rayferry-test-{os.getpid()}"
+    src.mkdir()
+    for i in range(30):
+        (src / f"f{i}").write_bytes(os.urandom(1000))
+    expected = digest(src)
+    summary = transfer(str(src), str(tmp_path / "x"), move=True)
+    assert summary["deleted"] == 30
+    assert digest(tmp_path / "x") == expected
+    assert not list(src.iterdir())
+    src.rmdir()
+
+
+def test_destination_inside_source_is_left_out(tmp_path: Path) -> None:
+    src = tmp_path / "s"
+    src.mkdir()
+    (src / "a").write_bytes(b"1")
+    transfer(str(src), str(src / "backup"))
+    transfer(str(src), str(src / "backup"))
+    assert not (src / "backup" / "backup").exists()
+    assert (src / "backup" / "a").read_bytes() == b"1"
+
+
+def test_filters_from_the_command_line(source: Path, tmp_path: Path) -> None:
+    """--files-from, --min-size and --max-size through the CLI, as a user would type them."""
+    from rayferry.cli import main
+
+    listing = tmp_path / "list.txt"
+    listing.write_text("# wanted\na.txt\nmid.bin\nmany/f00001\nmissing\n")
+    dst = tmp_path / "dst"
+    assert main(["copy", str(source), str(dst), "--files-from", str(listing), "--min-size",
+                 "2", "--max-size", "30M", "--state-dir", str(tmp_path / "state"), "-q"]) == 0
+    copied = set(digest(dst))
+    assert "a.txt" in copied and "mid.bin" in copied
+    assert copied <= {"a.txt", "mid.bin", "many/f00001"}  # f00001 is copied if 2+ bytes
+
+
+def test_sync_deletes_only_what_the_source_lacks(tmp_path: Path) -> None:
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    (src / "keep").mkdir(parents=True)
+    (src / "keep" / "a").write_text("a")
+    (src / "b").write_text("b")
+    for rel in ("gone/x", "stale", "logs/y.log"):  # a directory only the destination has
+        (dst / rel).parent.mkdir(parents=True, exist_ok=True)
+        (dst / rel).write_text(rel)
+
+    def sync(**kw: Any) -> dict[str, Any]:
+        return transfer(str(src), str(dst), mirror=True, exclude=["logs/*"],
+                        state_dir=str(tmp_path / f"state{len(list(tmp_path.iterdir()))}"), **kw)
+
+    summary = sync()
+    assert (summary["removed"], summary["failed"]) == (2, 0)
+    assert set(digest(dst)) == {"keep/a", "b", "logs/y.log"}  # excluded: outside the mirror
+    (dst / "stale2").write_text("s")
+    assert sync(dry_run=True)["removed"] == 1 and (dst / "stale2").exists()
+    refused = sync(max_delete=0)
+    assert refused["failed"] == 1 and (dst / "stale2").exists()
+    assert "max-delete" in str(refused["first_problems"])
