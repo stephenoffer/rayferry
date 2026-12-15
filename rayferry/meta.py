@@ -140,6 +140,7 @@ class Op:
     crc32c: int | None = None  # whole-object CRC32C for FINALIZE
     attrs: tuple[tuple[str, str], ...] = ()
     spent: tuple[FileMeta, ...] = ()  # DELETE: the sources as they were copied
+    check: bool = False  # DELETE: by an earlier attempt, so look at the copies first
 
 
 @dataclass(slots=True)

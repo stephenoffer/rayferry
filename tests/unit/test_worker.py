@@ -1,9 +1,14 @@
 """Pacing inside a unit."""
 
+from pathlib import Path
+from typing import Any, cast
+
 import pytest
 
 from rayferry import worker
-from rayferry.worker import TokenBucket
+from rayferry.backends.posixfs import Posix
+from rayferry.meta import FileMeta, Op, OpKind, Spec
+from rayferry.worker import Ctx, Meter, TokenBucket
 
 
 def test_a_units_first_wave_starts_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -19,3 +24,18 @@ def test_a_units_first_wave_starts_at_once(monkeypatch: pytest.MonkeyPatch) -> N
         bucket.take()
     with pytest.raises(AssertionError):
         bucket.take()  # the eleventh is paced
+
+
+def test_a_delete_for_an_earlier_attempt_looks_at_the_copies_first(tmp_path: Path) -> None:
+    """Between the two attempts anything may have happened to them."""
+    src, dst = Posix(Spec(str(tmp_path / "s"))), Posix(Spec(str(tmp_path / "d")))
+    for side, files in (("s", {"ok": "1", "lost": "2", "cut": "33"}),
+                        ("d", {"ok": "1", "cut": "3"})):
+        (tmp_path / side).mkdir()
+        for rel, text in files.items():
+            (tmp_path / side / rel).write_text(text)
+    spent = tuple(cast(FileMeta, src.head(rel)) for rel in ("ok", "lost", "cut"))
+    op = Op(OpKind.DELETE, spent=spent, check=True)
+    r = worker._execute(0, op, Ctx(cast(Any, None), src, dst, Meter()), TokenBucket(100.0, 1))
+    assert {rel for rel, _ in r.kept} == {"lost", "cut"}
+    assert sorted(p.name for p in (tmp_path / "s").iterdir()) == ["cut", "lost"]

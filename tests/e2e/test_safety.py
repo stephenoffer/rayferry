@@ -220,3 +220,31 @@ def test_two_runs_cannot_share_a_state_directory(dirs: tuple[Path, Path]) -> Non
     assert run(src, dst, dry_run=True)["files_planned"] == 1  # it only reads
     lock.close()
     assert run(src, dst)["files"] == 1 and run(src, dst)["same"] == 1
+
+
+def test_a_move_stopped_before_its_deletes_finishes_them(dirs: tuple[Path, Path],
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rerun found the copies in place, called the files the same and left every source."""
+    src, dst = dirs
+    for rel in ("a", "b", "c", "d"):
+        (src / rel).write_text(rel)
+
+    def move() -> dict[str, Any]:
+        return transfer(str(src), f"local://{dst}", move=True,
+                        state_dir=str(src.parent / "state"))
+
+    def stop(self: Plan, batch: int, final: bool) -> None:
+        if final and len(self.deletes) == 4:
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(Plan, "flush_deletes", stop)
+        with pytest.raises(TransferError, match="interrupted"):
+            move()
+    assert len(tree(src)) == len(tree(dst)) == 4
+    (src / "b").write_text("B2 ")  # changed since: copied again, and then deleted
+    (dst / "c").unlink()  # its copy is gone: likewise
+    (src / "new").write_text("new")
+    summary = move()
+    assert tree(src) == {} and summary["deleted"] == 5 and summary["failed"] == 0
+    assert tree(dst) == {"a": b"a", "b": b"B2 ", "c": b"c", "d": b"d", "new": b"new"}

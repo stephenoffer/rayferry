@@ -272,7 +272,7 @@ class Dispatcher:
         self.plan.flush_deletes(self.src.caps.delete_batch, idle)
         if not self.listing.busy and not self.claimed:
             self.claimed = True
-            self.plan.abort_unclaimed()
+            self.plan.finish_earlier(self.src.caps.delete_batch)
         for _ in range(1000):
             open_nodes = [n for n in self.nodes.values() if n.takes(now)]
             choice = None

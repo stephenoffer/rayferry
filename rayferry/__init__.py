@@ -245,9 +245,12 @@ def _finish(disp: Any, state: Any, model: Any, target: Any, profile: str | None,
     complete = not disp.stopping and disp.plan.empty()
     if abort_incomplete and not complete and not dry_run:
         for rel, upload in list(state.uploads.items()):
+            state.aborting(rel, upload["upload_id"])
+            state.upload_closed(rel)
+        for upload_id, rel in list(state.aborts.items()):
             try:
-                target.mpu_abort(rel, upload["upload_id"])
-                state.upload_closed(rel)
+                target.mpu_abort(rel, upload_id)
+                state.aborted(upload_id)
             except Exception as exc:
                 log.warning("could not abort the upload of %s: %s", rel, exc)
     summary = disp.summary(dry_run=dry_run, attempt=state.run["attempt"],

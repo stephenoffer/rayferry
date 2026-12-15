@@ -213,8 +213,16 @@ HANDLERS: dict[OpKind, Callable[[int, Op, FileMeta, Ctx], OpResult]] = {
 def _execute(i: int, op: Op, x: Ctx, bucket: TokenBucket) -> OpResult:
     bucket.take()
     if op.kind is OpKind.DELETE:
-        kept = x.meter.timed(x.src, "m", "", 0, x.src.delete,
-                             {f.rel: f.version for f in op.spent})
+        spent, kept = {f.rel: f for f in op.spent}, dict[str, str]()
+        if op.check:
+            with ThreadPoolExecutor(16) as pool:
+                heads = pool.map(lambda rel: x.meter.timed(
+                    x.dst, "m", "", 0, x.dst.head, rel), spent)
+                kept = {f.rel: "kept: its copy is not at the destination"
+                        for f, copy in zip(op.spent, heads, strict=True)
+                        if copy is None or copy.size != f.size}
+        kept |= x.meter.timed(x.src, "m", "", 0, x.src.delete,
+                              {rel: f.version for rel, f in spent.items() if rel not in kept})
         return OpResult(i, Outcome.DONE, kept=tuple(kept.items()))
     assert op.file is not None
     return HANDLERS[op.kind](i, op, op.file, x)

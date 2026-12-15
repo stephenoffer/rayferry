@@ -209,9 +209,51 @@ def test_unclaimed_uploads_are_aborted(setup: Setup) -> None:
     state.upload_opened("gone", "u9", 999, "v0", ())
     state.upload_opened("elsewhere/x", "u8", 999, "v0", ())
     plan.covers = lambda rel, size: not rel.startswith("elsewhere/")
-    plan.abort_unclaimed()
+    plan.finish_earlier(1000)
     assert [op.upload_id for op in plan.queues.meta] == ["u9"]
     assert list(state.uploads) == ["elsewhere/x"]  # for a rerun without this run's filters
+
+
+def test_an_abort_is_remembered_until_the_store_confirms_it(setup: Setup) -> None:
+    """It was forgotten when it was sent, so one that failed left its parts stored for good."""
+    plan, _, state, _ = setup
+    state.upload_opened("gone", "u9", 999, "v0", ())
+    plan.finish_earlier(1000)
+    for _ in range(MAX_TRIES):
+        op = plan.queues.meta.popleft()
+        plan.outcome(op, OpResult(0, Outcome.RETRY))
+        assert state.aborts == {"u9": "gone"}
+    op = plan.queues.meta.popleft()
+    plan.outcome(op, OpResult(0, Outcome.RETRY))
+    assert not plan.queues.meta and state.aborts == {"u9": "gone"}  # for the next run
+    plan.finish_earlier(1000)
+    plan.outcome(plan.queues.meta.popleft(), OpResult(0, Outcome.DONE))
+    assert state.aborts == {}
+
+
+def test_a_move_deletes_what_an_earlier_attempt_had_copied(setup: Setup) -> None:
+    """The listing finds those files the same on both sides, and so left their sources."""
+    _, ledger, state, src = setup
+    for rel in ("done", "again", "out/side", "kept"):
+        state.spent(FileMeta(rel, 10, version="v1"))
+    plan = Plan(ROUTE, cast(Any, src), state, ledger, move=True, verify=True,
+                covers=lambda rel, size: not rel.startswith("out/"))
+    plan.add([FileMeta("again", 10, version="v2")])  # its copy is no longer good
+    assert not plan.queues.meta  # nothing goes before everything is listed
+    plan.finish_earlier(1000)
+    [op] = plan.queues.meta
+    assert op.check and [(f.rel, f.version, f.size) for f in op.spent] == [
+        ("done", "v1", 10), ("kept", "v1", 10)]
+    plan.outcome(op, OpResult(0, Outcome.DONE, kept=(("kept", "PermissionError"),)))
+    assert set(state.deletes) == {"out/side", "kept"} and ledger.counts["deleted"] == 1
+
+
+def test_a_copy_after_a_move_deletes_nothing(setup: Setup) -> None:
+    _, ledger, state, src = setup
+    state.spent(FileMeta("done", 10, version="v1"))
+    plan = Plan(ROUTE, cast(Any, src), state, ledger, move=False, verify=True)
+    plan.finish_earlier(1000)
+    assert not plan.queues.meta and state.deletes
 
 
 def test_deletes_go_out_in_batches(setup: Setup) -> None:
