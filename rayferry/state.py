@@ -39,9 +39,11 @@ def _json(data: Any) -> bytes:
 
 
 class State:
-    def __init__(self, where: Spec, src: str, dst: str, options: dict[str, Any]) -> None:
-        self.store = open_backend(where)
-        patiently(self.store, self.store.mkdir, "")
+    def __init__(self, where: Spec, src: str, dst: str, options: dict[str, Any],
+                 readonly: bool = False) -> None:
+        self.store, self.readonly = open_backend(where), readonly  # readonly: for a dry run
+        if not readonly:
+            patiently(self.store, self.store.mkdir, "")
         run = self.read_json("run.json")
         self.resumed = bool(run and not run.get("finished") and run.get("src") == src
                             and run.get("dst") == dst)
@@ -74,6 +76,8 @@ class State:
             raise
 
     def _write(self, name: str, data: bytes) -> None:
+        if self.readonly:
+            return
         self.store.write(name, data, {}, FileMeta(name, len(data)), False, None)
 
     def write_json(self, name: str, data: Any) -> None:
@@ -82,6 +86,8 @@ class State:
     def write_table(self, name: str, rows: list[dict[str, Any]]) -> None:
         """Write rows, or remove the table when there are none: a rerun that fixed an earlier
         run's failures must not leave that run's list looking current."""
+        if self.readonly:
+            return
         if not rows:
             if patiently(self.store, self.store.delete, [name]):
                 log.warning("could not remove an earlier run's %s", name)

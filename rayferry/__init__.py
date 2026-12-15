@@ -137,9 +137,10 @@ def transfer(
     if profile:
         own["profile"] = open_backend(Spec(_normalize(profile)))
     skip, reserved = _overlaps(source, target, own, mirror)
-    target.mkdir("")
+    if not dry_run:
+        target.mkdir("")
     state = State(where, roots.src, roots.dst,
-                  {"overwrite": overwrite, "verify": verify, "move": move})
+                  {"overwrite": overwrite, "verify": verify, "move": move}, readonly=dry_run)
     model = Model()
     if learned := state.read_json("profile.json"):
         model.load_json(learned)
@@ -152,21 +153,21 @@ def transfer(
     cfg = ScanConfig(
         overwrite=overwrite, run_start=state.start, skip=skip, reserved=reserved,
         single=roots.single,
-        mkdirs=dst_posix, dst_posix=dst_posix, dst_dirs=target.caps.dirs,
+        dry_run=dry_run, dst_posix=dst_posix, dst_dirs=target.caps.dirs,
         max_key=target.caps.key_limit,
         dst_prefix_bytes=len(key_prefix.encode()) + 1, max_object=target.caps.max_object, **filters)
     if roots.single and source.caps.seekable:  # list just the keys around that name
         work = [Work(lo=roots.single[:-1], hi=roots.single, ranged=True, budget=SCAN_BUDGET)]
     else:
         work = [Work(dirs=("",), ranged=source.caps.seekable, budget=SCAN_BUDGET)]
-    markers = cluster.Markers()
+    markers = cluster.Markers(write=not dry_run)
     try:
         src_spec, dst_spec = markers.stamp(src_spec), markers.stamp(dst_spec)
         source, target = open_backend(src_spec), open_backend(dst_spec)
         # Between object stores nothing in the listing waits on preflight: list meanwhile.
         early: list[Any] = [scan_task.remote(src_spec, dst_spec, w, cfg) for w in work] if (
             source.caps.seekable and not dst_posix) else []
-        found = _preflight(src_spec, dst_spec)
+        found = _preflight(src_spec, dst_spec, not dry_run)
         if dst_posix:
             cfg = replace(cfg, case_insensitive=any(
                 pf.case_insensitive for _, _, pf in found.values()))
@@ -180,7 +181,7 @@ def transfer(
         if early:
             disp.listing.adopt(zip(work, early, strict=True))
         try:
-            disp.run([] if early else work, dry_run)
+            disp.run([] if early else work)
         except KeyboardInterrupt:
             disp.cancel()
             disp.stopping = "interrupted"
@@ -245,7 +246,7 @@ def _mirror(disp: Any, src: Any, dst: Any, cfg: Any, target: Any, max_delete: in
     return len(rels) - len(failed)
 
 
-def _preflight(src: Any, dst: Any) -> dict[str, Any]:
+def _preflight(src: Any, dst: Any, write: bool) -> dict[str, Any]:
     """Check every node in parallel; nodes that do not answer in time are left out."""
     import ray
 
@@ -253,7 +254,7 @@ def _preflight(src: Any, dst: Any) -> dict[str, Any]:
 
     nodes = cluster.alive_nodes()
     probes = {i: cluster.start_probe(i) for i in nodes}
-    refs = {i: p.preflight.remote(src, dst) for i, p in probes.items()}
+    refs = {i: p.preflight.remote(src, dst, write) for i, p in probes.items()}
     ready = set(ray.wait(list(refs.values()), num_returns=len(refs),
                          timeout=PREFLIGHT_TIMEOUT)[0]) if refs else set()
     for i, ref in refs.items():
@@ -266,7 +267,7 @@ def _preflight(src: Any, dst: Any) -> dict[str, Any]:
 def _finish(disp: Any, state: Any, model: Any, target: Any, profile: str | None,
             abort_incomplete: bool, dry_run: bool, **extra: Any) -> dict[str, Any]:
     complete = not disp.stopping and disp.plan.empty()
-    if abort_incomplete and not complete:
+    if abort_incomplete and not complete and not dry_run:
         for rel, upload in list(state.uploads.items()):
             try:
                 target.mpu_abort(rel, upload["upload_id"])
@@ -277,7 +278,7 @@ def _finish(disp: Any, state: Any, model: Any, target: Any, profile: str | None,
                            state_dir=state.store.spec.uri, **extra)
     disp.ledger.save()
     state.write_json("profile.json", model.to_json())
-    if profile:
+    if profile and not dry_run:
         with open(profile, "w") as f:
             json.dump(model.to_json(), f)
     state.finish(summary, complete and not dry_run)

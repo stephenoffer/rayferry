@@ -469,7 +469,7 @@ class Dispatcher:
         for node_id, info in alive.items():
             if node_id not in known and self.rejected.get(node_id, 0.0) <= now:
                 probe = cluster.start_probe(node_id)
-                ref = probe.preflight.remote(self.src.spec, self.dst.spec)
+                ref = probe.preflight.remote(self.src.spec, self.dst.spec, not self.cfg.dry_run)
                 self.joining[ref] = (info, probe)
         ready = ray.wait(list(self.joining), num_returns=len(self.joining), timeout=0)[0] if (
             self.joining) else []
@@ -484,7 +484,7 @@ class Dispatcher:
 
     # -- loop --------------------------------------------------------------------------------
 
-    def run(self, work: list[Work], dry_run: bool = False) -> None:
+    def run(self, work: list[Work]) -> None:
         self.listing.todo.extend(work)
         last_tick = 0.0
         while True:
@@ -493,13 +493,12 @@ class Dispatcher:
                 last_tick = now
                 self._tick(now)
                 self._speculate(now)
-            self.listing.step([n for n in self.nodes.values() if n.alive], load=not dry_run)
-            if not self.stopping and not dry_run:
+            self.listing.step([n for n in self.nodes.values() if n.alive])
+            if not self.stopping and not self.cfg.dry_run:
                 self._fill(now)
             if not self.nodes and not self.stopping:
                 self.stopping = "no usable nodes"
-            listing = self.listing.todo or self.listing.running
-            finished = not listing and (dry_run or (not self.listing.busy and self.plan.empty()))
+            finished = not self.listing.busy and self.plan.empty()
             if not self.flights and not self.listing.running and (finished or self.stopping):
                 break
             refs = [*self.flights, *self.listing.running]

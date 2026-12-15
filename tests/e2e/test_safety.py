@@ -8,6 +8,9 @@ from typing import Any
 import pytest
 
 from rayferry import transfer
+from rayferry.backends.posixfs import Posix
+from rayferry.meta import FileMeta, Spec
+from rayferry.state import State
 
 
 def tree(root: Path) -> dict[str, bytes]:
@@ -55,6 +58,41 @@ def test_one_place_spelled_two_ways_is_refused(dirs: tuple[Path, Path]) -> None:
         with pytest.raises(ValueError, match="same"):
             transfer(str(src), other, move=True, overwrite="always")
     assert tree(src) == {"a": b"a"}
+
+
+def test_a_dry_run_writes_nothing(dirs: tuple[Path, Path]) -> None:
+    """Not at either end, not a new destination, and not in the state directory, where an
+    earlier run's failures and open uploads are."""
+    src, dst = dirs
+    (src / "a").write_text("a")
+    (src / "pipe").parent.mkdir(exist_ok=True)
+    os.mkfifo(src / "pipe")
+    (dst / "extra").write_text("x")
+    assert run(src, dst)["special"] == 1  # leaves failures.parquet
+    (src / "b").write_text("b")
+    before = {p: (tree(p), p.stat().st_mtime_ns) for p in (src, dst, src.parent / "state")}
+    for kw in ({}, {"mirror": True}, {"abort_incomplete": True}):
+        summary = run(src, dst, dry_run=True, **kw)
+        assert summary["files_planned"] == 1
+        assert summary["removed"] == (1 if "mirror" in kw else 0)
+        assert {p: (tree(p), p.stat().st_mtime_ns) for p in before} == before
+    new = src.parent / "new" / "er"
+    assert transfer(str(src), str(new), dry_run=True, move=True)["files_planned"] == 2
+    assert not new.parent.exists()
+
+
+def test_a_dry_run_keeps_an_interrupted_runs_uploads(dirs: tuple[Path, Path]) -> None:
+    """It forgot them, or with --abort-incomplete aborted them, and their parts were lost."""
+    src, dst = dirs
+    (src / "big").write_bytes(b"x")
+    state = State(Spec(str(src.parent / "state")), str(src), str(dst), {})
+    upload = Posix(Spec(str(dst))).mpu_start("big", {}, FileMeta("big", 1), False)
+    state.upload_opened("big", upload, 1, "another version", ())
+    state.flush(100.0)
+    before = tree(dst), tree(src.parent / "state")
+    for abort in (False, True):
+        assert run(src, dst, dry_run=True, abort_incomplete=abort)["files_planned"] == 1
+        assert (tree(dst), tree(src.parent / "state")) == before
 
 
 def test_the_state_directory_is_neither_copied_nor_deleted(tmp_path: Path) -> None:

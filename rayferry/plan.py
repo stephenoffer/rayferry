@@ -252,6 +252,8 @@ def make_route(src: Backend, dst: Backend, move: bool, server_side: bool) -> Rou
     s_root, d_root = local_root(src.spec), local_root(dst.spec)
     rename = False
     if move and s_root and d_root:
+        while not os.path.exists(d_root):  # a dry run has not made it
+            d_root = os.path.dirname(d_root)
         rename = os.stat(s_root).st_dev == os.stat(d_root).st_dev
     copy = server_side and not rename and dst.can_copy_from(src)
     return Route(src.endpoint, dst.endpoint, src.network, dst.network, copy,

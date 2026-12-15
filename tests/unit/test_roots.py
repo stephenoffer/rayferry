@@ -10,7 +10,7 @@ import pytest
 from rayferry.backends import open_backend
 from rayferry.cluster import Markers
 from rayferry.meta import FileMeta, Op, OpKind, Spec, Unit
-from rayferry.probe import NodeProbe
+from rayferry.probe import NodeProbe, folds_case
 from rayferry.roots import RootLost, confirm, sees, within
 from rayferry.scan import ScanConfig, Work, scan_task
 from rayferry.worker import run_unit
@@ -78,7 +78,7 @@ def test_a_node_without_the_mount_gets_no_work(unmounted: tuple[Spec, Spec, Path
     src, dst, root = unmounted
     before = sorted(root.iterdir())
     for pair, side in (((src, dst), "source"), ((dst, src), "destination")):
-        found = body(NodeProbe).preflight(None, *pair)
+        found = body(NodeProbe).preflight(None, *pair, True)
         assert not found.ok and f"{side} directory is not shared" in found.errors[0]
     assert not list(Path(src.uri).iterdir())  # no probe object written to the wrong place
     assert sorted(root.iterdir()) == before
@@ -125,6 +125,15 @@ def test_a_read_only_source_is_recognized_by_its_entries(tmp_path: Path) -> None
     assert sees(spec)
     assert not sees(replace(spec, uri=str(other)))  # the same names, but not the same files
     assert not sees(replace(spec, uri=str(tmp_path / "missing")))
+
+
+def test_case_folding_is_found_without_writing(tmp_path: Path) -> None:
+    root = tmp_path / "Data"
+    root.mkdir()
+    (root / "probe").write_text("")
+    real = (root / "PROBE").exists()
+    assert folds_case(str(root)) == folds_case(f"{root}/not/made/yet") == real
+    assert not folds_case(None)
 
 
 def test_an_empty_root_is_recognized_only_while_it_is_empty(tmp_path: Path) -> None:

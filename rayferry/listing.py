@@ -45,7 +45,7 @@ class Listing:
     def busy(self) -> bool:
         return bool(self.todo or self.running or self.shards)
 
-    def step(self, nodes: list[cluster.Node], load: bool) -> None:
+    def step(self, nodes: list[cluster.Node]) -> None:
         """Start listings, round robin over `nodes`, and load a shard if the queues run low.
 
         Only nodes that passed preflight list: elsewhere a POSIX root may be another directory.
@@ -60,7 +60,7 @@ class Listing:
             ).remote(self.src, self.dst, work, self.cfg)  # num_returns=2: two refs
             table, info = refs
             self.running[info], self.on[info] = (table, work), node
-        if not load or not self.shards:
+        if not self.shards:
             return
         queues = self.plan.queues
         starved = [q for q in range(len(LIMITS)) if not queues.count[q]]
@@ -101,6 +101,8 @@ class Listing:
             return ""
         self.todo.extend(info.work)
         self.ledger.scanned(info)
+        if self.cfg.dry_run:  # the counts are all it reports
+            return ""
         self.plan.add(info.large, count=False)
         if any(c for c, _ in info.hist):
             self.shards.append((table, info.hist))

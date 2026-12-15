@@ -182,7 +182,7 @@ def describe(s: dict[str, Any]) -> str:
             f"({s['bytes_per_s'] * 8 / GB:.2f} Gbit/s)")
     rest = ", ".join(f"{s[k]:,} {k}" for k in ("same", "skipped", "failed", "deleted", "removed")
                      if s.get(k))
-    see = s["state_dir"] if s.get("failed") else (
+    see = "" if s.get("dry_run") else s["state_dir"] if s.get("failed") else (
         f"{s['state_dir']}/removed.parquet" if s.get("removed") else "")
     return f"rayferry: {verb} {planned if s.get('dry_run') else done}" + (
         f"; {rest}" if rest else "") + (f"; see {see}" if see else "")

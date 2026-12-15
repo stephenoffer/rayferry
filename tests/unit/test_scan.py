@@ -101,7 +101,7 @@ def test_decide_matches_a_reference_join(entries: list[tuple[str, int, int]],
 
 
 def test_posix_destination_conflicts_and_markers() -> None:
-    cfg = ScanConfig(overwrite="if-different", run_start=1e12, dst_posix=True, mkdirs=True,
+    cfg = ScanConfig(overwrite="if-different", run_start=1e12, dst_posix=True,
                      case_insensitive=True, max_key=4095)
     src = [meta("a"), meta("a/b"), meta("dir/"), meta("X"), meta("x"), meta("n" * 300)]
     out = _Collector()

@@ -47,7 +47,7 @@ class ScanConfig:
     reserved: tuple[str, ...] = ()  # where nothing may be written: the source, if it lies inside
     # the destination, and this run's state
     single: str = ""  # copy only this relative path (the source root was a file)
-    mkdirs: bool = False
+    dry_run: bool = False
     case_insensitive: bool = False
     dst_posix: bool = False
     dst_dirs: bool = False  # the destination's names are paths through directories
@@ -256,7 +256,7 @@ class _Collector:
                     self.hist[q][1] += f.size
 
     def result(self, dst: Backend, cfg: ScanConfig) -> tuple[pa.Table, ScanInfo]:
-        if cfg.mkdirs:
+        if cfg.dst_posix and not cfg.dry_run:
             for rel_dir in sorted(self.parents):
                 dst.mkdir(rel_dir)
         self.info.hist = [(c, b) for c, b in self.hist]

@@ -134,6 +134,17 @@ def write_speed(root: str) -> float:
     return 64 * MiB / max(time.monotonic() - started, 1e-3)
 
 
+def folds_case(root: str | None) -> bool:
+    """Whether the filesystem holding a directory, or that will hold it, ignores case: whether
+    the nearest name that exists and has letters is also found with its case swapped."""
+    while root and root != "/":
+        head, name = os.path.split(root)
+        if name != name.swapcase() and os.path.exists(root):
+            return os.path.exists(os.path.join(head, name.swapcase()))
+        root = head
+    return False
+
+
 @ray.remote(num_cpus=0, max_restarts=-1, max_task_retries=-1)
 class NodeProbe:
     def counters(self) -> Counters:
@@ -148,7 +159,8 @@ class NodeProbe:
                         disk.write_bytes if disk else 0, cpu, throttled, mem, mem_limit,
                         retrans, segments)
 
-    def preflight(self, src: Spec, dst: Spec) -> Preflight:
+    def preflight(self, src: Spec, dst: Spec, write: bool) -> Preflight:
+        """Check this node against both stores; write=False (a dry run) changes neither."""
         out = Preflight(ok=True, cpu_limit=_cpu_limit(), mem_limit=_memory()[1])
         speeds = [s.speed for name, s in psutil.net_if_stats().items() if s.isup and
                   name != "lo" and s.speed > 0]
@@ -170,6 +182,10 @@ class NodeProbe:
                 out.errors.append("destination directory is not shared with this node")
                 return replace(out, ok=False)
             d = open_backend(dst)
+            if not write:
+                patiently(d, d.stat_root)
+                out.case_insensitive = folds_case(local_root(dst))
+                return replace(out, ok=not out.errors)
             patiently(d, d.mkdir, "")
             meta = FileMeta(rel=probe, size=1)
             patiently(d, d.write, probe, b"x", {}, meta, False, None)

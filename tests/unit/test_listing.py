@@ -24,7 +24,7 @@ def test_shards_are_loaded_together_and_interleaved(monkeypatch: pytest.MonkeyPa
                   cast(Any, None))
     hist = [(3, 30)] + [(0, 0)] * (len(LIMITS) - 1)
     lst.shards = [(to_table([FileMeta(f"{r}/{i}", 10) for i in range(3)]), hist) for r in "abc"]
-    lst.step([], load=True)
+    lst.step([])
     assert [f.rel for f in added] == ["a/0", "b/0", "c/0", "a/1", "b/1", "c/1",
                                       "a/2", "b/2", "c/2"]
     assert not lst.shards

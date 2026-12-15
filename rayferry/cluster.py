@@ -68,29 +68,28 @@ def start_probe(node_id: str) -> Any:
 class Markers:
     """Marker files at POSIX roots, so each node can tell whether it sees the same directory."""
 
-    def __init__(self) -> None:
+    def __init__(self, write: bool = True) -> None:
+        self.write = write  # False for a dry run
         self.name = f".rayferry-mark-{uuid.uuid4().hex[:12]}"
         self.written: list[str] = []
 
     def stamp(self, spec: Spec) -> Spec:
         """The spec with what a node must find at its root: our marker or, in a read-only
-        source, some of the entries already there."""
+        source or a dry run, some of the entries already there."""
         root = local_root(spec)
         if root is None:
             return spec
         path = os.path.join(root, self.name)
         if os.path.exists(path):  # written a moment ago through the other root's path
             raise ValueError("source and destination are the same place")
+        if self.write:
+            with contextlib.suppress(OSError), open(path, "w"):
+                self.written.append(path)
+                return replace(spec, seen=Seen(mark=self.name))
         try:
-            with open(path, "w"):
-                pass
-        except OSError:
-            try:
-                return replace(spec, seen=Seen(entries=sample(root)))
-            except OSError as exc:
-                raise ValueError(f"cannot list {spec.uri}: {exc}") from exc
-        self.written.append(path)
-        return replace(spec, seen=Seen(mark=self.name))
+            return replace(spec, seen=Seen(entries=sample(root)))
+        except OSError as exc:
+            raise ValueError(f"cannot list {spec.uri}: {exc}") from exc
 
     def close(self) -> None:
         for path in self.written:
