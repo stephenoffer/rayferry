@@ -23,7 +23,8 @@ add `--seed`.
 
 Before a node gets work, it has to list the source, then write and delete a small object at the
 destination. If large files will be split, it opens and aborts a multipart upload as well. For a
-local destination it writes 64 MiB, deletes it, and uses the speed as a starting estimate.
+local destination it writes 64 MiB, deletes it, and uses the speed as a starting estimate. A dry run
+only reads.
 
 A node that fails gets no work, and is checked again after 5 minutes. Nodes that join during the run
 go through the same checks and are then used. Scale up before you start, though: Rayferry doesn't
@@ -36,6 +37,10 @@ directory and looks for it from each node:
 
 - On a shared filesystem they all see the marker, so they all work.
 - On a local disk only the node running the command sees it. That node does the whole copy.
+
+Where it can't write a marker, as in a read-only source, it compares a few of the directory's
+entries instead. Every task looks again before it starts and before it reports, so a node that loses
+a mount partway stops getting work, and its empty mount point isn't mistaken for an empty source.
 
 ## Sharing the cluster
 

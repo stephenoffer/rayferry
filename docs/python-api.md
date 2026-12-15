@@ -45,7 +45,7 @@ All are keyword-only. Those with a command-line twin behave [the same way](cli.m
 | `failed` | Files that could not be copied, or source files a move could not delete |
 | `skipped` | Files that appeared at the destination during an `overwrite="never"` run |
 | `vanished` | Files deleted from the source after they were listed |
-| `special` | Files that can't be copied as they are, such as FIFOs and archived objects |
+| `special` | Files left alone and reported, such as FIFOs, archived objects and unsafe names |
 | `deleted` | Source files deleted by a move. 0 when the files were renamed instead. |
 | `removed` | Destination files deleted by `mirror`, or that a dry run would delete |
 | `first_removed` | The first ten of those, as paths |
@@ -65,6 +65,7 @@ is still being listed.
 
 - `rayferry.TransferError` if the run can't start (the source is missing, or no node can reach both
   ends) or stops early. Running the same call again resumes.
-- `ValueError` for options that don't make sense, such as `mirror` with `move`.
+- `ValueError` for options that don't make sense, such as `mirror` with `move`, or a source and
+  destination that are the same place.
 
 [`examples/report_progress.py`](../examples/report_progress.py) handles all three outcomes.

@@ -66,4 +66,6 @@ the first to finish wins. Every write is atomic, so the two can't damage each ot
 | `control.py` | Capacity estimates, and pausing bad nodes |
 | `dispatch.py` | The loop that ties these together |
 | `worker.py` | The Ray task that moves bytes |
+| `sync.py` | What a `sync` may delete |
+| `roots.py` | Which place a URI means, and whether a node sees it |
 | `backends/` | One module per kind of store |

@@ -60,7 +60,7 @@ These work with `copy`, `move` and `sync`.
 | `--overwrite if-different\|never\|always` | `if-different` | See below. |
 | `--verify size\|checksum` | `size` | `checksum` computes a CRC32C of every byte Rayferry reads. [What each store does with it](stores.md#checksums). |
 | `--server-side auto\|never` | `auto` | `auto` copies inside the store when both ends allow it. `never` sends every byte through the cluster. |
-| `--dry-run` | | List and report. Nothing is copied or deleted. |
+| `--dry-run` | | List both sides and report counts and the first ten problems. Nothing is written, except that `sync` [lists what it would delete](#what-sync-deletes). |
 | `--max-cpus N` | all free CPUs | The most Ray CPUs to hold across the cluster. |
 | `--max-gbps N` | no cap | Cap on total bandwidth into the destination, in Gbit/s. |
 | `--max-delete N` | no cap | `sync` only. If more than N files would be deleted, delete none. |
@@ -79,14 +79,18 @@ either. fsspec stores only get a check just before the write.
 
 ## What `sync` deletes
 
-> **Known bug:** `sync` can delete files it should keep. A source file it cannot copy, such as one
-> archived to Glacier or inside a folder it may not read, counts as missing, so its copy at the
-> destination is deleted. Until this is fixed, use `copy`, or check `removed.parquet` after a
-> `--dry-run` first.
+Deleting happens last, and only if every copy succeeded. A file goes only if looking for its name
+at the source finds nothing, and each name is looked up again just before it is deleted. These stay:
 
-Deleting happens last, and only if every copy succeeded. Files that your filters leave out are left
-alone on both sides. If the source lists no files at all, nothing is deleted, because an empty
-source is more often a mistake than an instruction.
+- Files your filters leave out, on either side.
+- Names the source has but can't copy, such as archived objects, FIFOs and skipped links.
+- Names under a source directory that can't be read or is a link. The directory is reported.
+- Names that differ from one at the source only in case, if the destination ignores case.
+- The run's own state directory and profile.
+
+If your filters select no files at the source, nothing is deleted, because an empty source is more
+often a mistake than an instruction. If the source disappears partway, the deleting stops. `sync`
+refuses to start when the source is inside the destination: its own files would be deleted.
 
 To see which files would go, run with `--dry-run`. The first ten are in the summary under
 `first_removed`, and all of them are in `removed.parquet` in the [state

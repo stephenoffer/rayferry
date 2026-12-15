@@ -14,7 +14,7 @@ end.
 | Timeout, dropped connection, 5xx | Retries with random, growing waits: 8 attempts, over 10 minutes at most. |
 | Throttling (429, 503 SlowDown) | Waits as long as the store asks, and sends that store fewer requests. |
 | More than 20% of a node's requests failing | Pauses the node, then tries it with one piece of work before resuming. |
-| A worker or node is lost | The work runs again elsewhere. Parts already uploaded are kept. |
+| A worker or node is lost, or a node loses a mount | The work runs again elsewhere. Parts already uploaded are kept. |
 | Out of memory | Lowers that node's memory estimate and runs the work again. |
 | A source file changes while it's copied | Reads are pinned to one version, so nothing is mixed. The file is listed again and copied afresh, up to 3 times. |
 | Access denied on one file, or a name too long for the destination | Records that file as failed and goes on. |
@@ -46,6 +46,9 @@ and 100 GB of parts already uploaded, and sent neither again. We have run this o
 must pass its check first. If the source can't be deleted, because of permissions or a hold, that
 file is reported and the rest of the move goes on.
 
+For a link to a file, the file's content is copied and only the link is deleted. A link to another
+file inside the source is reported and left where it is, because that file is moving too.
+
 ## Awkward files
 
 - FIFOs, sockets and devices are reported and never opened.
@@ -58,7 +61,11 @@ file is reported and the rest of the move goes on.
 - Sparse files keep their holes between filesystems.
 - Unicode names keep their exact bytes.
 - Google Cloud Storage objects stored with gzip encoding are copied as stored, never unpacked.
-- If the destination is inside the source, it's left out of the listing.
+- Keys that aren't safe as paths, such as `a//b`, `../x` or `/etc/x`, are reported and never written
+  to a filesystem or an fsspec store. Between object stores they are ordinary keys.
+- If the destination is inside the source, it's left out of the listing. If the source is inside the
+  destination, files that would land in it are reported and not copied.
+- The run's state directory and profile are never copied or overwritten.
 
 Content type, encoding and user metadata are kept between object stores. Filesystems keep
 modification time and permission bits.
