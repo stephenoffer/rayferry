@@ -180,7 +180,7 @@ def test_table_round_trip() -> None:
     files = [FileMeta(f"d/{i}", rng.randrange(1 << 40), mtime=rng.random(), changed=1.5,
                       version=None if i % 2 else f"v{i}", type_key="text||",
                       crc32c=None if i % 3 else rng.randrange(1 << 32), sparse=bool(i % 2),
-                      mode=None if i % 4 else 0o644,
+                      mode=None if i % 4 else 0o644, link=i % 7 == 0,
                       attrs=(("content_type", "text/plain"),) if i % 5 == 0 else ())
              for i in range(50)]
     assert from_table(to_table(files)) == files

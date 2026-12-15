@@ -51,7 +51,9 @@ class Plan:
                 self.ledger.planned(f)
             whole = r.rename or (r.copy and (f.size <= COPY_WHOLE or not r.caps.copy_part))
             if f.size < LIMITS[-1] or whole:  # big files that cannot be split start first
-                self.queues.push(Op(self.whole_kind(), f), front=f.size >= LIMITS[-1])
+                # A rename would move the link itself: copy what it names, then delete the link.
+                kind = OpKind.COPY if r.rename and f.link else self.whole_kind()
+                self.queues.push(Op(kind, f), front=f.size >= LIMITS[-1])
             elif not r.copy and not r.caps.multipart:
                 self.streams.append(Op(OpKind.STREAM, f))
             else:

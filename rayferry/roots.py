@@ -96,6 +96,12 @@ def confirm(*specs: Spec) -> None:
                 time.sleep(wait)
 
 
+def leads_inside(root: str, rel: str) -> bool:
+    """Whether a link's target lies in the same root as the link."""
+    top = os.path.realpath(root).rstrip("/")
+    return os.path.realpath(os.path.join(root, rel)).startswith(f"{top}/")
+
+
 def _same(a: str, b: str) -> bool:
     try:
         return os.path.samefile(a, b)

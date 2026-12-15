@@ -93,6 +93,7 @@ class FileMeta:
     sparse: bool = False
     mode: int | None = None
     attrs: tuple[tuple[str, str], ...] = ()  # content headers and user metadata to carry
+    link: bool = False  # a POSIX link to the file the rest describes
     special: str = ""  # non-empty: not copied, and why (fifo, archived, name-too-long, ...)
 
 

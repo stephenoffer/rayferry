@@ -169,7 +169,7 @@ class Posix:
     def path(self, rel: str) -> str:
         return os.path.join(self.root, checked(rel)) if rel else self.root
 
-    def _meta(self, rel: str, st: os.stat_result) -> FileMeta:
+    def _meta(self, rel: str, st: os.stat_result, link: bool) -> FileMeta:
         special = ""
         if not stat.S_ISREG(st.st_mode):
             special = "fifo" if stat.S_ISFIFO(st.st_mode) else (
@@ -179,7 +179,7 @@ class Posix:
             rel=rel, size=st.st_size, mtime=st.st_mtime, changed=st.st_ctime,
             version=_version(st), type_key=type_key(rel, None),
             sparse=blocks is not None and blocks * 512 + _BLOCK < st.st_size,
-            mode=stat.S_IMODE(st.st_mode), special=special,
+            mode=stat.S_IMODE(st.st_mode), link=link, special=special,
         )
 
     def stat_root(self) -> str:
@@ -210,7 +210,7 @@ class Posix:
                     elif entry.is_dir(follow_symlinks=False):
                         dirs.append(rel)
                         continue
-                    files.append(self._meta(rel, entry.stat()))
+                    files.append(self._meta(rel, entry.stat(), entry.is_symlink()))
                 except FileNotFoundError:
                     files.append(FileMeta(rel, 0, special="broken-symlink"))
                 except PermissionError:
@@ -222,7 +222,7 @@ class Posix:
 
     def head(self, rel: str) -> FileMeta | None:
         try:
-            return self._meta(rel, os.stat(self.path(rel)))
+            return self._meta(rel, os.stat(self.path(rel)), os.path.islink(self.path(rel)))
         except FileNotFoundError:
             return None
 
@@ -405,8 +405,8 @@ class Posix:
     def rename_from(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
         assert isinstance(src, Posix)
         source, final = src.path(rel), self.path(rel)
-        if meta.version and _version(os.stat(source)) != meta.version:
-            raise SourceChanged(rel)
+        if meta.version and _version(os.lstat(source)) != meta.version:
+            raise SourceChanged(rel)  # or is a link now, which must not be what moves
         if no_clobber:
             os.link(source, final)
             os.unlink(source)

@@ -13,7 +13,7 @@ import json
 import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import NamedTuple
 
 import pyarrow as pa
@@ -23,7 +23,7 @@ from rayferry.backends import open_backend
 from rayferry.backends.base import Backend, unsafe
 from rayferry.meta import FileMeta, Spec
 from rayferry.pack import LIMITS, queue_of
-from rayferry.roots import confirm
+from rayferry.roots import confirm, leads_inside, local_root
 
 BUDGET = 20_000  # keys one task lists before handing the rest back
 WALK_CHUNK = 16  # directories handed to one follow-up task
@@ -51,6 +51,7 @@ class ScanConfig:
     # the destination, and this run's state
     single: str = ""  # copy only this relative path (the source root was a file)
     dry_run: bool = False
+    move: bool = False
     case_insensitive: bool = False
     dst_posix: bool = False
     dst_dirs: bool = False  # the destination's names are paths through directories
@@ -130,6 +131,7 @@ def to_table(files: list[FileMeta]) -> pa.Table:
         "crc32c": pa.array([f.crc32c for f in files], pa.int64()),
         "sparse": [f.sparse for f in files],
         "mode": pa.array([f.mode for f in files], pa.int32()),
+        "link": pa.array([f.link for f in files], pa.bool_()),
         "attrs": [json.dumps(f.attrs) if f.attrs else "" for f in files],
     })
 
@@ -138,7 +140,7 @@ def from_table(table: pa.Table) -> list[FileMeta]:
     return [
         FileMeta(rel=r["rel"], size=r["size"], mtime=r["mtime"], changed=r["changed"],
                  version=r["version"], type_key=r["type_key"], crc32c=r["crc32c"],
-                 sparse=r["sparse"], mode=r["mode"],
+                 sparse=r["sparse"], mode=r["mode"], link=r["link"],
                  attrs=tuple(tuple(a) for a in json.loads(r["attrs"])) if r["attrs"] else ())
         for r in table.to_pylist()
     ]
@@ -318,7 +320,12 @@ def scan_task(src: Spec, dst: Spec, work: Work, cfg: ScanConfig) -> tuple[pa.Tab
     confirm(src, dst)
     out = _Collector()
     s, d = open_backend(src), open_backend(dst)
+    root = local_root(src)
     for page in pages(s, work, cfg, out.info.work):
-        out.decide(page.files, _beside(d, page, work, cfg), cfg, tuple(page.dirs))
+        files = page.files
+        if cfg.move and root is not None:  # moving its target away would break the link
+            files = [replace(f, special="link-into-source") if (
+                f.link and leads_inside(root, f.rel)) else f for f in files]
+        out.decide(files, _beside(d, page, work, cfg), cfg, tuple(page.dirs))
     confirm(src, dst)
     return out.result(d, cfg)

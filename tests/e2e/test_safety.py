@@ -141,6 +141,21 @@ def test_a_dry_run_keeps_an_interrupted_runs_uploads(dirs: tuple[Path, Path]) ->
         assert (tree(dst), tree(src.parent / "state")) == before
 
 
+def test_a_move_keeps_the_content_behind_a_link(dirs: tuple[Path, Path]) -> None:
+    """Renaming moved the link itself: a relative one then pointed nowhere."""
+    src, dst = dirs
+    (src.parent / "outside").write_text("out")
+    (src / "data").write_text("in")
+    os.symlink("../outside", src / "to-outside")
+    os.symlink("data", src / "to-data")
+    summary = run(src, dst, move=True)
+    assert (dst / "to-outside").read_text() == "out" and not (dst / "to-outside").is_symlink()
+    assert (dst / "data").read_text() == "in"
+    assert (src.parent / "outside").read_text() == "out"  # only the link went
+    assert tree(src) == {"to-data": b"link:data"}  # its target moved: left, and reported
+    assert summary["special"] == 1 and summary["failed"] == 0
+
+
 def test_the_state_directory_is_neither_copied_nor_deleted(tmp_path: Path) -> None:
     src, dst = tmp_path / "src", tmp_path / "dst"
     src.mkdir()
