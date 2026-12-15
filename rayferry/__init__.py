@@ -34,7 +34,6 @@ class Roots:
     src: str
     dst: str
     single: str  # the source was one file: its name
-    skip: str  # the destination lies inside the source: its relative path there
 
 
 def _roots(src: str, dst: str, src_kind: str) -> Roots:
@@ -45,8 +44,28 @@ def _roots(src: str, dst: str, src_kind: str) -> Roots:
         src = head or "/"
         if dst.rpartition("/")[2] == single:
             dst = dst.rpartition("/")[0] or "/"
-    skip = dst[len(src) + 1:] if dst.startswith(src + "/") and not single else ""
-    return Roots(src, dst, single, skip)
+    return Roots(src, dst, single)
+
+
+def _overlaps(source: Any, target: Any, own: dict[str, Any], mirror: bool,
+              ) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """What to leave out of the source, and where in the destination nothing may be written:
+    each other, where one root lies inside the other, and this run's own files."""
+    from rayferry.roots import within
+
+    into, outer = within(target, source), within(source, target)
+    if into == "" or outer == "":
+        raise ValueError("source and destination are the same place")
+    if mirror and outer:  # from there, the source's own files are ones the source lacks
+        raise ValueError("cannot sync: the source is inside the destination, so its own files "
+                         "would be deleted")
+    skip, reserved = [into], [outer]
+    for what, where in own.items():
+        for root, found in ((source, skip), (target, reserved)):
+            found.append(rel := within(where, root))
+            if rel == "":
+                raise ValueError(f"the {what} cannot be the source or the destination itself")
+    return tuple(filter(None, skip)), tuple(filter(None, reserved))
 
 
 def transfer(
@@ -95,14 +114,13 @@ def transfer(
     from rayferry.meta import Spec
     from rayferry.model import Model
     from rayferry.plan import make_route
+    from rayferry.roots import local_root
     from rayferry.scan import ScanConfig, Work, scan_task
     from rayferry.state import State, default_dir
 
     _check(overwrite, verify, move, mirror)
     filters = _filters(include, exclude, min_size, max_size, min_age, max_age, files_from)
     src, dst = _normalize(src), _normalize(dst)
-    if src == dst:
-        raise ValueError("source and destination are the same")
     src_opts = tuple(sorted({**(src_options or {}), "symlinks": symlinks}.items()))
     mode = cluster.connect()
     kind = open_backend(Spec(src, src_opts)).stat_root()
@@ -114,10 +132,13 @@ def transfer(
     src_spec = Spec(roots.src, src_opts)
     dst_spec = Spec(roots.dst, tuple(sorted((dst_options or {}).items())))
     source, target = open_backend(src_spec), open_backend(dst_spec)
+    where = Spec(_normalize(state_dir) if state_dir else default_dir(roots.src, roots.dst))
+    own = {"state directory": open_backend(where)}
+    if profile:
+        own["profile"] = open_backend(Spec(_normalize(profile)))
+    skip, reserved = _overlaps(source, target, own, mirror)
     target.mkdir("")
-
-    where = _normalize(state_dir) if state_dir else default_dir(roots.src, roots.dst)
-    state = State(Spec(where), roots.src, roots.dst,
+    state = State(where, roots.src, roots.dst,
                   {"overwrite": overwrite, "verify": verify, "move": move})
     model = Model()
     if learned := state.read_json("profile.json"):
@@ -126,10 +147,11 @@ def transfer(
         with open(profile) as f:
             model.load_json(json.load(f))
     route = make_route(source, target, move, server_side != "never")
-    dst_posix = "://" not in roots.dst or roots.dst.startswith("file://")
+    dst_posix = local_root(dst_spec) is not None
     key_prefix = roots.dst if dst_posix else roots.dst.split("://", 1)[1].partition("/")[2]
     cfg = ScanConfig(
-        overwrite=overwrite, run_start=state.start, skip_prefix=roots.skip, single=roots.single,
+        overwrite=overwrite, run_start=state.start, skip=skip, reserved=reserved,
+        single=roots.single,
         mkdirs=dst_posix, dst_posix=dst_posix, dst_dirs=target.caps.dirs,
         max_key=target.caps.key_limit,
         dst_prefix_bytes=len(key_prefix.encode()) + 1, max_object=target.caps.max_object, **filters)

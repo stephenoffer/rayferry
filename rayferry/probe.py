@@ -17,8 +17,9 @@ import psutil
 import ray
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import MiB, split_uri
+from rayferry.backends.base import MiB
 from rayferry.meta import FileMeta, Spec
+from rayferry.roots import local_root
 from rayferry.worker import patiently
 
 CGROUP = "/sys/fs/cgroup"
@@ -133,14 +134,6 @@ def write_speed(root: str) -> float:
         with contextlib.suppress(OSError):
             os.unlink(path)
     return 64 * MiB / max(time.monotonic() - started, 1e-3)
-
-
-def local_root(spec: Spec) -> str | None:
-    """The directory a POSIX spec names, or None for any other store."""
-    scheme, netloc, path = split_uri(spec.uri)
-    if scheme not in ("", "file"):
-        return None
-    return os.path.abspath(path if scheme == "" else "/" + "/".join(p for p in (netloc, path) if p))
 
 
 def _sees(spec: Spec, mark: str) -> bool | None:

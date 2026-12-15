@@ -13,7 +13,7 @@ from rayferry.crc import crc32c_combine
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome
 from rayferry.pack import LIMITS, Large, Queues, Route
-from rayferry.probe import local_root
+from rayferry.roots import local_root
 from rayferry.state import State
 
 log = logging.getLogger("rayferry")

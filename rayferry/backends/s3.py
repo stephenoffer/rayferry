@@ -122,7 +122,9 @@ class S3:
         )
         self.client = session.client("s3", endpoint_url=self.endpoint_url, config=config,
                                      verify=option(spec, "ca_bundle") or None)
-        host = urlparse(self.endpoint_url).netloc if self.endpoint_url else ""
+        # As resolved: an option and AWS_ENDPOINT_URL name one store, and AWS has one namespace.
+        host = urlparse(self.client.meta.endpoint_url).netloc
+        host = "" if ".amazonaws.com" in host else host
         self.endpoint = f"s3://{host + '/' if host else ''}{self.bucket}"
         self.network = True
         self.read_kw: dict[str, Any] = {}

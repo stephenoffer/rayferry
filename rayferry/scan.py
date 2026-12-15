@@ -41,7 +41,10 @@ class ScanConfig:
     run_start: float
     include: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
-    skip_prefix: str = ""  # relative prefix to leave out (destination inside the source)
+    skip: tuple[str, ...] = ()  # what the source holds that is not data: the destination, if
+    # it lies inside the source, and this run's state
+    reserved: tuple[str, ...] = ()  # where nothing may be written: the source, if it lies inside
+    # the destination, and this run's state
     single: str = ""  # copy only this relative path (the source root was a file)
     mkdirs: bool = False
     case_insensitive: bool = False
@@ -160,14 +163,19 @@ def _ours(rel: str) -> bool:
     return base.startswith(".") and ".rayferry-" in base
 
 
+def _under(rel: str, tops: tuple[str, ...], cfg: ScanConfig) -> bool:
+    """Whether rel is one of these paths or below one."""
+    if cfg.case_insensitive:
+        rel, tops = rel.lower(), tuple(top.lower() for top in tops)
+    return any(rel == top or rel.startswith(f"{top}/") for top in tops)
+
+
 def _wanted(rel: str, cfg: ScanConfig) -> bool:
-    if _ours(rel):
+    if _ours(rel) or _under(rel, cfg.skip, cfg):
         return False
-    if cfg.single:
-        return rel == cfg.single
+    if cfg.single and rel != cfg.single:
+        return False
     if cfg.files is not None and rel not in cfg.files:
-        return False
-    if cfg.skip_prefix and (rel == cfg.skip_prefix or rel.startswith(cfg.skip_prefix + "/")):
         return False
     if cfg.include and not any(fnmatch.fnmatchcase(rel, p) for p in cfg.include):
         return False
@@ -186,6 +194,8 @@ def _problem(f: FileMeta, cfg: ScanConfig, dirs: set[str]) -> str:
         return f.special
     if cfg.dst_dirs and unsafe(f.rel):
         return "unsafe-name"
+    if _under(f.rel, cfg.reserved, cfg):
+        return "reserved"
     if f.size > cfg.max_object:
         return "too-large"
     if cfg.dst_prefix_bytes + len(f.rel.encode()) > cfg.max_key or (
@@ -260,17 +270,12 @@ def _walk(src: Backend, dst: Backend, work: Work, cfg: ScanConfig, out: _Collect
         files, dirs = src.list_dir(rel_dir)
         if cfg.single:
             files, dirs = [f for f in files if f.rel == cfg.single], []
-        dirs = [d for d in dirs if _wanted_dir(d, cfg)]
+        dirs = [d for d in dirs if not _under(d, cfg.skip, cfg)]
         dst_files = dst.list_dir(rel_dir)[0] if files else []
         out.decide(files, dst_files, cfg, tuple(dirs))
         stack.extend(dirs)
     out.info.work = [Work(dirs=tuple(stack[i:i + WALK_CHUNK]), budget=work.budget)
                      for i in range(0, len(stack), WALK_CHUNK)]
-
-
-def _wanted_dir(rel_dir: str, cfg: ScanConfig) -> bool:
-    skip = cfg.skip_prefix
-    return not (skip and (rel_dir == skip or rel_dir.startswith(skip + "/")))
 
 
 def _dst_entries(dst: Backend, files: list[FileMeta], lo: str, hi: str | None,

@@ -54,6 +54,7 @@ class Backend(Protocol):
     spec: Spec
     caps: Caps
     endpoint: str  # key for rate limits and the cost model, e.g. "s3://bucket"
+    prefix: str  # the root's path within the endpoint
     network: bool  # bytes cross the NIC (False for local disks)
 
     def stat_root(self) -> str:

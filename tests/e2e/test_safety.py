@@ -1,0 +1,76 @@
+"""Nothing is deleted, overwritten or skipped without evidence: the ways a sync, a move or a
+dry run could lose data, on one machine's Ray."""
+
+import os
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from rayferry import transfer
+
+
+def tree(root: Path) -> dict[str, bytes]:
+    """Every path under root and its content; a special file or a link by its kind."""
+    out = {}
+    for path in sorted(root.rglob("*")):
+        rel = str(path.relative_to(root))
+        if path.is_symlink():
+            out[rel] = b"link:" + os.readlink(path).encode()
+        elif path.is_dir():
+            out[rel] = b"dir"
+        else:
+            out[rel] = path.read_bytes() if path.is_file() else b"special"
+    return out
+
+
+@pytest.fixture
+def dirs(tmp_path: Path) -> tuple[Path, Path]:
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    return src, dst
+
+
+def run(src: Path, dst: Path, **kw: Any) -> dict[str, Any]:
+    return transfer(str(src), str(dst), state_dir=str(src.parent / "state"), **kw)
+
+
+def test_sync_into_a_parent_of_the_source_is_refused(tmp_path: Path) -> None:
+    """Seen from the parent, the source's own files are ones the source lacks."""
+    (tmp_path / "r" / "child").mkdir(parents=True)
+    (tmp_path / "r" / "child" / "a").write_text("a")
+    (tmp_path / "r" / "other").write_text("o")
+    before = tree(tmp_path / "r")
+    with pytest.raises(ValueError, match="inside"):
+        run(tmp_path / "r" / "child", tmp_path / "r", mirror=True)
+    assert tree(tmp_path / "r") == before
+
+
+def test_one_place_spelled_two_ways_is_refused(dirs: tuple[Path, Path]) -> None:
+    src, _ = dirs
+    (src / "a").write_text("a")
+    os.symlink(src, src.parent / "alias")
+    for other in (f"file://{src}", str(src.parent / "alias")):
+        with pytest.raises(ValueError, match="same"):
+            transfer(str(src), other, move=True, overwrite="always")
+    assert tree(src) == {"a": b"a"}
+
+
+def test_the_state_directory_is_neither_copied_nor_deleted(tmp_path: Path) -> None:
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    (src / "a").write_text("a")
+    for state in (src / "state", dst / "state"):
+        summary = transfer(str(src), str(dst), mirror=True, state_dir=str(state))
+        assert summary["failed"] == 0 and summary["removed"] == 0
+        assert (state / "summary.json").exists()
+        assert not (dst / "state").exists() or state.parent == dst
+
+
+def test_a_single_file_obeys_the_filters(dirs: tuple[Path, Path]) -> None:
+    src, dst = dirs
+    (src / "a.log").write_text("a")
+    for kw in ({"exclude": ["*.log"]}, {"include": ["*.txt"]}, {"files_from": ["b.log"]}):
+        assert run(src / "a.log", dst, move=True, **kw)["files"] == 0
+    assert (src / "a.log").exists() and not tree(dst)

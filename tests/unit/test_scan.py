@@ -1,5 +1,6 @@
 import itertools
 import random
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -133,14 +134,32 @@ def test_a_name_that_leaves_the_destination_is_reported(rel: str, tmp_path: Path
 
 def test_filters_and_own_files() -> None:
     cfg = ScanConfig(overwrite="if-different", run_start=0, include=("*.txt",),
-                     exclude=("skip/*",), skip_prefix="out")
+                     exclude=("skip/*",), skip=("out", "state"))
     assert _wanted("a/b.txt", cfg)
     assert not _wanted("a/b.bin", cfg)
     assert not _wanted("skip/c.txt", cfg)
-    assert not _wanted("out/c.txt", cfg)
+    assert not _wanted("out/c.txt", cfg) and not _wanted("state/c.txt", cfg)
+    assert _wanted("outer.txt", cfg) and _wanted("OUT/c.txt", cfg)
+    assert not _wanted("OUT/c.txt", replace(cfg, case_insensitive=True))
     assert not _wanted("a/.b.txt.rayferry-1234.tmp", ScanConfig("always", 0))
     assert not _wanted(".rayferry-mark-abc", ScanConfig("always", 0))
     assert _wanted("a/.hidden", ScanConfig("always", 0))
+
+
+def test_nothing_is_written_over_the_source_or_the_run_state() -> None:
+    """Copying /r/child to /r, the file child/x would land in the source."""
+    out = _Collector()
+    out.decide([meta("child/x"), meta("children")], [],
+               ScanConfig("always", 0, reserved=("child",)))
+    assert out.info.special == [("child/x", "reserved")]
+    assert [f.rel for f in out.small] == ["children"]
+
+
+def test_a_single_file_obeys_the_filters() -> None:
+    one = ScanConfig("always", 0, single="a.log")
+    assert _wanted("a.log", one) and not _wanted("b.log", one)
+    for kw in ({"exclude": ("*.log",)}, {"include": ("*.txt",)}, {"files": frozenset({"b"})}):
+        assert not _wanted("a.log", replace(one, **kw))
 
 
 def test_size_age_and_list_filters() -> None:

@@ -16,7 +16,8 @@ import rayferry
 from rayferry.backends.base import GiB, MiB
 from rayferry.control import Breaker, Resource, Signal
 from rayferry.meta import Spec
-from rayferry.probe import Counters, NodeProbe, Preflight, local_root
+from rayferry.probe import Counters, NodeProbe, Preflight
+from rayferry.roots import local_root
 
 RATES = ("rx", "tx", "disk_r", "disk_w")
 UNIT_SHARE = 8  # at its estimates a node runs at least this many units: fine grain to pack

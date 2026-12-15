@@ -72,8 +72,8 @@ class Fsspec:
                 kwargs[key] = value
         self.spec = spec
         self.fs, root = fsspec.core.url_to_fs(spec.uri, **kwargs)
-        self.root = root.rstrip("/")
-        self.endpoint = f"{scheme}://{netloc}"
+        self.root = self.prefix = root.rstrip("/")
+        self.endpoint = f"{scheme}://{netloc.rpartition('@')[2]}"
         self.network = True
         self.caps = Caps(
             multipart=False, min_part=1, max_part=1 << 62, max_parts=1, max_object=1 << 62,

@@ -156,7 +156,7 @@ class Posix:
         scheme, netloc, path = split_uri(spec.uri)
         self.spec = spec
         self.root = os.path.abspath(path if scheme == "" else "/" + join(netloc, path))
-        self.endpoint = f"file://{self.root}"
+        self.endpoint, self.prefix = f"file://{self.root}", self.root
         self.symlinks = option(spec, "symlinks", "follow")
         self.network = fstype(self.root) in NETWORK_FS
         self.caps = Caps(
