@@ -6,6 +6,7 @@ import random
 from pathlib import Path
 from typing import Any
 
+import pyarrow.parquet as pq
 import pytest
 
 from rayferry import transfer
@@ -167,7 +168,11 @@ def test_sync_deletes_only_what_the_source_lacks(tmp_path: Path) -> None:
     assert (summary["removed"], summary["failed"]) == (2, 0)
     assert set(digest(dst)) == {"keep/a", "b", "logs/y.log"}  # excluded: outside the mirror
     (dst / "stale2").write_text("s")
-    assert sync(dry_run=True)["removed"] == 1 and (dst / "stale2").exists()
+    trial = sync(dry_run=True)
+    assert trial["removed"] == 1 and (dst / "stale2").exists()
+    assert trial["first_removed"] == ["stale2"]  # says which, not only how many
+    assert pq.read_table(f"{trial['state_dir']}/removed.parquet").to_pylist() == [
+        {"rel": "stale2"}]
     refused = sync(max_delete=0)
     assert refused["failed"] == 1 and (dst / "stale2").exists()
     assert "max-delete" in str(refused["first_problems"])

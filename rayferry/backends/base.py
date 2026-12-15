@@ -126,10 +126,29 @@ def option(spec: Spec, name: str, default: str | None = None) -> str | None:
     return dict(spec.options).get(name, default)
 
 
+def check_options(spec: Spec, known: frozenset[str]) -> None:
+    """Refuse options the store does not have: `ssse=aws:kms` must not copy unencrypted.
+    (`symlinks` is the scan's, and set on every source.)"""
+    if unknown := sorted(dict(spec.options).keys() - known - {"symlinks"}):
+        raise ValueError(f"{spec.uri} has no option {', '.join(unknown)}; it has "
+                         f"{', '.join(sorted(known)) or 'none'}")
+
+
+def flag(spec: Spec, name: str, default: bool = False) -> bool:
+    """A true/false option; anything else is refused, not read as false."""
+    value = (option(spec, name) or str(default)).lower()
+    if value not in ("true", "false"):
+        raise ValueError(f"option {name} must be true or false, not {value!r}")
+    return value == "true"
+
+
 def secret(spec: Spec, name: str) -> str | None:
-    """Secrets are named by environment variable (`<name>_env`), never passed as values."""
+    """Secrets are named by environment variable (`<name>_env`), never passed as values. A
+    node without the variable must fail: going on would write without the key."""
     var = option(spec, f"{name}_env")
-    return os.environ.get(var) if var else None
+    if var and not os.environ.get(var):
+        raise ValueError(f"environment variable {var} (option {name}_env) is not set on this node")
+    return os.environ[var] if var else None
 
 
 def split_uri(uri: str) -> tuple[str, str, str]:

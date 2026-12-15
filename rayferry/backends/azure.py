@@ -38,6 +38,7 @@ from rayferry.backends.base import (
     SourceChanged,
     TiB,
     Writer,
+    check_options,
     classify_os,
     delete_each,
     http_class,
@@ -80,8 +81,15 @@ def _block_id(upload_id: str, number: int) -> str:
     return base64.b64encode(f"{upload_id}{number:08d}".encode()).decode()
 
 
+OPTIONS = frozenset({
+    "account", "account_key_env", "account_url", "connection_string_env", "sas_token_env",
+    "tier",
+})
+
+
 class Azure:
     def __init__(self, spec: Spec) -> None:
+        check_options(spec, OPTIONS)
         scheme, netloc, path = split_uri(spec.uri)
         self.spec = spec
         if scheme in ("abfs", "abfss"):  # container@account.dfs.core.windows.net/prefix

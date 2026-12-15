@@ -18,6 +18,7 @@ from rayferry.backends.base import (
     ChecksumMismatch,
     SourceChanged,
     Writer,
+    check_options,
     classify_os,
     delete_each,
     join,
@@ -150,6 +151,7 @@ def _copy_range(src_fd: int, dst_fd: int, start: int, end: int, out: int) -> Non
 
 class Posix:
     def __init__(self, spec: Spec) -> None:
+        check_options(spec, frozenset())
         scheme, netloc, path = split_uri(spec.uri)
         self.spec = spec
         self.root = os.path.abspath(path if scheme == "" else "/" + join(netloc, path))

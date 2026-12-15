@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import posixpath
 import uuid
 from collections.abc import Sequence
@@ -17,6 +16,7 @@ from rayferry.backends.base import (
     SourceChanged,
     classify_os,
     delete_each,
+    secret,
     split_uri,
 )
 from rayferry.meta import Classified, FileMeta, Kind, Spec, type_key
@@ -66,7 +66,7 @@ class Fsspec:
         kwargs: dict[str, Any] = {}
         for key, value in spec.options:
             if key.endswith("_env"):  # secrets come from the worker's environment
-                kwargs[key[:-4]] = os.environ.get(value, "")
+                kwargs[key[:-4]] = secret(spec, key[:-4])
             elif key not in _NOT_FORWARDED:
                 kwargs[key] = value
         self.spec = spec

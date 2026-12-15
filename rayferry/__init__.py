@@ -207,7 +207,7 @@ def _mirror(disp: Any, src: Any, dst: Any, cfg: Any, target: Any, max_delete: in
     if not ledger.counts["listed"]:
         ledger.record("(mirror)", "failed", "the source listed no files: nothing deleted")
         return 0
-    rels = sync.extras(src, dst, cfg, target.caps.seekable, SCAN_BUDGET)
+    rels = ledger.removed = sync.extras(src, dst, cfg, target.caps.seekable, SCAN_BUDGET)
     if max_delete is not None and len(rels) > max_delete:
         ledger.record("(mirror)", "failed", f"would delete {len(rels):,} files, more than "
                       f"--max-delete {max_delete:,}: nothing deleted")

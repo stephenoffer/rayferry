@@ -10,7 +10,7 @@
 | Anything else fsspec opens | for example `sftp://host/path` |
 
 Set options with `--src-opt KEY=VALUE` and `--dst-opt KEY=VALUE`, or `src_options` and
-`dst_options` in Python.
+`dst_options` in Python. An option the store doesn't have stops the run before anything is copied.
 
 ## Credentials and secrets
 
@@ -19,7 +19,8 @@ Each store's own library finds the credentials: instance roles, workload identit
 
 When you have to supply a key yourself, give the name of an environment variable rather than the
 key. Options for this end in `_env`. The variable is read on each worker, so the secret never
-appears in Ray's task arguments or logs, and it has to be set on every node.
+appears in Ray's task arguments or logs. Set it on every node. A node without it refuses the work
+rather than going on without the key.
 
 ```bash
 rayferry copy /mnt/data az://container/data \

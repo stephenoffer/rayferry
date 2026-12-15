@@ -48,6 +48,7 @@ All are keyword-only. Those with a command-line twin behave [the same way](cli.m
 | `special` | Files that can't be copied as they are, such as FIFOs and archived objects |
 | `deleted` | Source files deleted by a move. 0 when the files were renamed instead. |
 | `removed` | Destination files deleted by `mirror`, or that a dry run would delete |
+| `first_removed` | The first ten of those, as paths |
 | `route` | `streamed`, `server-side` or `rename` |
 | `nodes`, `ray` | Nodes used, and whether Ray was `existing`, a `cluster` or `local` |
 | `attempt` | 1 for a new run, more for a resumed one |

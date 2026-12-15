@@ -28,6 +28,7 @@ from rayferry.backends.base import (
     TiB,
     Writer,
     b64crc,
+    check_options,
     classify_os,
     crc_from_b64,
     delete_each,
@@ -64,8 +65,14 @@ def _attrs(blob: storage.Blob) -> tuple[tuple[str, str], ...]:
     return tuple(sorted(out.items()))
 
 
+OPTIONS = frozenset({
+    "endpoint", "kms_key_name", "project", "storage_class", "user_project",
+})
+
+
 class GCS:
     def __init__(self, spec: Spec) -> None:
+        check_options(spec, OPTIONS)
         _, self.bucket_name, self.prefix = split_uri(spec.uri)
         self.spec = spec
         api = option(spec, "endpoint") or os.environ.get("STORAGE_EMULATOR_HOST")

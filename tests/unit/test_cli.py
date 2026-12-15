@@ -37,6 +37,23 @@ def test_one_line_summary() -> None:
                            "30 same, 2 failed; see /tmp/st")
     assert describe({**s, "dry_run": True, "failed": 0}) == (
         "rayferry: would copy 1,200 files, 5.0 GB; 30 same")
+    assert describe({**s, "failed": 0, "removed": 3}).endswith(
+        "30 same, 3 removed; see /tmp/st/removed.parquet")
+
+
+def test_a_mistake_in_an_option_exits_2_and_says_so(
+        monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["copy", "a", "b", "--dst-opt", "storage_class"])
+    assert stopped.value.code == 2 and "not KEY=VALUE" in capsys.readouterr().err
+
+    def refuse(src: str, dst: str, **kw: Any) -> dict[str, Any]:
+        assert kw["dst_options"] == {"ssse": "a=b"}
+        raise ValueError("s3://b has no option ssse")
+
+    monkeypatch.setattr(cli, "transfer", refuse)
+    assert cli.main(["copy", "a", "b", "--dst-opt", "ssse=a=b"]) == 2
+    assert "no option ssse" in capsys.readouterr().err
 
 
 def test_time_left_follows_whichever_of_bytes_and_files_is_slower() -> None:

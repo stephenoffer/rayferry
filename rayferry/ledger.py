@@ -20,6 +20,7 @@ class Ledger:
         self.counts: dict[str, int] = {"same": 0, "skipped": 0, "vanished": 0, "failed": 0,
                                        "special": 0, "listed": 0, "deleted": 0}
         self.failures: list[dict[str, Any]] = []
+        self.removed: list[str] = []  # what a sync deleted at the destination, or would
         self.rows: list[dict[str, Any]] = []
         self.rate_window: deque[tuple[float, int]] = deque(maxlen=11)
         self.units: dict[str, tuple[int, float, float, float]] = {}
@@ -96,8 +97,10 @@ class Ledger:
                               "wall_s": round(w)} for q, (n, p, t, w) in self.units.items()},
                 # The rest are in failures.parquet in the state directory.
                 "first_problems": [f"{f['outcome']}: {f['rel']}: {f['detail'][:200]}"
-                                   for f in self.failures[:10]]}
+                                   for f in self.failures[:10]],
+                "first_removed": self.removed[:10]}  # the rest are in removed.parquet
 
     def save(self) -> None:
         self.state.write_table("failures.parquet", self.failures)
+        self.state.write_table("removed.parquet", [{"rel": rel} for rel in self.removed])
         self.state.write_table("timeline.parquet", self.rows)

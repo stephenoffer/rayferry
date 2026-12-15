@@ -35,14 +35,11 @@ def duration(text: str) -> float:
     return float(m[1]) * SECONDS[m[2].lower()]
 
 
-def _pairs(values: list[str]) -> dict[str, str]:
-    out = {}
-    for item in values:
-        key, sep, value = item.partition("=")
-        if not sep:
-            raise argparse.ArgumentTypeError(f"expected key=value, got {item!r}")
-        out[key] = value
-    return out
+def pair(text: str) -> tuple[str, str]:
+    key, sep, value = text.partition("=")
+    if not sep or not key:
+        raise argparse.ArgumentTypeError(f"not KEY=VALUE: {text!r}")
+    return key, value
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -67,7 +64,8 @@ def _parser() -> argparse.ArgumentParser:
         c.add_argument("--dry-run", action="store_true", help="scan and report, copy nothing")
         c.add_argument("--abort-incomplete", action="store_true",
                        help="abort open multipart uploads if the run stops early")
-        c.add_argument("--dst-opt", action="append", default=[], metavar="KEY=VALUE")
+        c.add_argument("--dst-opt", type=pair, action="append", default=[],
+                       metavar="KEY=VALUE", help="an option for the destination store")
         c.add_argument("--max-cpus", type=float,
                        help="most Ray CPUs to hold across the cluster (default: all free)")
         if name == "sync":
@@ -84,7 +82,8 @@ def _parser() -> argparse.ArgumentParser:
         c.add_argument("--files-from", type=argparse.FileType("r"), metavar="FILE",
                        help="copy only the paths listed, one per line, relative to SRC (- reads "
                             "stdin; # starts a comment)")
-        c.add_argument("--src-opt", action="append", default=[], metavar="KEY=VALUE")
+        c.add_argument("--src-opt", type=pair, action="append", default=[],
+                       metavar="KEY=VALUE", help="an option for the source store")
         c.add_argument("--json-progress", action="store_true",
                        help="one JSON object per second on stdout")
         c.add_argument("-q", "--quiet", action="store_true", help="no progress lines")
@@ -148,7 +147,7 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
             files = [line for line in f.read().splitlines() if not line.lstrip().startswith("#")]
     common: dict[str, Any] = {
         "include": args.include, "exclude": args.exclude, "symlinks": args.symlinks,
-        "src_options": _pairs(args.src_opt), "min_size": args.min_size,
+        "src_options": dict(args.src_opt), "min_size": args.min_size,
         "max_size": args.max_size, "min_age": args.min_age, "max_age": args.max_age,
         "files_from": files,
         "progress": None if args.quiet and not args.json_progress else Progress(
@@ -161,14 +160,14 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
             summary = transfer(
                 args.src, args.dst, move=args.command == "move", overwrite=args.overwrite,
                 verify=args.verify, server_side=args.server_side, max_gbps=args.max_gbps,
-                dst_options=_pairs(args.dst_opt), state_dir=args.state_dir,
+                dst_options=dict(args.dst_opt), state_dir=args.state_dir,
                 profile=args.profile, dry_run=args.dry_run,
                 abort_incomplete=args.abort_incomplete, max_cpus=args.max_cpus,
                 mirror=args.command == "sync", max_delete=getattr(args, "max_delete", None),
                 **common)
-    except (TransferError, ValueError) as exc:
+    except (TransferError, ValueError) as exc:  # ValueError: options that make no sense
         print(f"rayferry: {exc}", file=sys.stderr)
-        return 1
+        return 2 if isinstance(exc, ValueError) else 1
     if not args.quiet:
         print(describe(summary), file=sys.stderr)
     print(json.dumps(summary, indent=1), file=out, flush=True)
@@ -183,8 +182,10 @@ def describe(s: dict[str, Any]) -> str:
             f"({s['bytes_per_s'] * 8 / GB:.2f} Gbit/s)")
     rest = ", ".join(f"{s[k]:,} {k}" for k in ("same", "skipped", "failed", "deleted", "removed")
                      if s.get(k))
+    see = s["state_dir"] if s.get("failed") else (
+        f"{s['state_dir']}/removed.parquet" if s.get("removed") else "")
     return f"rayferry: {verb} {planned if s.get('dry_run') else done}" + (
-        f"; {rest}" if rest else "") + (f"; see {s['state_dir']}" if s.get("failed") else "")
+        f"; {rest}" if rest else "") + (f"; see {see}" if see else "")
 
 
 if __name__ == "__main__":

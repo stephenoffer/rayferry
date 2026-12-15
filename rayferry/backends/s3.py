@@ -30,7 +30,9 @@ from rayferry.backends.base import (
     TiB,
     Writer,
     b64crc,
+    check_options,
     classify_os,
+    flag,
     http_class,
     join,
     option,
@@ -86,15 +88,22 @@ def _patient_session() -> botocore.session.Session:
     return session
 
 
+OPTIONS = frozenset({
+    "acl", "addressing_style", "anonymous", "ca_bundle", "checksums", "conditional", "dualstack",
+    "endpoint_url", "fips", "kms_key_id", "max_object", "max_pool", "profile", "read_timeout",
+    "region", "requester_pays", "sse", "sse_c_key_env", "storage_class",
+})
+
+
 class S3:
     def __init__(self, spec: Spec) -> None:
+        check_options(spec, OPTIONS)
         _, netloc, self.prefix = split_uri(spec.uri)
         user, _, self.bucket = netloc.rpartition("@")  # s3://anonymous@bucket, as in pyarrow
         self.spec = spec
         self.endpoint_url = option(spec, "endpoint_url")
         self.profile = option(spec, "profile")
-        flag = lambda name, default: option(spec, name, default) == "true"  # noqa: E731
-        self.anonymous = user == "anonymous" or flag("anonymous", "false")
+        self.anonymous = user == "anonymous" or flag(spec, "anonymous")
         session = boto3.Session(botocore_session=_patient_session(), profile_name=self.profile,
                                 region_name=option(spec, "region"))
         config = Config(
@@ -106,8 +115,8 @@ class S3:
             request_checksum_calculation="when_required",
             response_checksum_validation="when_required",
             s3={"addressing_style": option(spec, "addressing_style", "auto")},
-            use_fips_endpoint=flag("fips", "false"),
-            use_dualstack_endpoint=flag("dualstack", "false"),
+            use_fips_endpoint=flag(spec, "fips"),
+            use_dualstack_endpoint=flag(spec, "dualstack"),
             user_agent_extra="rayferry",
             signature_version=UNSIGNED if self.anonymous else None,  # public buckets
         )
@@ -117,7 +126,7 @@ class S3:
         self.endpoint = f"s3://{host + '/' if host else ''}{self.bucket}"
         self.network = True
         self.read_kw: dict[str, Any] = {}
-        if flag("requester_pays", "false"):
+        if flag(spec, "requester_pays"):
             self.read_kw["RequestPayer"] = "requester"
         sse_c = secret(spec, "sse_c_key")
         self.sse_c: dict[str, Any] = (
@@ -133,8 +142,8 @@ class S3:
         self.caps = Caps(
             multipart=True, min_part=5 * MiB, max_part=5 * GiB, max_parts=10_000,
             max_object=int(option(spec, "max_object", str(default_max)) or default_max),
-            seekable=not express, conditional=flag("conditional", "true"),
-            native_crc=flag("checksums", "true"), key_limit=1024, delete_batch=1000,
+            seekable=not express, conditional=flag(spec, "conditional", True),
+            native_crc=flag(spec, "checksums", True), key_limit=1024, delete_batch=1000,
             copy_part=True,
         )
 
