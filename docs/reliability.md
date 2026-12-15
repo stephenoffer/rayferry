@@ -24,6 +24,22 @@ end.
 Failed files are listed in `failures.parquet` in the [state directory](cli.md#state-directory), and
 the first ten are in the summary.
 
+## Tested by breaking it
+
+`benchmarks/faults.py` copies the 1.2 TB, 1,052,042-file [benchmark set](benchmarks.md) on 8 nodes
+while it does this:
+
+| When | Fault |
+|---|---|
+| 30 s | Kills Ray on one node, as losing a spot instance does. |
+| 60 s to 150 s | Drops 10% of another node's packets and delays the rest by 100 ms. |
+| Half the bytes copied (86 s) | Kills Rayferry itself, then runs the same command again. |
+
+The copy finished 458 s after it started, against about 397 s without faults. Every file then
+matched its CRC32C, and no uploads were left open. The second run found 192,298 files already done
+and 100 GB of parts already uploaded, and sent neither again. We have run this once, in December
+2026.
+
 ## Moves
 
 `move` deletes a source file only after its copy has been written. With `--verify checksum` the copy

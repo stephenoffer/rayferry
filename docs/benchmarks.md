@@ -15,7 +15,7 @@ column compares each tool with Rayferry working the same way.
 
 | Method | Seconds | Gbit/s | Rayferry is |
 |---|---|---|---|
-| Rayferry, inside S3 | 18 (16-27, 5 runs) | about 500 | |
+| Rayferry, inside S3 | 18 (16-27, 8 runs) | about 500 | |
 | Rayferry, streamed | 122 (121-124, 2 runs) | 73 | |
 | s5cmd, 256 workers, inside S3 | 112 (109-116, 3 runs) | 80 | 6.2x faster |
 | s5cmd on all 8 nodes, files split by bytes, inside S3 | 18 and 23 (2 runs) | 393-507 | about the same |
@@ -24,10 +24,15 @@ column compares each tool with Rayferry working the same way.
 | AWS CLI, defaults, inside S3 | 3,561 (1 run) | 2.5 | 198x faster |
 | Ray Data on 8 nodes, streamed, defaults | 167 (161-173, 2 runs) | 54 | 1.4x faster |
 | Ray Data on 8 nodes, streamed, tuned for I/O | 127 (121-133, 2 runs) | 70 | about the same |
+| Ray Data on 8 nodes, calling S3's copy itself | 53 (52-54, 3 runs) | 170 | 3x faster |
 
 Two rows are ties. Files this even in size split well by hand, so s5cmd on every node does as well
 as Rayferry. And a Ray Data pipeline tuned for I/O (`num_cpus=0.25` for its read and write tasks)
 matches Rayferry's streamed mode, because both run close to the limit of the nodes' network.
+
+Ray Data's own reader always pulls the bytes into the cluster. The last row avoids that with a
+pipeline we wrote for this test, which maps over the shuffled file list and calls S3's `CopyObject`
+for each file, at 0.1 CPU per task.
 
 ## 1.2 TB of mixed files, S3 to S3
 
@@ -54,17 +59,24 @@ second. S3 documents 3,500 for one key prefix, and a million files at the observ
 ## 50 GB of mixed files, S3 to one machine
 
 47,342 files from the same mix, copied to the local NVMe disk of one m6id.8xlarge. Every tool
-streams every byte here. Three runs each.
+streams every byte here. Three runs each, and six of Rayferry.
 
 | Method | Seconds | Gbit/s | Rayferry is |
 |---|---|---|---|
-| Rayferry | 65 (62-65) | 6.1 | |
-| s5cmd 2.3.0, 256 workers | 74 (71-74) | 5.4 | 1.1x faster |
+| Rayferry | 64 (57-67) | 6.2 | |
+| s5cmd 2.3.0, 256 workers | 74 (71-74) | 5.4 | 1.2x faster |
 | rclone 1.68.2, 64 transfers | 95 (86-101) | 4.2 | 1.5x faster |
-| AWS CLI 1.46.3, defaults | 282 (274-311) | 1.4 | 4.3x faster |
-| Ray Data, defaults | 705 (694-797) | 0.6 | 10.8x faster |
+| AWS CLI 1.46.3, defaults | 282 (274-311) | 1.4 | 4.4x faster |
+| Ray Data, defaults | 705 (694-797) | 0.6 | 11x faster |
+| Ray Data, tuned for I/O | 730 (651-762) | 0.5 | 11x faster |
 
 On one machine s5cmd is close behind.
+
+One file explains the Ray Data rows. In the tuned run we looked at, everything else was done after
+about a minute, and the largest file, 17.9 GB, took ten more. Ray Data reads a file in one task,
+over one connection, which here gave 57 to 70 MB/s whatever the read buffer. That file needs at
+least four minutes at such a rate. Rayferry reads it in parts, many at once. Without very large
+files the gap would be far smaller.
 
 ## Run them yourself
 
