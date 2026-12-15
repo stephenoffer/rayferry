@@ -6,6 +6,7 @@ import heapq
 import logging
 import os
 from collections import deque
+from collections.abc import Callable
 from typing import Any
 
 from rayferry.backends.base import UNVERSIONED, Backend, GiB
@@ -25,7 +26,9 @@ _WHOLE = (OpKind.FILE, OpKind.COPY, OpKind.RENAME, OpKind.STREAM)
 
 class Plan:
     def __init__(self, route: Route, src: Backend, state: State, ledger: Ledger, move: bool,
-                 verify: bool) -> None:
+                 verify: bool, covers: Callable[[str, int], bool] = lambda rel, size: True,
+                 ) -> None:
+        self.covers = covers  # whether this run's filters take in a file of this name and size
         self.route, self.src, self.state, self.ledger = route, src, state, ledger
         self.move, self.verify = move, verify
         self.queues = Queues()
@@ -61,7 +64,7 @@ class Plan:
 
     def _add_large(self, f: FileMeta) -> None:
         old = self.state.uploads.get(f.rel)
-        if old and old["size"] == f.size and old["version"] == f.version:
+        if old and self._usable(old, f):
             large = Large(f, upload_id=old["upload_id"],
                           attrs=tuple((k, v) for k, v in old.get("attrs", [])))
             large.parts = {int(n): (s, e) for n, (s, e) in old["parts"].items()}
@@ -76,6 +79,19 @@ class Plan:
             self._abort(f, old["upload_id"])
         heapq.heappush(self.waiting, (-f.size, f.rel, f))
 
+    def _usable(self, old: dict[str, Any], f: FileMeta) -> bool:
+        """Whether an upload left open can go on: it is of this very version of the file, was
+        made as this run would make it, and its parts follow on from each other."""
+        crcs = any(crc is not None for _, crc in old["done"].values())  # 0.1 did not say
+        ends = 0
+        for i, (n, (start, end)) in enumerate(sorted((int(n), r) for n, r in old["parts"].items())):
+            if (n, start) != (i + 1, ends):
+                return False
+            ends = end
+        return (f.version is not None and (old["version"], old["size"]) == (f.version, f.size)
+                and ends <= f.size and old.get("crc", crcs) == self.verify
+                and old.get("made_with", self.state.made_with) == self.state.made_with)
+
     def open_uploads(self, limit: int) -> None:
         """Start the largest waiting files while fewer than `limit` uploads are open."""
         while self.waiting and len(self.queues.open) < limit:
@@ -84,9 +100,10 @@ class Plan:
             self.queues.meta.append(Op(OpKind.START, f))
 
     def abort_unclaimed(self) -> None:
-        """Uploads recorded by an earlier attempt whose files no longer need them."""
+        """Uploads recorded by an earlier attempt whose files no longer need them. Those of
+        files that this run's filters leave out are for a run without those filters."""
         for rel, old in list(self.state.uploads.items()):
-            if rel not in self.queues.open:
+            if rel not in self.queues.open and self.covers(rel, old["size"]):
                 self._abort(FileMeta(rel, old["size"]), old["upload_id"])
 
     def flush_deletes(self, batch: int, final: bool) -> None:
@@ -151,7 +168,7 @@ class Plan:
                     large.meta = r.meta
                     self.ledger.planned(r.meta)
                 self.state.upload_opened(f.rel, r.etag, large.meta.size, large.meta.version,
-                                         large.attrs)
+                                         large.attrs, self.verify)
                 self.queues.reheap(f.rel)
             elif kind is OpKind.FINALIZE:
                 self._close(large)

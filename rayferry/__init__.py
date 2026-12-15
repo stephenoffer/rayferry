@@ -115,7 +115,7 @@ def transfer(
     from rayferry.plan import make_route
     from rayferry.roots import local_root
     from rayferry.scan import ScanConfig, Work, scan_task
-    from rayferry.state import State, default_dir
+    from rayferry.state import State, default_dir, hold
 
     _check(overwrite, verify, move, mirror)
     filters = _filters(include, exclude, min_size, max_size, min_age, max_age, files_from)
@@ -131,36 +131,37 @@ def transfer(
     src_spec = Spec(roots.src, src_opts)
     dst_spec = Spec(roots.dst, tuple(sorted((dst_options or {}).items())))
     source, target = open_backend(src_spec), open_backend(dst_spec)
-    where = Spec(_normalize(state_dir) if state_dir else default_dir(roots.src, roots.dst))
+    where = Spec(_normalize(state_dir) if state_dir else default_dir(src_spec, dst_spec))
     own = {"state directory": open_backend(where)}
     if profile:
         own["profile"] = open_backend(Spec(_normalize(profile)))
     skip, reserved = _overlaps(source, target, own, mirror)
     if not dry_run:
         target.mkdir("")
-    state = State(where, roots.src, roots.dst,
-                  {"overwrite": overwrite, "verify": verify, "move": move}, readonly=dry_run)
-    model = Model()
-    if learned := state.read_json("profile.json"):
-        model.load_json(learned)
-    if profile and os.path.exists(profile):
-        with open(profile) as f:
-            model.load_json(json.load(f))
-    route = make_route(source, target, move, server_side != "never")
-    dst_posix = local_root(dst_spec) is not None
-    key_prefix = roots.dst if dst_posix else roots.dst.split("://", 1)[1].partition("/")[2]
-    cfg = ScanConfig(
-        overwrite=overwrite, run_start=state.start, skip=skip, reserved=reserved,
-        single=roots.single,
-        dry_run=dry_run, move=move, dst_posix=dst_posix, dst_dirs=target.caps.dirs,
-        max_key=target.caps.key_limit,
-        dst_prefix_bytes=len(key_prefix.encode()) + 1, max_object=target.caps.max_object, **filters)
-    if roots.single and source.caps.seekable:  # list just the keys around that name
-        work = [Work(lo=roots.single[:-1], hi=roots.single, ranged=True)]
-    else:
-        work = [Work(dirs=("",), ranged=source.caps.seekable)]
-    markers = cluster.Markers(write=not dry_run)
+    held, markers = None if dry_run else hold(where), cluster.Markers(write=not dry_run)
     try:
+        state = State(where, roots.src, roots.dst,
+                      {"overwrite": overwrite, "verify": verify, "move": move}, dry_run,
+                      (source.endpoint, target.endpoint), dst_spec.options)
+        model = Model()
+        if learned := state.read_json("profile.json", vital=False):
+            model.load_json(learned)
+        if profile and os.path.exists(profile):
+            with open(profile) as f:
+                model.load_json(json.load(f))
+        route = make_route(source, target, move, server_side != "never")
+        dst_posix = local_root(dst_spec) is not None
+        key_prefix = roots.dst if dst_posix else roots.dst.split("://", 1)[1].partition("/")[2]
+        cfg = ScanConfig(
+            overwrite=overwrite, run_start=state.start, resumed=state.resumed, skip=skip,
+            reserved=reserved, single=roots.single, dry_run=dry_run, move=move,
+            dst_posix=dst_posix, dst_dirs=target.caps.dirs, max_key=target.caps.key_limit,
+            dst_prefix_bytes=len(key_prefix.encode()) + 1, max_object=target.caps.max_object,
+            **filters)
+        if roots.single and source.caps.seekable:  # list just the keys around that name
+            work = [Work(lo=roots.single[:-1], hi=roots.single, ranged=True)]
+        else:
+            work = [Work(dirs=("",), ranged=source.caps.seekable)]
         src_spec, dst_spec = markers.stamp(src_spec), markers.stamp(dst_spec)
         source, target = open_backend(src_spec), open_backend(dst_spec)
         # Between object stores nothing in the listing waits on preflight: list meanwhile.
@@ -190,6 +191,8 @@ def transfer(
                           ray=mode, route=route.name)
     finally:
         markers.close()
+        if held is not None:
+            held.close()
     if disp.stopping:
         raise TransferError(f"stopped: {disp.stopping}. Re-run the same command to resume. "
                             f"Summary: {json.dumps(summary)}")

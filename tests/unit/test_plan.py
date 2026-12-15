@@ -167,7 +167,7 @@ def test_a_part_that_keeps_failing_abandons_the_upload(setup: Setup) -> None:
 def test_resume_keeps_finished_parts(setup: Setup) -> None:
     plan, _, state, _ = setup
     f = FileMeta("big", 300 * MiB, version="v1")
-    state.upload_opened("big", "u1", f.size, "v1", ())
+    state.upload_opened("big", "u1", f.size, "v1", (), crc=True)
     state.part_started("big", 1, 0, 100 * MiB)
     state.part_started("big", 2, 100 * MiB, 200 * MiB)
     state.part_done("big", 1, "e1", 7)
@@ -176,6 +176,24 @@ def test_resume_keeps_finished_parts(setup: Setup) -> None:
     assert large.upload_id == "u1" and large.offset == 200 * MiB
     assert large.done == {1: ("e1", 7)} and large.redo == [2]
     assert large.carve(64 * MiB, S3) == (2, 100 * MiB, 200 * MiB)
+
+
+@pytest.mark.parametrize("change", [
+    {"version": None}, {"version": "v2"}, {"size": 301 * MiB}, {"crc": False},
+    {"made_with": "another storage class"}, {"parts": {"1": [0, 5], "3": [5, 9]}},
+    {"parts": {"1": [0, 5], "2": [6, 9]}}, {"parts": {"1": [1, 5]}},
+    {"parts": {"1": [0, 400 * MiB]}}])
+def test_an_upload_that_does_not_fit_this_run_is_started_over(setup: Setup,
+                                                              change: dict[str, Any]) -> None:
+    """Parts of a file that gives no version were joined to parts of whatever it had become,
+    and parts sent without checksums passed for checked ones."""
+    plan, _, state, _ = setup
+    state.upload_opened("big", "old", 300 * MiB, "v1", (), crc=True)
+    state.part_started("big", 1, 0, 100 * MiB)
+    state.uploads["big"] |= change
+    version = None if change.get("version", 1) is None else "v1"
+    plan.add([FileMeta("big", 300 * MiB, version=version)])
+    assert [op.kind for op in plan.queues.meta] == [OpKind.ABORT] and plan.waiting
 
 
 def test_stale_upload_is_aborted(setup: Setup) -> None:
@@ -189,8 +207,11 @@ def test_stale_upload_is_aborted(setup: Setup) -> None:
 def test_unclaimed_uploads_are_aborted(setup: Setup) -> None:
     plan, _, state, _ = setup
     state.upload_opened("gone", "u9", 999, "v0", ())
+    state.upload_opened("elsewhere/x", "u8", 999, "v0", ())
+    plan.covers = lambda rel, size: not rel.startswith("elsewhere/")
     plan.abort_unclaimed()
-    assert plan.queues.meta[0].kind is OpKind.ABORT and "gone" not in state.uploads
+    assert [op.upload_id for op in plan.queues.meta] == ["u9"]
+    assert list(state.uploads) == ["elsewhere/x"]  # for a rerun without this run's filters
 
 
 def test_deletes_go_out_in_batches(setup: Setup) -> None:

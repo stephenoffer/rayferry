@@ -10,51 +10,86 @@ S3 shutdown (pyarrow 25 on Kubernetes).
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import io
 import json
 import logging
 import os
 import time
-from typing import Any
+from collections.abc import Sequence
+from typing import IO, Any
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from rayferry import TransferError
 from rayferry.backends import open_backend
 from rayferry.meta import FileMeta, Kind, Spec
+from rayferry.roots import local_root
+from rayferry.scan import CLOCK_SLACK
 from rayferry.worker import patiently
 
 log = logging.getLogger("rayferry")
-CLOCK_SLACK = 5.0  # seconds; destination timestamps come from the store's clock
 
 
-def default_dir(src: str, dst: str) -> str:
-    key = hashlib.sha256(f"{src}\n{dst}".encode()).hexdigest()[:16]
+PLACE_OPTIONS = ("endpoint", "endpoint_url", "account", "account_url")  # which service it is
+
+
+def default_dir(src: Spec, dst: Spec) -> str:
+    """One directory for each pair of places: one URI may name a bucket on several services."""
+    places = [f"{side}{k}={v}" for side, spec in (("src.", src), ("dst.", dst))
+              for k, v in spec.options if k in PLACE_OPTIONS]
+    key = hashlib.sha256("\n".join([src.uri, dst.uri, *places]).encode()).hexdigest()[:16]
     return os.path.join(os.path.expanduser("~"), ".rayferry", key)
 
 
-def _json(data: Any) -> bytes:
-    return json.dumps(data, indent=1, default=str).encode()
+def hold(where: Spec) -> IO[str] | None:
+    """Keep other runs out of a local state directory until the file returned is closed, or
+    this process ends. None if the state is in a store: those have no locks."""
+    root = local_root(where)
+    if root is None:
+        return None
+    os.makedirs(root, exist_ok=True)
+    lock = open(os.path.join(root, "lock"), "w")  # noqa: SIM115
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        lock.close()
+        raise TransferError(f"another run is using the state directory {root}. Wait for it, or "
+                            "give this run its own with --state-dir") from None
+    except OSError as exc:  # some network filesystems
+        log.warning("cannot lock the state directory %s: %s", root, exc)
+    return lock
+
+
+def _json(data: Any, indent: int | None = 1) -> bytes:
+    return json.dumps(data, indent=indent, default=str).encode()
 
 
 class State:
+    """options: what decides which files a run copies; a change starts a new run. stores: the
+    two endpoints. made_with: what shapes an upload, so one made otherwise is not continued."""
+
     def __init__(self, where: Spec, src: str, dst: str, options: dict[str, Any],
-                 readonly: bool = False) -> None:
+                 readonly: bool = False, stores: Sequence[str] = (), made_with: Any = None) -> None:
+        self.made_with = hashlib.sha256(_json(made_with)).hexdigest()[:16]
         self.store, self.readonly = open_backend(where), readonly  # readonly: for a dry run
         if not readonly:
             patiently(self.store, self.store.mkdir, "")
-        run = self.read_json("run.json")
-        self.resumed = bool(run and not run.get("finished") and run.get("src") == src
-                            and run.get("dst") == dst)
-        if run and self.resumed:
+        run = self.read_json("run.json") or {}
+        ours = (run.get("src"), run.get("dst"), run.get("stores", [*stores])) == (
+            src, dst, [*stores])
+        self.resumed = ours and not run.get("finished") and run.get("options") == options
+        if self.resumed:
             self.run = run
             self.run["attempt"] += 1
         else:
-            self.run = {"src": src, "dst": dst, "options": options, "attempt": 1,
-                        "start": time.time() - CLOCK_SLACK}
+            self.run = {"src": src, "dst": dst, "stores": [*stores], "options": options,
+                        "attempt": 1, "start": time.time() - CLOCK_SLACK}
+        # Uploads outlive the run that opened them: each says what it can still be used for.
         self.uploads: dict[str, dict[str, Any]] = (
-            (self.read_json("uploads.json") or {}) if self.resumed else {})
+            (self.read_json("uploads.json") or {}) if ours else {})
         self.write_json("run.json", self.run)
         self._dirty = False
         self._flushed = 0.0
@@ -63,17 +98,25 @@ class State:
     def start(self) -> float:
         return float(self.run["start"])
 
-    def read_json(self, name: str) -> Any:
-        """The file's content, or None if it is missing or not JSON. Any other error is raised:
-        taking an unreachable store for a first run would abandon the open uploads."""
+    def read_json(self, name: str, vital: bool = True) -> Any:
+        """The file's content, or None if it is missing. Any other error is raised: taking a
+        damaged file or an unreachable store for a first run would abandon the open uploads."""
         try:
-            return json.loads(patiently(self.store, self.store.read, name, 0, None, None)[0])
-        except ValueError:
-            return None
+            data = patiently(self.store, self.store.read, name, 0, None, None)[0]
         except Exception as exc:
             if self.store.classify(exc).kind is Kind.NOT_FOUND:
                 return None
             raise
+        try:
+            return json.loads(data)
+        except ValueError as exc:
+            if not vital:
+                log.warning("ignoring %s in the state directory: %s", name, exc)
+                return None
+            raise TransferError(
+                f"{name} in the state directory {self.store.spec.uri} is damaged ({exc}). Restore "
+                "it, or delete the directory to start afresh: finished files are still skipped, "
+                "but uploads left open there are no longer known") from exc
 
     def _write(self, name: str, data: bytes, dry: bool = False) -> None:
         if self.readonly and not dry:
@@ -103,8 +146,9 @@ class State:
         patiently(self.store, self._write, name, out.getvalue(), dry)
 
     def upload_opened(self, rel: str, upload_id: str, size: int, version: str | None,
-                      attrs: tuple[tuple[str, str], ...]) -> None:
+                      attrs: tuple[tuple[str, str], ...], crc: bool = False) -> None:
         self.uploads[rel] = {"upload_id": upload_id, "size": size, "version": version,
+                             "crc": crc, "made_with": self.made_with,
                              "attrs": [list(a) for a in attrs], "parts": {}, "done": {}}
         self._dirty = True
 
@@ -126,7 +170,7 @@ class State:
         if self._dirty and now - self._flushed >= every:
             self._flushed = now
             try:  # once: the run waits for this, and the next flush tries again
-                self._write("uploads.json", _json(self.uploads))
+                self._write("uploads.json", _json(self.uploads, None))
                 self._dirty = False
             except Exception as exc:
                 log.warning("could not record the open uploads: %s", exc)

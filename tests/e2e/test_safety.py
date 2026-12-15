@@ -7,11 +7,11 @@ from typing import Any
 
 import pytest
 
-from rayferry import transfer
+from rayferry import TransferError, transfer
 from rayferry.backends.posixfs import Posix
 from rayferry.meta import FileMeta, Spec
 from rayferry.plan import Plan
-from rayferry.state import State
+from rayferry.state import State, hold
 
 
 def tree(root: Path) -> dict[str, bytes]:
@@ -198,3 +198,25 @@ def test_a_move_keeps_a_source_replaced_after_its_copy(dirs: tuple[Path, Path],
     assert tree(src) == {"b": b"B2", "new": b"only here to run this once"}
     assert summary["deleted"] == 2 and summary["failed"] == 1
     assert "it has changed" in summary["first_problems"][0]
+
+
+def test_overwrite_always_replaces_a_file_written_a_moment_ago(dirs: tuple[Path, Path]) -> None:
+    src, dst = dirs
+    (src / "a").write_text("right")
+    (dst / "a").write_text("wrong")
+    for _ in range(2):  # and again after a finished run
+        assert run(src, dst, overwrite="always")["files"] == 1
+        assert (dst / "a").read_text() == "right"
+        (dst / "a").write_text("wrong")
+
+
+def test_two_runs_cannot_share_a_state_directory(dirs: tuple[Path, Path]) -> None:
+    src, dst = dirs
+    (src / "a").write_text("a")
+    lock = hold(Spec(str(src.parent / "state")))
+    assert lock is not None
+    with pytest.raises(TransferError, match="another run"):
+        run(src, dst)
+    assert run(src, dst, dry_run=True)["files_planned"] == 1  # it only reads
+    lock.close()
+    assert run(src, dst)["files"] == 1 and run(src, dst)["same"] == 1

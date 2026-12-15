@@ -57,7 +57,7 @@ from rayferry.pack import (
 from rayferry.plan import Plan
 from rayferry.probe import Preflight
 from rayferry.roots import RootLost
-from rayferry.scan import ScanConfig, Work
+from rayferry.scan import ScanConfig, Work, covers
 from rayferry.state import State
 from rayferry.worker import run_unit
 
@@ -90,7 +90,8 @@ class Dispatcher:
         self.src, self.dst, self.route, self.cfg, self.state = src, dst, route, cfg, state
         self.model, self.verify, self.progress = model, verify, progress
         self.ledger = Ledger(state)
-        self.plan = Plan(route, src, state, self.ledger, move, verify)
+        self.plan = Plan(route, src, state, self.ledger, move, verify,
+                         lambda rel, size: covers(rel, size, cfg))
         self.nodes: dict[str, cluster.Node] = {}
         self.flights: dict[Any, Flight] = {}
         self.ep_res: dict[str, Resource] = {}
