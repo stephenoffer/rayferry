@@ -250,20 +250,32 @@ class GCS:
     ) -> None:
         body = "".join(f"<Part><PartNumber>{n}</PartNumber><ETag>{escape(etag)}</ETag></Part>"
                        for n, etag, _, _ in sorted(parts))
-        headers = {"x-goog-if-generation-match": "0"} if no_clobber else {}
+        # GCS refuses preconditions on this request, so look just before it. What someone else
+        # writes in the moment between the two is replaced.
+        if no_clobber and (now := self.head(rel)) is not None:
+            if crc is None or (now.size, now.crc32c) != (meta.size, crc):
+                raise FileExistsError(rel)
+            self.mpu_abort(rel, upload_id)  # an earlier try went through; its reply was lost
+            return
         try:
-            self._request("POST", f"{self._url(rel)}?uploadId={quote(upload_id)}",
-                          data=f"<CompleteMultipartUpload>{body}</CompleteMultipartUpload>",
-                          headers=headers)
+            resp = self._request("POST", f"{self._url(rel)}?uploadId={quote(upload_id)}",
+                                 data=f"<CompleteMultipartUpload>{body}</CompleteMultipartUpload>")
         except GCSHTTPError as exc:
-            if exc.status == 412 and no_clobber:
-                raise FileExistsError(rel) from exc
-            raise
-        if crc is not None:
-            blob = self.bucket.get_blob(self.key(rel), retry=NO_RETRY)
-            if blob is not None and crc_from_b64(blob.crc32c) != crc:
-                blob.delete(if_generation_match=blob.generation, retry=NO_RETRY)
-                raise ChecksumMismatch(rel)
+            now = self.head(rel) if exc.status == 404 and crc is not None else None
+            if now is None or (now.size, now.crc32c) != (meta.size, crc):
+                raise
+            return  # as above
+        if crc is None:
+            return
+        made = crc_from_b64(dict(h.strip().split("=", 1) for h in resp.headers.get(
+            "x-goog-hash", "").split(",") if "=" in h).get("crc32c"))
+        if made != crc:
+            now = self.head(rel)
+            if made is None and now is not None and now.crc32c == crc:
+                return  # a server that does not send the hash
+            if made is not None and now is not None and now.crc32c == made:
+                self.delete({rel: now.version})  # ours, and not what it should be
+            raise ChecksumMismatch(rel)
 
     def mpu_abort(self, rel: str, upload_id: str) -> None:
         try:

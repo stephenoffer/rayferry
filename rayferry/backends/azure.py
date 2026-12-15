@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import os
 import uuid
 from collections.abc import Mapping, Sequence
@@ -251,15 +252,19 @@ class Azure:
         attrs: Attrs, meta: FileMeta, crc: int | None, no_clobber: bool,
     ) -> None:
         kw: dict[str, Any] = {"standard_blob_tier": self.tier} if self.tier else {}
+        blob, blocks = self._client(rel), [etag for _, etag, _, _ in sorted(parts)]
         try:
-            self._client(rel).commit_block_list(
-                [BlobBlock(block_id=etag) for _, etag, _, _ in sorted(parts)],
+            blob.commit_block_list(
+                [BlobBlock(block_id=block) for block in blocks],
                 content_settings=_settings(attrs), metadata=_metadata(attrs, crc),
                 **self._exists(rel, no_clobber), **kw)
         except (ResourceExistsError, ResourceModifiedError) as exc:
-            if no_clobber:
-                raise FileExistsError(rel) from exc
-            raise
+            if not no_clobber:
+                raise
+            with contextlib.suppress(HttpResponseError):  # a blob of another kind has none
+                if [b.id for b in blob.get_block_list("committed")[0]] == blocks:
+                    return  # an earlier try went through; its reply was lost
+            raise FileExistsError(rel) from exc
 
     def mpu_abort(self, rel: str, upload_id: str) -> None:
         return None  # Azure discards uncommitted blocks after seven days
@@ -311,9 +316,15 @@ class Azure:
         raise NotImplementedError("block blobs have no rename")
 
     def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:
-        return delete_each(self, old, lambda rel, version: self._client(rel).delete_blob(
-            **({"etag": version, "match_condition": MatchConditions.IfNotModified}
-               if version else {})))
+        return delete_each(self, old, self._remove)
+
+    def _remove(self, rel: str, version: str | None) -> None:
+        kw = {"etag": version, "match_condition": MatchConditions.IfNotModified} if version else {}
+        try:
+            self._client(rel).delete_blob(**kw)
+        except ResourceModifiedError:
+            if self.head(rel) is not None:  # Azure says this of a missing blob too
+                raise
 
     def classify(self, exc: BaseException) -> Classified:
         if isinstance(exc, ResourceExistsError):
@@ -328,6 +339,8 @@ class Azure:
             status = int(exc.status_code or 0)
             raw = getattr(exc.response, "headers", None)
             headers = dict(raw) if raw is not None else None
+            if getattr(exc, "error_code", None) == "InvalidBlockList":
+                return Classified(Kind.NOT_FOUND)  # parts not committed for a week are dropped
             if isinstance(exc, ClientAuthenticationError) and status == 401:
                 return Classified(Kind.TRANSIENT, Scope.NODE)
             return http_class(status, retry_after(headers)) if status else Classified(

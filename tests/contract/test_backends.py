@@ -33,14 +33,15 @@ ENV = {"s3": "RAYFERRY_TEST_S3", "gcs": "RAYFERRY_TEST_GCS", "azure": "RAYFERRY_
        "sftp": "RAYFERRY_TEST_SFTP"}
 CONFIGURED = ["posix", *(name for name, env in ENV.items() if os.environ.get(env))]
 CAPS = {
-    "posix": {"conditional", "versions", "multipart", "copy"},
-    "s3": {"conditional", "versions", "multipart", "copy", "seekable"},
-    "gcs": {"conditional", "versions", "multipart", "copy", "seekable"},
-    "azure": {"conditional", "versions", "multipart", "copy"},
-    "sftp": set(),
+    "posix": {"conditional", "versions", "deletes", "multipart", "copy"},
+    "s3": {"conditional", "versions", "deletes", "multipart", "copy", "seekable"},
+    "gcs": {"conditional", "versions", "deletes", "multipart", "copy", "seekable"},
+    "azure": {"conditional", "versions", "deletes", "multipart", "copy"},
+    "sftp": {"versions", "deletes"},
 }
 if os.environ.get("STORAGE_EMULATOR_HOST"):  # fake-gcs-server has no XML multipart API and
-    CAPS["gcs"] -= {"multipart", "versions"}  # ignores generation preconditions on reads
+    # ignores generation preconditions on reads and deletes
+    CAPS["gcs"] -= {"multipart", "versions", "deletes"}
 
 
 def stores_with(capability: str) -> list[str]:
@@ -106,7 +107,7 @@ def test_declared_capabilities(name: str, tmp_path: Path) -> None:
                                      ("multipart", b.caps.multipart),
                                      ("seekable", b.caps.seekable),
                                      ("copy", other.can_copy_from(b))) if has}
-    expected = CAPS[name] - {"versions"}
+    expected = CAPS[name] - {"versions", "deletes"}
     if name == "gcs" and os.environ.get("STORAGE_EMULATOR_HOST"):
         declared -= {"multipart"}
     assert declared == expected
@@ -169,6 +170,35 @@ def test_multipart_any_order_with_checksums(store: Backend) -> None:
 
 
 @every("multipart")
+def test_completing_twice_is_completing_once(store: Backend) -> None:
+    """The reply to a completion can be lost. Trying again found no upload, or with
+    no-clobber our own file in the way, and the whole file was sent again or left out."""
+    if not store.network:
+        pytest.skip("only a reply over a network is lost")
+    data = os.urandom(5 * MiB) + b"end"
+    for no_clobber in (False, True):
+        for crc in (google_crc32c.value(data), None):
+            meta = FileMeta("twice", len(data), version="v")
+            upload = store.mpu_start("twice", {}, meta, crc is not None)
+            parts = []
+            for n, start, end in ((1, 0, 5 * MiB), (2, 5 * MiB, len(data))):
+                part_crc = None if crc is None else google_crc32c.value(data[start:end])
+                etag = store.mpu_part("twice", upload, n, start, data[start:end], part_crc)
+                parts.append((n, etag, end - start, part_crc))
+            for _ in range(2):
+                store.mpu_complete("twice", upload, parts, {}, meta, crc, no_clobber)
+            assert store.read("twice", 0, None, None)[0] == data
+            put(store, "twice", b"another's")
+            with pytest.raises(Exception) as err:
+                store.mpu_complete("twice", upload, parts, {}, meta, crc, no_clobber)
+            # moto fails here with a 500; tests/unit/test_completing.py has S3's own replies
+            assert store.classify(err.value).kind in (Kind.EXISTS, Kind.NOT_FOUND) or (
+                name_of(store) == "s3" and os.environ.get("RAYFERRY_TEST_S3_ENDPOINT"))
+            assert store.read("twice", 0, None, None)[0] == b"another's"
+            store.delete({"twice": None})
+
+
+@every("multipart")
 def test_abort_leaves_nothing(store: Backend) -> None:
     meta = FileMeta("ab", 6 * MiB)
     upload = store.mpu_start("ab", {}, meta, False)
@@ -224,7 +254,7 @@ def test_delete_in_batches(store: Backend) -> None:
     assert all(store.head(f"d{i}") is None for i in range(5))
 
 
-@every()
+@every("deletes")
 def test_delete_keeps_what_has_changed_since(store: Backend) -> None:
     """A move deletes the source it copied, not a newer file written under that name."""
     old = {rel: put(store, rel, b"old").version for rel in ("same", "new", "gone")}

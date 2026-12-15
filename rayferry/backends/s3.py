@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -301,7 +302,33 @@ class S3:
         try:
             self.client.complete_multipart_upload(**kw)
         except ClientError as exc:
+            if self.classify(exc).kind in (Kind.NOT_FOUND, Kind.PRECONDITION) and (
+                    self._made(rel, parts, meta.size, crc)):
+                self.mpu_abort(rel, upload_id)  # if it is still there, it is not needed
+                return
             raise self._exists_error(exc, rel, no_clobber) from exc
+
+    def _made(self, rel: str, parts: Sequence[tuple[int, str, int, int | None]], size: int,
+              crc: int | None) -> bool:
+        """Whether the object there is what these parts make: a completion that went through
+        although its reply was lost looks like a missing upload, or a file in the way."""
+        try:
+            now = self.client.head_object(Bucket=self.bucket, Key=self.key(rel),
+                                          ChecksumMode="ENABLED", **self.read_kw, **self.sse_c)
+        except ClientError as exc:
+            if self.classify(exc).kind is Kind.NOT_FOUND:
+                return False
+            raise
+        if now["ContentLength"] != size:
+            return False
+        if crc is not None and now.get("ChecksumCRC32C") == b64crc(crc):
+            return True
+        try:
+            md5s = b"".join(bytes.fromhex(etag.strip('"')) for _, etag, _, _ in sorted(parts))
+        except ValueError:  # a compatible store with ETags of its own
+            return False
+        etag = hashlib.md5(md5s, usedforsecurity=False).hexdigest()
+        return now["ETag"].strip('"') == f"{etag}-{len(parts)}"
 
     def mpu_abort(self, rel: str, upload_id: str) -> None:
         try:
