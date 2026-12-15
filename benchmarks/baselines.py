@@ -8,12 +8,15 @@
                  source and destination need different credentials
     raydata      Ray Data: its binary-file reader, then map_batches writing each file
     raydata-io   the same, reserving 0.25 CPU a task for both, as tuned for waiting on I/O
-    raydata-copy Ray Data over the file list, each task copying a few files inside S3 with
-                 copy_object (boto3's multipart copy over 5 GB), 0.1 CPU a task; S3 only
+    raydata-copy Ray Data over the shuffled file list, each task copying a few files inside
+                 S3 with copy_object (boto3's multipart copy over 5 GB, 64 parts at once),
+                 0.1 CPU a task; S3 only
     naive        one Ray task per file, num_cpus=1, streamed with pyarrow
 
 Between two S3 locations s5cmd, the AWS CLI and rclone copy inside S3 (CopyObject), as they
-do by default; Ray Data and naive move every byte through the cluster. Each returns what
+do by default; Ray Data and naive move every byte through the cluster. The Ray Data pipelines
+are set up as a careful user would: S3 clients that wait out throttling, one request per small
+file, and tasks that are retried when they fail, rather than failing the job. Each returns what
 landed at the destination, and a tool's exit code, however it ended: run_bench compares
 what landed with the source, so a tool that copies some files and fails others shows both.
 """
@@ -24,6 +27,7 @@ import hashlib
 import heapq
 import io
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -37,6 +41,7 @@ from typing import Any
 import boto3
 import pyarrow.fs as pafs
 import ray
+from boto3.s3.transfer import TransferConfig
 from botocore.config import Config
 from ray.data._internal.datasource.binary_datasource import BinaryDatasource
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
@@ -175,14 +180,14 @@ class StoredBytes(BinaryDatasource):
 
 
 def patient(uri: str) -> tuple[pafs.FileSystem, str]:
-    """A pyarrow filesystem for uri that rides out S3 throttling, as a careful user sets up:
-    pyarrow's default gives up on SlowDown within a few tries, and one failed block fails a
-    whole Ray Data job."""
+    """A pyarrow filesystem for uri that rides out S3 throttling, where pyarrow's default
+    gives up on SlowDown within a few tries, and that writes a small file with one request
+    rather than the three of a multipart upload (allow_delayed_open)."""
     fs, path = pafs.FileSystem.from_uri(uri.rstrip("/"))
     if isinstance(fs, pafs.S3FileSystem):
         anonymous = uri.startswith("s3://anonymous@")
         fs = pafs.S3FileSystem(region=pafs.resolve_s3_region(path.partition("/")[0]),
-                               anonymous=anonymous,
+                               anonymous=anonymous, allow_delayed_open=True,
                                retry_strategy=pafs.AwsStandardS3RetryStrategy(max_attempts=10))
     return fs, path
 
@@ -201,8 +206,9 @@ def run_raydata(src: str, dst: str, num_cpus: float | None = None) -> dict[str, 
         return {"files": [len(batch["path"])], "bytes": [sum(len(b) for b in batch["bytes"])]}
 
     ds = ray.data.read_datasource(StoredBytes(root, include_paths=True, filesystem=sfs),
-                                  num_cpus=num_cpus)
-    ds.map_batches(write, batch_format="numpy", num_cpus=num_cpus).materialize()
+                                  num_cpus=num_cpus, ray_remote_args={"retry_exceptions": True})
+    ds.map_batches(write, batch_format="numpy", num_cpus=num_cpus,
+                   retry_exceptions=True).materialize()
     return landed(dst)
 
 
@@ -210,23 +216,25 @@ def run_raydata_copy(src: str, dst: str) -> dict[str, Any]:
     (sbucket, _, sroot), (dbucket, _, droot) = (
         u.removeprefix("s3://").rstrip("/").partition("/") for u in (src, dst))
     clients: dict[int, Any] = {}  # one per worker process: each unpickles its own copy
+    wide = TransferConfig(multipart_chunksize=128 << 20, max_concurrency=64)
 
     def copy(row: dict[str, Any]) -> dict[str, Any]:
         if os.getpid() not in clients:
             clients[os.getpid()] = boto3.client("s3", config=Config(
-                retries={"mode": "adaptive", "max_attempts": 10}))
+                retries={"mode": "adaptive", "max_attempts": 10}, max_pool_connections=64))
         s3 = clients[os.getpid()]
         source = {"Bucket": sbucket, "Key": f"{sroot}/{row['rel']}"}
         if row["size"] <= 5 << 30:  # S3's limit for one CopyObject
             s3.copy_object(CopySource=source, Bucket=dbucket, Key=f"{droot}/{row['rel']}")
         else:
-            s3.copy(source, dbucket, f"{droot}/{row['rel']}")
+            s3.copy(source, dbucket, f"{droot}/{row['rel']}", Config=wide)
         return row
 
     files = [{"rel": rel, "size": size} for rel, size in listing(src)]
+    random.Random(0).shuffle(files)  # in listing order the largest files share one task
     # About three files a block, so the tasks, not the blocks, limit concurrency.
     ds = ray.data.from_items(files, override_num_blocks=max(1, min(len(files) // 3, 20_000)))
-    ds.map(copy, num_cpus=0.1).materialize()
+    ds.map(copy, num_cpus=0.1, retry_exceptions=True).materialize()
     return landed(dst)
 
 
