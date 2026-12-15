@@ -14,7 +14,6 @@ __version__ = "0.1.0"
 __all__ = ["TransferError", "transfer"]
 
 log = logging.getLogger("rayferry")
-SCAN_BUDGET = 20_000
 PREFLIGHT_TIMEOUT = 120.0
 
 
@@ -108,7 +107,7 @@ def transfer(
     Re-running the same command resumes: the paired listing skips finished files and open
     multipart uploads continue from their recorded parts.
     """
-    from rayferry import cluster
+    from rayferry import cluster, sync
     from rayferry.backends import open_backend
     from rayferry.dispatch import Dispatcher
     from rayferry.meta import Spec
@@ -157,9 +156,9 @@ def transfer(
         max_key=target.caps.key_limit,
         dst_prefix_bytes=len(key_prefix.encode()) + 1, max_object=target.caps.max_object, **filters)
     if roots.single and source.caps.seekable:  # list just the keys around that name
-        work = [Work(lo=roots.single[:-1], hi=roots.single, ranged=True, budget=SCAN_BUDGET)]
+        work = [Work(lo=roots.single[:-1], hi=roots.single, ranged=True)]
     else:
-        work = [Work(dirs=("",), ranged=source.caps.seekable, budget=SCAN_BUDGET)]
+        work = [Work(dirs=("",), ranged=source.caps.seekable)]
     markers = cluster.Markers(write=not dry_run)
     try:
         src_spec, dst_spec = markers.stamp(src_spec), markers.stamp(dst_spec)
@@ -182,13 +181,13 @@ def transfer(
             disp.listing.adopt(zip(work, early, strict=True))
         try:
             disp.run([] if early else work)
+            if mirror and not disp.stopping:
+                sync.mirror(disp, max_delete)
         except KeyboardInterrupt:
             disp.cancel()
             disp.stopping = "interrupted"
-        removed = _mirror(disp, src_spec, dst_spec, cfg, target, max_delete, dry_run) if (
-            mirror and not disp.stopping) else 0
         summary = _finish(disp, state, model, target, profile, abort_incomplete, dry_run,
-                          ray=mode, route=route.name, removed=removed)
+                          ray=mode, route=route.name)
     finally:
         markers.close()
     if disp.stopping:
@@ -218,32 +217,6 @@ def _filters(include: Sequence[str], exclude: Sequence[str], min_size: int,
         "files": None if files_from is None else frozenset(
             p.strip().lstrip("/").removeprefix("./") for p in files_from if p.strip()),
     }
-
-
-def _mirror(disp: Any, src: Any, dst: Any, cfg: Any, target: Any, max_delete: int | None,
-            dry_run: bool) -> int:
-    """Delete what the destination has and the source lacks; return how many went (or would
-    go, in a dry run). A refusal is recorded as a failure, so the run exits 1 and says why."""
-    from rayferry import sync
-
-    ledger = disp.ledger
-    if ledger.counts["failed"] or not (dry_run or disp.plan.empty()):
-        log.warning("not deleting what the source lacks: the copy did not finish cleanly")
-        return 0
-    if not ledger.counts["listed"]:
-        ledger.record("(mirror)", "failed", "the source listed no files: nothing deleted")
-        return 0
-    rels = ledger.removed = sync.extras(src, dst, cfg, target.caps.seekable, SCAN_BUDGET)
-    if max_delete is not None and len(rels) > max_delete:
-        ledger.record("(mirror)", "failed", f"would delete {len(rels):,} files, more than "
-                      f"--max-delete {max_delete:,}: nothing deleted")
-        return 0
-    if dry_run or not rels:
-        return len(rels)
-    failed = sync.delete(dst, rels, target.caps.delete_batch)
-    for rel in failed:
-        ledger.record(rel, "failed", "could not delete it at the destination")
-    return len(rels) - len(failed)
 
 
 def _preflight(src: Any, dst: Any, write: bool) -> dict[str, Any]:

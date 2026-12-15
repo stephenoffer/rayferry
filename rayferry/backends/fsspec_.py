@@ -106,6 +106,7 @@ class Fsspec:
         return "dir" if self.fs.isdir(self.root) else "missing"
 
     def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
+        self.fs.invalidate_cache(self.path(rel_dir))  # a sync deletes by what is there now
         try:
             entries = self.fs.ls(self.path(rel_dir), detail=True)
         except FileNotFoundError:

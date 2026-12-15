@@ -75,18 +75,19 @@ class State:
                 return None
             raise
 
-    def _write(self, name: str, data: bytes) -> None:
-        if self.readonly:
+    def _write(self, name: str, data: bytes, dry: bool = False) -> None:
+        if self.readonly and not dry:
             return
         self.store.write(name, data, {}, FileMeta(name, len(data)), False, None)
 
     def write_json(self, name: str, data: Any) -> None:
         patiently(self.store, self._write, name, _json(data))
 
-    def write_table(self, name: str, rows: list[dict[str, Any]]) -> None:
+    def write_table(self, name: str, rows: list[dict[str, Any]], dry: bool = False) -> None:
         """Write rows, or remove the table when there are none: a rerun that fixed an earlier
-        run's failures must not leave that run's list looking current."""
-        if self.readonly:
+        run's failures must not leave that run's list looking current. A dry run writes only
+        tables marked dry, and removes none."""
+        if self.readonly and not (dry and rows):
             return
         if not rows:
             if patiently(self.store, self.store.delete, [name]):
@@ -97,7 +98,9 @@ class State:
         table = pa.Table.from_pydict({k: [row.get(k) for row in rows] for k in keys})
         out = io.BytesIO()
         pq.write_table(table, out)
-        patiently(self.store, self._write, name, out.getvalue())
+        if self.readonly:
+            patiently(self.store, self.store.mkdir, "")
+        patiently(self.store, self._write, name, out.getvalue(), dry)
 
     def upload_opened(self, rel: str, upload_id: str, size: int, version: str | None,
                       attrs: tuple[tuple[str, str], ...]) -> None:

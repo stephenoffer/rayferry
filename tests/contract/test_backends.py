@@ -24,7 +24,10 @@ import pytest
 from rayferry.backends import open_backend
 from rayferry.backends.base import Backend, MiB
 from rayferry.meta import FileMeta, Kind, Spec
+from rayferry.roots import RootLost
+from rayferry.scan import ScanConfig
 from rayferry.state import State
+from rayferry.sync import lacking, still_there
 
 ENV = {"s3": "RAYFERRY_TEST_S3", "gcs": "RAYFERRY_TEST_GCS", "azure": "RAYFERRY_TEST_AZURE",
        "sftp": "RAYFERRY_TEST_SFTP"}
@@ -73,6 +76,10 @@ def store(request: pytest.FixtureRequest, tmp_path: Path) -> Iterator[Backend]:
     backend.mkdir("")
     yield backend
     wipe(backend)
+
+
+def replaced(b: Backend, below: str) -> Backend:
+    return open_backend(replace(b.spec, uri=f"{b.spec.uri}/{below}"))
 
 
 def every(capability: str = "") -> pytest.MarkDecorator:
@@ -215,6 +222,23 @@ def test_delete_in_batches(store: Backend) -> None:
     failed = store.delete([f"d{i}" for i in range(5)] + ["never-existed"])
     assert failed == []
     assert all(store.head(f"d{i}") is None for i in range(5))
+
+
+@every()
+def test_a_sync_knows_what_any_store_lacks(store: Backend) -> None:
+    """Asked name by name, whatever a listing shows: a folder is no file, a missing one no error."""
+    for rel in ("a", "b/c", "b/e/f", "z"):
+        put(store, rel, b"x")
+    asked = ["a", "a.", "b", "b/c", "b/d", "b/e", "b/e/f", "b/e/g/h", "no/such", "z", "zz"]
+    for fold in (False, True):
+        gone, unsure = lacking(store, asked, ScanConfig("always", 0, case_insensitive=fold))
+        assert sorted(gone) == ["a.", "b", "b/d", "b/e", "b/e/g/h", "no/such", "zz"]
+        assert not unsure
+    still_there(store, store)
+    for rel in ("a", "b/c", "b/e/f", "z"):
+        store.delete([rel])
+    with pytest.raises(RootLost):
+        still_there(replaced(store, "nothing/here"), store)
 
 
 @every()

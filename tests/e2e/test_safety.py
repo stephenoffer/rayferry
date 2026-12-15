@@ -39,6 +39,25 @@ def run(src: Path, dst: Path, **kw: Any) -> dict[str, Any]:
     return transfer(str(src), str(dst), state_dir=str(src.parent / "state"), **kw)
 
 
+def test_sync_from_an_empty_source_deletes_nothing(dirs: tuple[Path, Path]) -> None:
+    """Our own marker file was counted as a source file, so an empty source emptied the
+    destination."""
+    src, dst = dirs
+    (dst / "precious").write_text("x")
+    (src / "folder").mkdir()
+    summary = run(src, dst, mirror=True)
+    assert tree(dst) == {"precious": b"x"}
+    assert summary["failed"] == 1 and summary["removed"] == 0 and summary["listed"] == 0
+
+
+def test_sync_whose_filters_select_nothing_deletes_nothing(dirs: tuple[Path, Path]) -> None:
+    src, dst = dirs
+    (src / "a.txt").write_text("a")
+    (dst / "old.csv").write_text("x")
+    assert run(src, dst, mirror=True, include=["*.csv"])["failed"] == 1
+    assert tree(dst) == {"old.csv": b"x"}
+
+
 def test_sync_into_a_parent_of_the_source_is_refused(tmp_path: Path) -> None:
     """Seen from the parent, the source's own files are ones the source lacks."""
     (tmp_path / "r" / "child").mkdir(parents=True)
@@ -60,21 +79,48 @@ def test_one_place_spelled_two_ways_is_refused(dirs: tuple[Path, Path]) -> None:
     assert tree(src) == {"a": b"a"}
 
 
-def test_a_dry_run_writes_nothing(dirs: tuple[Path, Path]) -> None:
-    """Not at either end, not a new destination, and not in the state directory, where an
-    earlier run's failures and open uploads are."""
+def test_sync_keeps_what_the_source_has_but_cannot_copy(dirs: tuple[Path, Path]) -> None:
+    """A FIFO, an unreadable folder or a skipped link at the source is there: it is no reason
+    to delete the file of that name at the destination."""
     src, dst = dirs
+    (src / "ok").write_text("ok")
+    os.mkfifo(src / "pipe")
+    os.symlink(src / "ok", src / "link")
+    os.symlink(src, src / "loop")
+    (src / "private").mkdir()
+    (src / "private" / "a").write_text("a")
+    for rel in ("pipe", "link", "loop/x", "private/a", "private/b", "gone"):
+        (dst / rel).parent.mkdir(exist_ok=True)
+        (dst / rel).write_text("backup")
+    (src / "private").chmod(0)
+    try:
+        summary = run(src, dst, mirror=True, symlinks="skip")
+    finally:
+        (src / "private").chmod(0o755)
+    assert summary["removed"] == 1 and not (dst / "gone").exists()
+    assert {"pipe", "link", "loop/x", "private/a", "private/b", "ok"} <= set(tree(dst))
+
+
+def test_a_dry_run_writes_nothing(dirs: tuple[Path, Path]) -> None:
+    """Not at either end, not a new destination, and nothing in the state directory, where an
+    earlier run's failures and open uploads are, but the list of what a sync would delete."""
+    src, dst = dirs
+    state = src.parent / "state"
     (src / "a").write_text("a")
     (src / "pipe").parent.mkdir(exist_ok=True)
     os.mkfifo(src / "pipe")
     (dst / "extra").write_text("x")
     assert run(src, dst)["special"] == 1  # leaves failures.parquet
     (src / "b").write_text("b")
-    before = {p: (tree(p), p.stat().st_mtime_ns) for p in (src, dst, src.parent / "state")}
-    for kw in ({}, {"mirror": True}, {"abort_incomplete": True}):
+    before = {p: (tree(p), p.stat().st_mtime_ns) for p in (src, dst, state)}
+    for kw in ({}, {"abort_incomplete": True}, {"mirror": True}):
         summary = run(src, dst, dry_run=True, **kw)
         assert summary["files_planned"] == 1
         assert summary["removed"] == (1 if "mirror" in kw else 0)
+        if "mirror" in kw:
+            assert (state / "removed.parquet").exists()
+            (state / "removed.parquet").unlink()
+            os.utime(state, ns=(before[state][1], before[state][1]))
         assert {p: (tree(p), p.stat().st_mtime_ns) for p in before} == before
     new = src.parent / "new" / "er"
     assert transfer(str(src), str(new), dry_run=True, move=True)["files_planned"] == 2

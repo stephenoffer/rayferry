@@ -17,8 +17,9 @@ class Ledger:
         self.state = state
         self.planned_files = self.planned_bytes = 0
         self.done_files = self.done_bytes = 0
+        self.selected = 0  # files found that the filters select, copied or not
         self.counts: dict[str, int] = {"same": 0, "skipped": 0, "vanished": 0, "failed": 0,
-                                       "special": 0, "listed": 0, "deleted": 0}
+                                       "special": 0, "listed": 0, "deleted": 0, "removed": 0}
         self.failures: list[dict[str, Any]] = []
         self.removed: list[str] = []  # what a sync deleted at the destination, or would
         self.rows: list[dict[str, Any]] = []
@@ -30,7 +31,9 @@ class Ledger:
         self.planned_bytes += sign * f.size
 
     def scanned(self, info: ScanInfo) -> None:
-        self.planned_files += sum(c for c, _ in info.hist) + len(info.large)
+        chosen = sum(c for c, _ in info.hist) + len(info.large)
+        self.planned_files += chosen
+        self.selected += chosen + info.same
         self.planned_bytes += sum(b for _, b in info.hist) + sum(f.size for f in info.large)
         self.counts["listed"] += info.listed
         self.counts["same"] += info.same
@@ -102,5 +105,6 @@ class Ledger:
 
     def save(self) -> None:
         self.state.write_table("failures.parquet", self.failures)
-        self.state.write_table("removed.parquet", [{"rel": rel} for rel in self.removed])
+        self.state.write_table("removed.parquet", [{"rel": rel} for rel in self.removed],
+                               dry=True)  # what a dry run of sync is for
         self.state.write_table("timeline.parquet", self.rows)

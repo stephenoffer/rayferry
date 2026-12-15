@@ -1,58 +1,299 @@
-"""Mirroring: the destination's files the source lacks, found by the paired scan run in
-reverse, and deleted once the copy has finished cleanly."""
+"""Mirroring: delete what the destination has and the source lacks, once a copy has finished.
+
+The source lacks a name only when looking for that name finds nothing. A FIFO, an archived
+object or a link is there, though it was not copied; a name behind a directory that cannot be
+read is unknown. Both stay. Each name is looked up again just before it is deleted.
+"""
 
 from __future__ import annotations
 
+import errno
 import logging
+import os
+import stat
+import unicodedata
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from typing import Any
 
+import pyarrow as pa
 import ray
 from ray.exceptions import RayError
+from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from rayferry.backends import open_backend
-from rayferry.meta import Spec
-from rayferry.scan import ScanConfig, Work, from_table, scan_task
+from rayferry.backends.base import Backend, join, unsafe
+from rayferry.listing import RELIST
+from rayferry.meta import FileMeta, Spec
+from rayferry.roots import RootLost, confirm, local_root, sample
+from rayferry.scan import (
+    BUDGET,
+    ScanConfig,
+    Work,
+    fits,
+    from_table,
+    pages,
+    parent,
+    to_table,
+    wanted,
+)
+from rayferry.worker import patiently
 
 log = logging.getLogger("rayferry")
+LOOKUPS = 16  # names looked up at a time
+UNREADABLE = "a directory that cannot be read"
+Unsure = dict[str, str]  # a path at the source -> why what is under it is not known
 
 
-def extras(src: Spec, dst: Spec, cfg: ScanConfig, dst_seekable: bool, budget: int,
-           ) -> list[str]:
-    """Paths under dst that the source has no file at, among those the filters select.
+def mirror(disp: Any, max_delete: int | None) -> None:
+    """Delete what the source lacks, among what the filters select, and count it as removed
+    (or what would be, in a dry run). A refusal is recorded as a failure, so the run says why."""
+    ledger, args = disp.ledger, (disp.src.spec, disp.dst.spec, disp.cfg)
+    if ledger.counts["failed"] or not disp.plan.empty():
+        log.warning("not deleting what the source lacks: the copy did not finish cleanly")
+        return
+    if not ledger.selected:  # an unmounted disk, a mistyped prefix or filter
+        ledger.record("(mirror)", "failed",
+                      "the source has no files that the filters select: nothing deleted")
+        return
+    count = 0
+    tables: list[Any] = []
+    unsure: Unsure = {}
+    todo: list[Any] = [Work(dirs=("",), ranged=disp.dst.caps.seekable, budget=BUDGET)]
+    try:
+        for (table, _), found in _everywhere(disp, _compare, todo, args):
+            todo += found.work
+            count += found.count
+            unsure |= found.unsure
+            if found.count:
+                tables.append(table)  # the names stay in Ray; only their number comes here
+        for rel, why in unsure.items():
+            ledger.record(rel, "special", f"{why}: nothing under it deleted at the destination")
+        if max_delete is not None and count > max_delete:
+            ledger.record("(mirror)", "failed", f"would delete {count:,} files, more than "
+                          f"--max-delete {max_delete:,}: nothing deleted")
+        elif disp.cfg.dry_run:
+            ledger.counts["removed"] = count
+        else:
+            for _, (gone, kept) in _everywhere(disp, _delete, tables, args):
+                ledger.counts["removed"] += len(gone)
+                ledger.removed += gone
+                for rel in kept:
+                    ledger.record(rel, "failed", "could not delete it at the destination")
+            return
+        for table in tables:  # not deleted, but said
+            ledger.removed += [f.rel for f in from_table(ray.get(table))]
+    except (RayError, RootLost) as exc:
+        ledger.record("(mirror)", "failed",
+                      f"stopped after deleting {ledger.counts['removed']:,} files: {exc}")
 
-    The scan lists dst against src with overwrite=never, which wants a file exactly when the
-    other side lacks it; it walks all of dst, so directories only the destination has count.
-    """
-    reverse = ScanConfig(overwrite="never", run_start=0.0, include=cfg.include,
-                         exclude=cfg.exclude, min_size=cfg.min_size, max_size=cfg.max_size,
-                         modified_after=cfg.modified_after,
-                         modified_before=cfg.modified_before, files=cfg.files)
-    found: list[str] = []
-    todo = [Work(dirs=("",), ranged=dst_seekable, budget=budget)]
-    while todo:
-        refs: list[Any] = [scan_task.remote(dst, src, work, reverse) for work in todo]
-        todo = []
-        for table_ref, info_ref in refs:
-            table, info = ray.get([table_ref, info_ref])
-            found += [f.rel for f in from_table(table)] + [f.rel for f in info.large]
-            todo += info.work
-    return sorted(rel for rel in found if not rel.endswith("/"))  # folder markers stay
+
+def _everywhere(disp: Any, task: Any, todo: list[Any], args: tuple[Any, ...],
+                ) -> Iterator[tuple[Any, Any]]:
+    """Run a task on each item of todo, which may grow meanwhile, on the nodes that passed
+    preflight, and again elsewhere if that fails. Yields its refs and its last result."""
+    running: dict[Any, tuple[Any, Any, Any]] = {}
+    tries: dict[Any, int] = {}
+    turn = 0
+    try:
+        while todo or running:
+            nodes = [n for n in disp.nodes.values() if n.alive]
+            if not nodes:
+                raise RootLost("no usable nodes are left")
+            while todo and len(running) < 2 * len(nodes):
+                item, node, turn = todo.pop(), nodes[turn % len(nodes)], turn + 1
+                refs = task.options(max_retries=0, scheduling_strategy=(
+                    NodeAffinitySchedulingStrategy(node.id, soft=False))).remote(*args, item)
+                refs = refs if isinstance(refs, list) else [refs]
+                running[refs[-1]] = refs, item, node
+            [ref], _ = ray.wait(list(running), num_returns=1)
+            refs, item, node = running.pop(ref)
+            try:
+                result = ray.get(ref)
+            except RayError as exc:
+                disp.lost(node, exc)
+                tries[item] = tries.get(item, 0) + 1
+                if tries[item] > RELIST:
+                    raise
+                todo.append(item)
+            else:
+                yield refs, result
+    finally:
+        for ref in running:
+            ray.cancel(ref)
 
 
-@ray.remote(max_retries=5, retry_exceptions=True)  # a backend raises only what is retryable
-def _delete(dst: Spec, rels: list[str]) -> list[str]:
-    return open_backend(dst).delete(rels)
+@dataclass
+class Found:
+    count: int = 0
+    work: list[Work] = field(default_factory=list)
+    unsure: Unsure = field(default_factory=dict)
 
 
-def delete(dst: Spec, rels: list[str], batch: int) -> list[str]:
-    """Delete rels at dst in batches; return the paths that were not deleted."""
-    refs = {_delete.remote(dst, rels[i:i + batch]): rels[i:i + batch]
-            for i in range(0, len(rels), batch)}
-    failed: list[str] = []
-    for ref, chunk in refs.items():
+@ray.remote(num_returns=2)
+def _compare(src: Spec, dst: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Table, Found]:
+    """List one piece of the destination: what there the source lacks, and what is left."""
+    confirm(src, dst)
+    s, d = open_backend(src), open_backend(dst)
+    found, extra = Found(), list[FileMeta]()
+    # Seen from the destination, what to leave out is what lies inside it.
+    here = replace(cfg, skip=cfg.reserved)
+    for page in pages(d, work, here, found.work):
+        have = {f.rel: f for f in page.files if not f.special and not f.rel.endswith("/")
+                and wanted(f.rel, here) and fits(f, cfg)}  # folder markers stay
+        gone, unsure = lacking(s, sorted(have), cfg)
+        extra += [have[rel] for rel in gone]
+        found.unsure |= unsure
+    still_there(s, d)
+    found.count = len(extra)
+    return to_table(extra), found
+
+
+@ray.remote
+def _delete(src: Spec, dst: Spec, cfg: ScanConfig, table: pa.Table,
+            ) -> tuple[list[str], list[str]]:
+    """Delete these files, batch by batch, after looking once more for each at the source;
+    return the ones that went, and the ones that would not."""
+    s, d = open_backend(src), open_backend(dst)
+    files, size = from_table(table), d.caps.delete_batch
+    gone, kept = list[str](), list[str]()
+    for i in range(0, len(files), size):
+        rels, _ = lacking(s, [f.rel for f in files[i:i + size]], cfg)
+        still_there(s, d)
+        failed = set(patiently(d, d.delete, rels) if rels else [])
+        gone += [rel for rel in rels if rel not in failed]
+        kept += failed
+    return gone, kept
+
+
+def still_there(src: Backend, dst: Backend) -> None:
+    """Raise RootLost unless both roots are still what they were: from a source that has gone,
+    everything would be missing."""
+    confirm(src.spec, dst.spec)
+    root = local_root(src.spec)
+    if root is not None:
+        there = bool(sample(root))
+    elif src.caps.seekable:
+        there = bool(patiently(src, src.list_range, "", None, 1)[0])
+    else:
+        there = patiently(src, src.stat_root) == "dir"
+    if not there:
+        raise RootLost(f"finds nothing at {src.spec.uri} any more")
+
+
+def lacking(src: Backend, rels: list[str], cfg: ScanConfig) -> tuple[list[str], Unsure]:
+    """Which of these names, sorted, the source certainly has no file at."""
+    unsure: Unsure = {}
+    root = local_root(src.spec)
+    if not rels:
+        gone = []
+    elif root is not None:
+        gone = _unlinked(root, rels, unsure)
+    elif src.caps.seekable:
+        gone = _unlisted(src, rels)
+    else:
+        there: set[str] = set()
+        for rel_dir in {parent(rel) for rel in rels}:
+            there.update(f.rel for f in patiently(src, src.list_dir, rel_dir)[0])
+        gone = [rel for rel in rels if rel not in there]
+    if gone and cfg.case_insensitive:
+        folded = _Folded(src)
+        gone = [rel for rel in gone if not folded.has(rel)]
+    return gone, unsure
+
+
+def _unlinked(root: str, rels: list[str], unsure: Unsure) -> list[str]:
+    """Names with no file in a POSIX source, by looking at each one and the directories above
+    it. A listing would go through links, and show an unreadable directory as an entry."""
+    kinds: dict[str, str] = {}
+
+    def look(rel: str) -> str:
         try:
-            failed += ray.get(ref)
-        except RayError as exc:  # still failing after its retries
-            log.warning("could not delete %d files at the destination: %s", len(chunk), exc)
-            failed += chunk
-    return failed
+            mode = os.lstat(os.path.join(root, rel)).st_mode
+        except PermissionError:
+            return "unreadable"
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ENAMETOOLONG):
+                return "missing"
+            raise
+        return "dir" if stat.S_ISDIR(mode) else "link" if stat.S_ISLNK(mode) else "file"
+
+    gone, ask = [], []
+    for rel in rels:
+        above = "dir"
+        for top in (rel[:i] for i, c in enumerate(rel) if c == "/"):
+            if top not in kinds:
+                kinds[top] = look(top)
+            above = kinds[top]
+            if above == "link":
+                unsure[top] = "a link, which is not followed"
+            elif above == "unreadable":
+                unsure[parent(top) or "."] = UNREADABLE
+            if above != "dir":
+                break
+        if unsafe(rel) or above in ("missing", "file"):
+            gone.append(rel)
+        elif above == "dir":
+            ask.append(rel)
+    with ThreadPoolExecutor(LOOKUPS) as pool:
+        for rel, kind in zip(ask, pool.map(look, ask), strict=True):
+            if kind in ("missing", "dir"):
+                gone.append(rel)
+            elif kind == "unreadable":
+                unsure[parent(rel) or "."] = UNREADABLE
+    return gone
+
+
+def _unlisted(src: Backend, rels: list[str]) -> list[str]:
+    """Names not among a seekable store's keys: those between the first and the last are
+    listed, up to a few times as many as are asked about, and the rest looked up singly."""
+    files, more = patiently(src, src.list_range, rels[0], rels[-1], 4 * len(rels) + 1000)
+    there = {f.rel for f in files}
+    ask = [rels[0], *(rel for rel in rels if more and rel > files[-1].rel)]
+    with ThreadPoolExecutor(LOOKUPS) as pool:
+        heads = pool.map(lambda rel: patiently(src, src.head, rel), ask)
+        there.update(rel for rel, meta in zip(ask, heads, strict=True) if meta is not None)
+    return [rel for rel in rels if rel not in there]
+
+
+def _fold(rel: str) -> str:
+    return unicodedata.normalize("NFC", rel).casefold()
+
+
+class _Folded:
+    """The source's names as a case-insensitive destination sees them: its "README" may be the
+    copy of "Readme", and deleting it would delete the only one."""
+
+    def __init__(self, src: Backend) -> None:
+        self.src = src
+        self.listed: dict[str, tuple[dict[str, bool], dict[str, list[str]]]] = {}
+
+    def _entries(self, key: str, dirs: list[str]) -> tuple[dict[str, bool], dict[str, list[str]]]:
+        """What is in dirs, which all fold to key, by folded name: the files, each with whether
+        it may hide a directory (a link, or one that cannot be read), and the subdirectories."""
+        if key not in self.listed:
+            names: dict[str, bool] = {}
+            below: dict[str, list[str]] = {}
+            for rel_dir in dirs:
+                files, subdirs = patiently(self.src, self.src.list_dir, rel_dir)
+                for f in files:
+                    names[_fold(f.rel)] = names.get(_fold(f.rel), False) or bool(f.special)
+                for sub in subdirs:
+                    below.setdefault(_fold(sub), []).append(sub)
+            self.listed[key] = names, below
+        return self.listed[key]
+
+    def has(self, rel: str) -> bool:
+        *above, name = _fold(rel).split("/")
+        key, dirs = "", [""]
+        for part in above:
+            names, below = self._entries(key, dirs)
+            key = join(key, part)
+            if names.get(key):  # a link, or a directory's own entry: it cannot be read
+                return True
+            dirs = below.get(key, [])
+            if not dirs:
+                return False
+        names, _ = self._entries(key, dirs)
+        return join(key, name) in names or key in names

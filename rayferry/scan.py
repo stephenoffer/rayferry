@@ -11,8 +11,10 @@ from __future__ import annotations
 import fnmatch
 import json
 import time
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 import pyarrow as pa
 import ray
@@ -23,6 +25,7 @@ from rayferry.meta import FileMeta, Spec
 from rayferry.pack import LIMITS, queue_of
 from rayferry.roots import confirm
 
+BUDGET = 20_000  # keys one task lists before handing the rest back
 WALK_CHUNK = 16  # directories handed to one follow-up task
 LOW, BASE, WIDTH = 0x20, 0x7E - 0x20 + 3, 6  # printable ASCII digits for range boundaries
 
@@ -33,7 +36,7 @@ class Work:
     lo: str = ""  # range mode: keys k with lo < k <= hi
     hi: str | None = None
     ranged: bool = False
-    budget: int = 100_000  # keys to list before handing the rest back
+    budget: int = BUDGET
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,7 +174,7 @@ def _under(rel: str, tops: tuple[str, ...], cfg: ScanConfig) -> bool:
     return any(rel == top or rel.startswith(f"{top}/") for top in tops)
 
 
-def _wanted(rel: str, cfg: ScanConfig) -> bool:
+def wanted(rel: str, cfg: ScanConfig) -> bool:
     if _ours(rel) or _under(rel, cfg.skip, cfg):
         return False
     if cfg.single and rel != cfg.single:
@@ -183,7 +186,7 @@ def _wanted(rel: str, cfg: ScanConfig) -> bool:
     return not any(fnmatch.fnmatchcase(rel, p) for p in cfg.exclude)
 
 
-def _fits(f: FileMeta, cfg: ScanConfig) -> bool:
+def fits(f: FileMeta, cfg: ScanConfig) -> bool:
     """The size and age filters."""
     return (cfg.min_size <= f.size and (cfg.max_size is None or f.size <= cfg.max_size)
             and f.mtime >= cfg.modified_after
@@ -207,7 +210,7 @@ def _problem(f: FileMeta, cfg: ScanConfig, dirs: set[str]) -> str:
     return ""
 
 
-def _parent(rel: str) -> str:
+def parent(rel: str) -> str:
     return rel.rpartition("/")[0]
 
 
@@ -227,14 +230,14 @@ class _Collector:
                 parts = f.rel.split("/")
                 dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
         lowered: set[str] = set()
-        self.info.listed += len(src)
+        self.info.listed += sum(not _ours(f.rel) for f in src)
         for f in sorted(src, key=lambda m: m.rel):
-            if not _wanted(f.rel, cfg):
+            if not wanted(f.rel, cfg):
                 continue
             if cfg.dst_posix and f.rel.endswith("/") and not unsafe(f.rel):  # a directory marker
                 self.parents.add(f.rel.rstrip("/"))
                 continue
-            if not _fits(f, cfg):
+            if not fits(f, cfg):
                 continue
             problem = _problem(f, cfg, dirs)
             if not problem and cfg.case_insensitive:
@@ -246,7 +249,7 @@ class _Collector:
             elif not needs_copy(f, existing.get(f.rel), cfg):
                 self.info.same += 1
             else:
-                self.parents.add(_parent(f.rel))
+                self.parents.add(parent(f.rel))
                 if f.size >= LIMITS[-1]:
                     self.info.large.append(f)
                 else:
@@ -263,43 +266,51 @@ class _Collector:
         return to_table(self.small), self.info
 
 
-def _walk(src: Backend, dst: Backend, work: Work, cfg: ScanConfig, out: _Collector) -> None:
-    deadline = time.monotonic() + 10.0
-    stack = list(work.dirs)
-    while stack and out.info.listed < work.budget and time.monotonic() < deadline:
-        rel_dir = stack.pop()
-        files, dirs = src.list_dir(rel_dir)
+class Page(NamedTuple):
+    files: list[FileMeta]
+    dirs: list[str]  # walking: the subdirectories
+    at: str = ""  # walking: the directory
+    hi: str | None = None  # by range: the last key this page speaks for
+
+
+def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work]) -> Iterator[Page]:
+    """List a piece of work up to its budget, one directory or one range of keys at a time,
+    and add what remains of it to left."""
+    if work.ranged:
+        files, more = b.list_range(work.lo, work.hi, work.budget)
+        if more:
+            left += [Work(lo=lo, hi=hi, ranged=True, budget=work.budget)
+                     for lo, hi in pieces(files[0].rel, files[-1].rel, work.hi)]
+        yield Page(files, [], hi=files[-1].rel if more else work.hi)
+        return
+    stack, listed, deadline = list(work.dirs), 0, time.monotonic() + 10.0
+    while stack and listed < work.budget and time.monotonic() < deadline:
+        at = stack.pop()
+        files, dirs = b.list_dir(at)
         if cfg.single:
             files, dirs = [f for f in files if f.rel == cfg.single], []
         dirs = [d for d in dirs if not _under(d, cfg.skip, cfg)]
-        dst_files = dst.list_dir(rel_dir)[0] if files else []
-        out.decide(files, dst_files, cfg, tuple(dirs))
+        yield Page(files, dirs, at)
+        listed += len(files)
         stack.extend(dirs)
-    out.info.work = [Work(dirs=tuple(stack[i:i + WALK_CHUNK]), budget=work.budget)
-                     for i in range(0, len(stack), WALK_CHUNK)]
+    left += [Work(dirs=tuple(stack[i:i + WALK_CHUNK]), budget=work.budget)
+             for i in range(0, len(stack), WALK_CHUNK)]
 
 
-def _dst_entries(dst: Backend, files: list[FileMeta], lo: str, hi: str | None,
-                 cfg: ScanConfig) -> list[FileMeta]:
-    """The destination's side of a source range, by the cheapest means the store offers."""
+def _beside(dst: Backend, page: Page, work: Work, cfg: ScanConfig) -> list[FileMeta]:
+    """The destination's side of a source page, by the cheapest means the store offers."""
+    files = page.files
+    if not work.ranged:
+        return dst.list_dir(page.at)[0] if files else []
     if dst.caps.seekable:
-        return dst.list_range(lo, hi, 1 << 62)[0]
+        return dst.list_range(work.lo, page.hi, 1 << 62)[0]
     if cfg.dst_posix:
         out: list[FileMeta] = []
-        for rel_dir in sorted({_parent(f.rel) for f in files}):
+        for rel_dir in sorted({parent(f.rel) for f in files}):
             out.extend(dst.list_dir(rel_dir)[0])
         return out
     with ThreadPoolExecutor(16) as pool:
         return [m for m in pool.map(dst.head, [f.rel for f in files]) if m is not None]
-
-
-def _range(src: Backend, dst: Backend, work: Work, cfg: ScanConfig, out: _Collector) -> None:
-    files, more = src.list_range(work.lo, work.hi, work.budget)
-    upper = files[-1].rel if more and files else work.hi
-    out.decide(files, _dst_entries(dst, files, work.lo, upper, cfg), cfg)
-    if more and files:
-        out.info.work = [Work(lo=lo, hi=hi, ranged=True, budget=work.budget)
-                         for lo, hi in pieces(files[0].rel, files[-1].rel, work.hi)]
 
 
 @ray.remote(num_returns=2)
@@ -307,6 +318,7 @@ def scan_task(src: Spec, dst: Spec, work: Work, cfg: ScanConfig) -> tuple[pa.Tab
     confirm(src, dst)
     out = _Collector()
     s, d = open_backend(src), open_backend(dst)
-    (_range if work.ranged else _walk)(s, d, work, cfg, out)
+    for page in pages(s, work, cfg, out.info.work):
+        out.decide(page.files, _beside(d, page, work, cfg), cfg, tuple(page.dirs))
     confirm(src, dst)
     return out.result(d, cfg)

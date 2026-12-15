@@ -14,11 +14,11 @@ from rayferry.scan import (
     LIMITS,
     ScanConfig,
     _Collector,
-    _wanted,
     from_table,
     needs_copy,
     pieces,
     to_table,
+    wanted,
 )
 
 chars = st.characters(min_codepoint=0x20, max_codepoint=0x7E) | st.characters(
@@ -94,10 +94,10 @@ def test_decide_matches_a_reference_join(entries: list[tuple[str, int, int]],
     out.decide(src, dst, CFG)
     chosen = {f.rel for f in out.small} | {f.rel for f in out.info.large}
     by_rel = {f.rel: f for f in dst}
-    expected = {f.rel for f in src if _wanted(f.rel, CFG) and needs_copy(f, by_rel.get(f.rel), CFG)}
+    expected = {f.rel for f in src if wanted(f.rel, CFG) and needs_copy(f, by_rel.get(f.rel), CFG)}
     assert chosen == expected
     assert all(f.size >= LIMITS[-1] for f in out.info.large)
-    assert out.info.same + len(chosen) == len([f for f in src if _wanted(f.rel, CFG)])
+    assert out.info.same + len(chosen) == len([f for f in src if wanted(f.rel, CFG)])
 
 
 def test_posix_destination_conflicts_and_markers() -> None:
@@ -135,15 +135,15 @@ def test_a_name_that_leaves_the_destination_is_reported(rel: str, tmp_path: Path
 def test_filters_and_own_files() -> None:
     cfg = ScanConfig(overwrite="if-different", run_start=0, include=("*.txt",),
                      exclude=("skip/*",), skip=("out", "state"))
-    assert _wanted("a/b.txt", cfg)
-    assert not _wanted("a/b.bin", cfg)
-    assert not _wanted("skip/c.txt", cfg)
-    assert not _wanted("out/c.txt", cfg) and not _wanted("state/c.txt", cfg)
-    assert _wanted("outer.txt", cfg) and _wanted("OUT/c.txt", cfg)
-    assert not _wanted("OUT/c.txt", replace(cfg, case_insensitive=True))
-    assert not _wanted("a/.b.txt.rayferry-1234.tmp", ScanConfig("always", 0))
-    assert not _wanted(".rayferry-mark-abc", ScanConfig("always", 0))
-    assert _wanted("a/.hidden", ScanConfig("always", 0))
+    assert wanted("a/b.txt", cfg)
+    assert not wanted("a/b.bin", cfg)
+    assert not wanted("skip/c.txt", cfg)
+    assert not wanted("out/c.txt", cfg) and not wanted("state/c.txt", cfg)
+    assert wanted("outer.txt", cfg) and wanted("OUT/c.txt", cfg)
+    assert not wanted("OUT/c.txt", replace(cfg, case_insensitive=True))
+    assert not wanted("a/.b.txt.rayferry-1234.tmp", ScanConfig("always", 0))
+    assert not wanted(".rayferry-mark-abc", ScanConfig("always", 0))
+    assert wanted("a/.hidden", ScanConfig("always", 0))
 
 
 def test_nothing_is_written_over_the_source_or_the_run_state() -> None:
@@ -157,9 +157,9 @@ def test_nothing_is_written_over_the_source_or_the_run_state() -> None:
 
 def test_a_single_file_obeys_the_filters() -> None:
     one = ScanConfig("always", 0, single="a.log")
-    assert _wanted("a.log", one) and not _wanted("b.log", one)
+    assert wanted("a.log", one) and not wanted("b.log", one)
     for kw in ({"exclude": ("*.log",)}, {"include": ("*.txt",)}, {"files": frozenset({"b"})}):
-        assert not _wanted("a.log", replace(one, **kw))
+        assert not wanted("a.log", replace(one, **kw))
 
 
 def test_size_age_and_list_filters() -> None:

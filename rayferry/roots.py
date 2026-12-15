@@ -50,11 +50,12 @@ def sample(root: str) -> tuple[tuple[str, int, int, int], ...]:
     """A few of a directory's entries, files first: none if it is empty or missing."""
     try:
         with os.scandir(root) as it:
-            names = sorted(e.name for e in islice(it, 1000) if ".rayferry-" not in e.name)
-    except FileNotFoundError:
+            names = sorted((e.is_dir(follow_symlinks=False), e.name) for e in islice(it, 1000)
+                           if ".rayferry-" not in e.name)
+    except (FileNotFoundError, NotADirectoryError):
         return ()
-    found = [e for e in (_entry(root, name) for name in names) if e is not None]
-    return tuple(sorted(found, key=lambda e: e[1] == stat.S_IFDIR)[:SAMPLE])
+    found = (_entry(root, name) for _, name in names[:SAMPLE])
+    return tuple(e for e in found if e is not None)
 
 
 def _entry(root: str, name: str) -> tuple[str, int, int, int] | None:
