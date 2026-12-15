@@ -34,7 +34,8 @@ jobs:
       - name: Scripts
         run: |
           .venv/bin/python examples/quickstart.py
-          mkdir -p /tmp/src/logs /tmp/dst && echo new > /tmp/src/a && echo old > /tmp/dst/gone
+          mkdir -p /tmp/src/logs /tmp/dst
+          echo new > /tmp/src/a && echo log > /tmp/src/logs/b && echo old > /tmp/dst/gone
           .venv/bin/python examples/report_progress.py /tmp/src /tmp/copy && diff -r /tmp/src /tmp/copy
           .venv/bin/python examples/sync_safely.py /tmp/src /tmp/dst --yes
           test -f /tmp/dst/a && test ! -e /tmp/dst/gone

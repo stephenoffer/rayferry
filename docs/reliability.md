@@ -51,5 +51,6 @@ modification time and permission bits.
 
 - Linux on x86 or ARM. macOS for single-machine runs. Windows isn't supported.
 - Only the latest version of each object is copied.
+- Empty folders are not copied.
 - Ownership, ACLs, extended attributes and hard links on filesystems are not kept.
 - Azure has only been tested against the Azurite emulator.
