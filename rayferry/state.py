@@ -90,7 +90,7 @@ class State:
         if self.readonly and not (dry and rows):
             return
         if not rows:
-            if patiently(self.store, self.store.delete, [name]):
+            if patiently(self.store, self.store.delete, {name: None}):
                 log.warning("could not remove an earlier run's %s", name)
             return
         # every column any row has: from_pylist would take only the first row's

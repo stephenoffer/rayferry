@@ -22,7 +22,7 @@ import google_crc32c
 import pytest
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import Backend, MiB
+from rayferry.backends.base import CHANGED, Backend, MiB
 from rayferry.meta import FileMeta, Kind, Spec
 from rayferry.roots import RootLost
 from rayferry.scan import ScanConfig
@@ -67,7 +67,7 @@ def wipe(backend: Backend) -> None:
     files, dirs = backend.list_dir("")
     for d in dirs:
         files += backend.list_dir(d)[0]
-    backend.delete([f.rel for f in files])
+    backend.delete({f.rel: None for f in files})
 
 
 @pytest.fixture
@@ -187,7 +187,7 @@ def test_server_side_copy(store: Backend) -> None:
         other.copy(store, "c", meta, False)
         assert other.read("c", 0, None, None)[0] == data
         if other.caps.copy_part and "multipart" in CAPS[name_of(store)]:
-            other.delete(["c"])
+            other.delete({"c": None})
             upload = other.mpu_start("c", {}, meta, False)
             first = other.copy_part(store, "c", upload, 1, 0, 6 * MiB, meta.version)
             second = other.copy_part(store, "c", upload, 2, 6 * MiB, len(data), meta.version)
@@ -219,9 +219,29 @@ def test_ranged_listing(store: Backend) -> None:
 def test_delete_in_batches(store: Backend) -> None:
     for i in range(5):
         put(store, f"d{i}", b"x")
-    failed = store.delete([f"d{i}" for i in range(5)] + ["never-existed"])
-    assert failed == []
+    kept = store.delete(dict.fromkeys([f"d{i}" for i in range(5)] + ["never-existed"]))
+    assert kept == {}
     assert all(store.head(f"d{i}") is None for i in range(5))
+
+
+@every()
+def test_delete_keeps_what_has_changed_since(store: Backend) -> None:
+    """A move deletes the source it copied, not a newer file written under that name."""
+    old = {rel: put(store, rel, b"old").version for rel in ("same", "new", "gone")}
+    assert all(old.values())
+    put(store, "new", b"newer")
+    store.delete({"gone": None})
+    kept = store.delete(old)
+    assert list(kept) == ["new"] and CHANGED in kept["new"]
+    assert store.head("same") is None and store.read("new", 0, None, None)[0] == b"newer"
+    assert [f.rel for f in store.list_dir("")[0]] == ["new"]  # and no temporary names
+
+
+@every("versions")
+def test_listings_and_heads_agree_on_the_version(store: Backend) -> None:
+    put(store, "v", b"x")
+    [listed], head = store.list_dir("")[0], store.head("v")
+    assert head is not None and listed.version == head.version
 
 
 @every()
@@ -236,7 +256,7 @@ def test_a_sync_knows_what_any_store_lacks(store: Backend) -> None:
         assert not unsure
     still_there(store, store)
     for rel in ("a", "b/c", "b/e/f", "z"):
-        store.delete([rel])
+        store.delete({rel: None})
     with pytest.raises(RootLost):
         still_there(replaced(store, "nothing/here"), store)
 

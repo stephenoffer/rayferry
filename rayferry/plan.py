@@ -8,7 +8,7 @@ import os
 from collections import deque
 from typing import Any
 
-from rayferry.backends.base import Backend, GiB
+from rayferry.backends.base import UNVERSIONED, Backend, GiB
 from rayferry.crc import crc32c_combine
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome
@@ -31,9 +31,9 @@ class Plan:
         self.queues = Queues()
         self.waiting: list[tuple[int, str, FileMeta]] = []  # large files not yet started
         self.streams: deque[Op] = deque()
-        self.deletes: list[str] = []
+        self.deletes: list[FileMeta] = []  # sources whose copies are done
         self.tries: dict[tuple[str, int, bool], int] = {}  # by path, part, and whether lost
-        self.delete_tries: dict[tuple[str, ...], int] = {}
+        self.delete_tries: dict[str, int] = {}  # by the first path of the batch
 
     def empty(self) -> bool:
         return self.queues.empty() and not self.waiting and not self.streams and not self.deletes
@@ -91,8 +91,8 @@ class Plan:
 
     def flush_deletes(self, batch: int, final: bool) -> None:
         while len(self.deletes) >= batch or (final and self.deletes):
-            rels, self.deletes = self.deletes[:batch], self.deletes[batch:]
-            self.queues.meta.append(Op(OpKind.DELETE, rels=tuple(rels)))
+            spent, self.deletes = self.deletes[:batch], self.deletes[batch:]
+            self.queues.meta.append(Op(OpKind.DELETE, spent=tuple(spent)))
 
     def _abort(self, f: FileMeta, upload_id: str) -> None:
         self.state.upload_closed(f.rel)
@@ -125,7 +125,7 @@ class Plan:
             self.ledger.moved(f.size)
             self.ledger.finished(f)
             if self.move and op.kind is not OpKind.RENAME:
-                self.deletes.append(f.rel)
+                self._spend(f)
         elif o is Outcome.CHANGED:
             self._refresh(f)
         elif o in (Outcome.RETRY, Outcome.FATAL, Outcome.LOST):
@@ -157,7 +157,7 @@ class Plan:
                 self._close(large)
                 self.ledger.finished(f)
                 if self.move:
-                    self.deletes.append(f.rel)
+                    self._spend(f)
             else:
                 large.done[op.part] = (r.etag or "", r.crc32c)
                 self.state.part_done(f.rel, op.part, r.etag or "", r.crc32c)
@@ -231,19 +231,26 @@ class Plan:
         self.ledger.planned(f, -1)
         self.add([fresh])
 
+    def _spend(self, f: FileMeta) -> None:
+        """This version of the source has been copied, so a move may delete it."""
+        if f.version is None:
+            self.ledger.record(f.rel, "delete-failed", UNVERSIONED)
+        else:
+            self.deletes.append(f)
+
     def _deleted(self, op: Op, r: OpResult) -> None:
+        first = op.spent[0].rel
         if r.outcome is Outcome.DONE:
-            failed = set(r.failed_rels)
-            self.ledger.counts["deleted"] += len(op.rels) - len(failed)
-            for rel in failed:
-                self.ledger.record(rel, "delete-failed", r.detail)
+            self.ledger.counts["deleted"] += len(op.spent) - len(r.kept)
+            for rel, why in r.kept:
+                self.ledger.record(rel, "delete-failed", why)
         elif r.outcome in (Outcome.RETRY, Outcome.LOST) and (
-                self.delete_tries.get(op.rels, 0) < MAX_TRIES):
-            self.delete_tries[op.rels] = self.delete_tries.get(op.rels, 0) + 1
+                self.delete_tries.get(first, 0) < MAX_TRIES):
+            self.delete_tries[first] = self.delete_tries.get(first, 0) + 1
             self.queues.meta.append(op)
         else:
-            for rel in op.rels:
-                self.ledger.record(rel, "delete-failed", r.detail)
+            for f in op.spent:
+                self.ledger.record(f.rel, "delete-failed", r.detail)
 
     def summary(self) -> dict[str, Any]:
         return {"open_uploads": len(self.queues.open), "waiting": len(self.waiting)}

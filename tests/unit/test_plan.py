@@ -50,7 +50,17 @@ def test_small_file_done_schedules_its_delete(setup: Setup) -> None:
     [op] = queued(plan)
     plan.outcome(op, OpResult(0, Outcome.DONE))
     assert ledger.done_files == 1 and ledger.done_bytes == 10
-    assert plan.deletes == ["a"]
+    assert [(f.rel, f.version) for f in plan.deletes] == [("a", "v")]
+
+
+def test_a_source_without_a_version_is_copied_and_kept(setup: Setup) -> None:
+    """A move could not tell whether what it would delete is what it copied."""
+    plan, ledger, _, _ = setup
+    plan.add([FileMeta("a", 0)])
+    [op] = queued(plan)
+    plan.outcome(op, OpResult(0, Outcome.DONE))
+    assert plan.deletes == [] and ledger.done_files == 1
+    assert [(f["rel"], f["outcome"]) for f in ledger.failures] == [("a", "delete-failed")]
 
 
 def test_losing_nodes_does_not_use_up_a_files_tries(setup: Setup) -> None:
@@ -130,9 +140,9 @@ def test_large_file_lifecycle(setup: Setup) -> None:
     plan.outcome(fin, OpResult(0, Outcome.DONE))
     assert "big" not in plan.queues.open and "big" not in state.uploads
     assert ledger.done_files == 1 and ledger.done_bytes == len(data)
-    assert plan.deletes == ["big"] and plan.empty() is False
+    assert [f.rel for f in plan.deletes] == ["big"] and plan.empty() is False
     plan.flush_deletes(1000, final=True)
-    assert plan.queues.meta[0].rels == ("big",)
+    assert [(f.rel, f.version) for f in plan.queues.meta[0].spent] == [("big", "v1")]
 
 
 def test_a_part_that_keeps_failing_abandons_the_upload(setup: Setup) -> None:
@@ -185,8 +195,8 @@ def test_unclaimed_uploads_are_aborted(setup: Setup) -> None:
 
 def test_deletes_go_out_in_batches(setup: Setup) -> None:
     plan, _, _, _ = setup
-    plan.deletes = [f"f{i}" for i in range(2500)]
+    plan.deletes = [FileMeta(f"f{i}", 1, version="v") for i in range(2500)]
     plan.flush_deletes(1000, final=False)
-    assert [len(op.rels) for op in plan.queues.meta] == [1000, 1000]
+    assert [len(op.spent) for op in plan.queues.meta] == [1000, 1000]
     plan.flush_deletes(1000, final=True)
-    assert [len(op.rels) for op in plan.queues.meta] == [1000, 1000, 500]
+    assert [len(op.spent) for op in plan.queues.meta] == [1000, 1000, 500]

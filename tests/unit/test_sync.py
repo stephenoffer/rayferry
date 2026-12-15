@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 from ray.exceptions import NodeDiedError, RayTaskError
 
 from rayferry import sync
+from rayferry.backends.base import CHANGED
 from rayferry.cluster import Markers
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Spec
@@ -137,8 +138,17 @@ def test_each_name_is_looked_up_again_before_it_is_deleted(roots: Any) -> None:
     table, found = compare(args)
     assert sorted(table["rel"].to_pylist()) == ["d/old", "gone/x", "old"] and found.count == 3
     (src / "old").write_text("it came back")
-    assert delete(args, table) == (["gone/x", "d/old"], [])
+    assert delete(args, table) == (["gone/x", "d/old"], {})
     assert (dst / "old").exists() and not (dst / "d" / "old").exists()
+
+
+def test_a_file_changed_at_the_destination_since_it_was_listed_stays(roots: Any) -> None:
+    _, dst, args = roots
+    table, _ = compare(args)
+    (dst / "old").write_text("someone's new work")
+    gone, kept = delete(args, table)
+    assert gone == ["gone/x", "d/old"] and list(kept) == ["old"] and CHANGED in kept["old"]
+    assert (dst / "old").read_text() == "someone's new work"
 
 
 @pytest.mark.parametrize("how", ["emptied", "unmounted"])

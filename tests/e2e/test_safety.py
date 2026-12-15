@@ -10,6 +10,7 @@ import pytest
 from rayferry import transfer
 from rayferry.backends.posixfs import Posix
 from rayferry.meta import FileMeta, Spec
+from rayferry.plan import Plan
 from rayferry.state import State
 
 
@@ -173,3 +174,27 @@ def test_a_single_file_obeys_the_filters(dirs: tuple[Path, Path]) -> None:
     for kw in ({"exclude": ["*.log"]}, {"include": ["*.txt"]}, {"files_from": ["b.log"]}):
         assert run(src / "a.log", dst, move=True, **kw)["files"] == 0
     assert (src / "a.log").exists() and not tree(dst)
+
+
+def test_a_move_keeps_a_source_replaced_after_its_copy(dirs: tuple[Path, Path],
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deletes went by name alone, so the new file was deleted, and it was nowhere else."""
+    src, dst = dirs
+    for rel in ("a", "b", "c"):
+        (src / rel).write_text(rel)
+    flush = Plan.flush_deletes
+
+    def replace_first(self: Plan, batch: int, final: bool) -> None:
+        if final and self.deletes and not (src / "new").exists():
+            (src / "new").write_text("B2")
+            os.rename(src / "new", src / "b")
+            (src / "new").write_text("only here to run this once")
+        flush(self, batch, final)
+
+    monkeypatch.setattr(Plan, "flush_deletes", replace_first)
+    # local:// goes through fsspec: a second kind of store, so that this is not a rename
+    summary = transfer(str(src), f"local://{dst}", move=True, state_dir=str(src.parent / "state"))
+    assert tree(dst) == {"a": b"a", "b": b"b", "c": b"c"}
+    assert tree(src) == {"b": b"B2", "new": b"only here to run this once"}
+    assert summary["deleted"] == 2 and summary["failed"] == 1
+    assert "it has changed" in summary["first_problems"][0]

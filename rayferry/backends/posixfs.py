@@ -7,7 +7,7 @@ import errno
 import os
 import stat
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 
 import google_crc32c
 import psutil
@@ -243,8 +243,24 @@ class Posix:
             os.close(fd)
 
     def _tmp(self, final: str, tag: str) -> str:
-        head, tail = os.path.split(final)
-        return os.path.join(head, f".{tail}.rayferry-{tag}.tmp")
+        """A name beside final, not made from its name, which may be as long as names can be."""
+        return os.path.join(os.path.dirname(final), f".rayferry-{tag}.tmp")
+
+    def _publish(self, path: str, final: str, no_clobber: bool) -> None:
+        """Give a finished file its final name, in one step."""
+        if not no_clobber:
+            os.replace(path, final)
+            return
+        try:
+            os.link(path, final, follow_symlinks=False)  # fails if final exists: no race
+        except OSError as exc:
+            if exc.errno not in _NO_LINK:
+                raise
+            if os.path.lexists(final):
+                raise FileExistsError(final) from exc
+            os.replace(path, final)
+        else:
+            os.unlink(path)
 
     def _place(self, tmp: str, final: str, meta: FileMeta, no_clobber: bool) -> None:
         """Give the finished temp file its mode and mtime, then move it into place."""
@@ -253,18 +269,7 @@ class Posix:
             if meta.mtime:
                 ns = int(meta.mtime * 1e9)
                 os.utime(tmp, ns=(ns, ns))
-            if not no_clobber:
-                os.replace(tmp, final)
-            else:
-                try:
-                    os.link(tmp, final)  # fails if final exists: no check-then-write race
-                    os.unlink(tmp)
-                except OSError as exc:
-                    if exc.errno not in _NO_LINK:
-                        raise
-                    if os.path.lexists(final):
-                        raise FileExistsError(final) from exc
-                    os.replace(tmp, final)
+            self._publish(tmp, final, no_clobber)
         except BaseException:
             if os.path.lexists(tmp):
                 os.unlink(tmp)
@@ -349,8 +354,12 @@ class Posix:
         self._place(tmp, final, meta, no_clobber)
 
     def mpu_abort(self, rel: str, upload_id: str) -> None:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(self._tmp(self.path(rel), upload_id))
+        head, tail = os.path.split(self.path(rel))
+        for name in (f".rayferry-{upload_id}.tmp", f".{tail}.rayferry-{upload_id}.tmp"):  # 0.1's
+            path = os.path.join(head, name)
+            with contextlib.suppress(FileNotFoundError):
+                if os.path.lexists(path):  # or the name is too long to exist
+                    os.unlink(path)
 
     def can_copy_from(self, src: object) -> bool:
         return isinstance(src, Posix)
@@ -414,8 +423,29 @@ class Posix:
             os.rename(source, final)
         self._dirs.update((os.path.dirname(final), os.path.dirname(source)))
 
-    def delete(self, rels: Sequence[str]) -> list[str]:
-        return delete_each(self, rels, lambda rel: os.unlink(self.path(rel)))
+    def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        return delete_each(self, old, self._unlink)
+
+    def _unlink(self, rel: str, version: str | None) -> None:
+        """Delete a file if it is still this version. POSIX has no conditional unlink, so take
+        the file out of reach first, then look at what was taken: a file put in its place in
+        between is seen, and goes back. (Someone who holds it open can still write to it.)"""
+        path = self.path(rel)
+        if version is None:
+            os.unlink(path)
+            return
+        if _version(os.stat(path)) != version:
+            raise SourceChanged(rel)
+        taken = self._tmp(path, uuid.uuid4().hex[:12])
+        os.rename(path, taken)
+        if _version(os.stat(taken)) == version:
+            os.unlink(taken)
+            return
+        try:
+            self._publish(taken, path, no_clobber=True)
+        except FileExistsError:  # and yet another took its place: keep both
+            raise SourceChanged(f"a version of it is now {taken}") from None
+        raise SourceChanged(rel)
 
     def classify(self, exc: BaseException) -> Classified:
         return classify_os(exc)

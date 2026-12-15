@@ -139,7 +139,7 @@ class Op:
     parts: tuple[tuple[int, str, int, int | None], ...] = ()  # (number, etag, size, crc32c)
     crc32c: int | None = None  # whole-object CRC32C for FINALIZE
     attrs: tuple[tuple[str, str], ...] = ()
-    rels: tuple[str, ...] = ()  # DELETE
+    spent: tuple[FileMeta, ...] = ()  # DELETE: the sources as they were copied
 
 
 @dataclass(slots=True)
@@ -207,7 +207,7 @@ class OpResult:
     crc32c: int | None = None
     meta: FileMeta | None = None  # START: fresh source metadata
     attrs: tuple[tuple[str, str], ...] = ()
-    failed_rels: tuple[str, ...] = ()  # DELETE
+    kept: tuple[tuple[str, str], ...] = ()  # DELETE: (path, why it is still there)
 
 
 @dataclass(slots=True)

@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import os
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -151,8 +151,9 @@ class Azure:
         metadata = props.metadata or {}
         crc = metadata.get(_CRC_KEY)
         modified = props.last_modified.timestamp() if props.last_modified else 0.0
+        etag = f'"{props.etag.strip(chr(34))}"' if props.etag else None  # listings drop the quotes
         return FileMeta(
-            rel=rel, size=props.size or 0, mtime=modified, changed=modified, version=props.etag,
+            rel=rel, size=props.size or 0, mtime=modified, changed=modified, version=etag,
             type_key=type_key(rel, props.content_settings.content_type, storage_class,
                               "scope" if props.encryption_scope else ""),
             crc32c=int(crc) if crc and crc.isdigit() else None,
@@ -309,8 +310,10 @@ class Azure:
     def rename_from(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
         raise NotImplementedError("block blobs have no rename")
 
-    def delete(self, rels: Sequence[str]) -> list[str]:
-        return delete_each(self, rels, lambda rel: self._client(rel).delete_blob())
+    def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        return delete_each(self, old, lambda rel, version: self._client(rel).delete_blob(
+            **({"etag": version, "match_condition": MatchConditions.IfNotModified}
+               if version else {})))
 
     def classify(self, exc: BaseException) -> Classified:
         if isinstance(exc, ResourceExistsError):

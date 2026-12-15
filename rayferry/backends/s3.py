@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
 from urllib.parse import urlparse
@@ -22,6 +23,7 @@ from botocore.exceptions import (
 from botocore.exceptions import ConnectionError as BotoConnectionError
 
 from rayferry.backends.base import (
+    CHANGED,
     Attrs,
     Caps,
     GiB,
@@ -124,7 +126,8 @@ class S3:
                                      verify=option(spec, "ca_bundle") or None)
         # As resolved: an option and AWS_ENDPOINT_URL name one store, and AWS has one namespace.
         host = urlparse(self.client.meta.endpoint_url).netloc
-        host = "" if ".amazonaws.com" in host else host
+        self.aws = ".amazonaws.com" in host
+        host = "" if self.aws else host
         self.endpoint = f"s3://{host + '/' if host else ''}{self.bucket}"
         self.network = True
         self.read_kw: dict[str, Any] = {}
@@ -348,13 +351,22 @@ class S3:
     def rename_from(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
         raise NotImplementedError("S3 has no rename")
 
-    def delete(self, rels: Sequence[str]) -> list[str]:
-        failed: list[str] = []
+    def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        kept: dict[str, str] = {}
+        if not self.aws or not self.caps.conditional:
+            # Compatible stores may take an ETag here and ignore it, so look first as well.
+            asked = [rel for rel, version in old.items() if version]
+            with ThreadPoolExecutor(16) as pool:
+                for rel, now in zip(asked, pool.map(self.head, asked), strict=True):
+                    if now is not None and now.version != old[rel]:
+                        kept[rel] = CHANGED
+        rels = [rel for rel in old if rel not in kept]
         for i in range(0, len(rels), 1000):
-            batch = rels[i:i + 1000]
+            objects = [{"Key": self.key(rel), **(
+                {"ETag": old[rel]} if old[rel] and self.caps.conditional else {})}
+                for rel in rels[i:i + 1000]]
             resp = self.client.delete_objects(
-                Bucket=self.bucket, Delete={"Objects": [{"Key": self.key(r)} for r in batch],
-                                            "Quiet": True}, **self.read_kw)
+                Bucket=self.bucket, Delete={"Objects": objects, "Quiet": True}, **self.read_kw)
             root = self._base()
             for e in resp.get("Errors", []):
                 err = ClientError({"Error": {"Code": e.get("Code", ""),  # e.g. SlowDown
@@ -363,8 +375,9 @@ class S3:
                 if c.retryable:
                     raise err
                 if c.kind is not Kind.NOT_FOUND:
-                    failed.append(e["Key"][len(root):])
-        return failed
+                    kept[e["Key"][len(root):]] = CHANGED if c.kind is Kind.PRECONDITION else (
+                        f"{e.get('Code')}: {e.get('Message')}"[:300])
+        return kept
 
     def classify(self, exc: BaseException) -> Classified:
         if isinstance(exc, ClientError):

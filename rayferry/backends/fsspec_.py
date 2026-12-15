@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import posixpath
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -23,6 +23,7 @@ from rayferry.backends.base import (
 from rayferry.meta import Classified, FileMeta, Kind, Spec, type_key
 
 _NOT_FORWARDED = {"symlinks"}
+_RENAMES = {"sftp", "ssh", "hdfs", "webhdfs", "smb"}  # whose mv is one step, not copy and delete
 
 
 def _mtime(info: dict[str, Any]) -> float:
@@ -38,6 +39,12 @@ def _mtime(info: dict[str, Any]) -> float:
             except ValueError:
                 continue
     return 0.0
+
+
+def _version(info: dict[str, Any]) -> str | None:
+    """All that stores of every kind say about a file. None if they do not know its size."""
+    size = info.get("size")
+    return None if size is None else f"{size}:{_mtime(info)}"
 
 
 class _Writer:
@@ -85,8 +92,7 @@ class Fsspec:
         return f"{self.root}/{checked(rel)}" if rel else self.root
 
     def tmp(self, final: str) -> str:
-        head, tail = posixpath.split(final)
-        return f"{head}/.{tail}.rayferry-{uuid.uuid4().hex[:12]}.tmp"
+        return f"{posixpath.dirname(final)}/.rayferry-{uuid.uuid4().hex[:12]}.tmp"
 
     def place(self, tmp: str, final: str, no_clobber: bool) -> None:
         if no_clobber and self.fs.exists(final):  # best effort: fsspec has no conditional write
@@ -97,7 +103,8 @@ class Fsspec:
     def _meta(self, rel: str, info: dict[str, Any]) -> FileMeta:
         modified = _mtime(info)
         return FileMeta(rel=rel, size=int(info.get("size") or 0), mtime=modified,
-                        changed=modified, type_key=type_key(rel, info.get("ContentType")),
+                        changed=modified, version=_version(info),
+                        type_key=type_key(rel, info.get("ContentType")),
                         special="" if info.get("type") == "file" else str(info.get("type")))
 
     def stat_root(self) -> str:
@@ -128,9 +135,13 @@ class Fsspec:
 
     def head(self, rel: str) -> FileMeta | None:
         try:
-            return self._meta(rel, self.fs.info(self.path(rel)))
+            return self._meta(rel, self._info(self.path(rel)))
         except FileNotFoundError:
             return None
+
+    def _info(self, path: str) -> dict[str, Any]:
+        self.fs.invalidate_cache(posixpath.dirname(path))
+        return self.fs.info(path)
 
     def read(
         self, rel: str, start: int, end: int | None, version: str | None,
@@ -138,6 +149,8 @@ class Fsspec:
         data = self.fs.cat_file(self.path(rel), start=start or None, end=end)
         if end is not None and len(data) != end - start:
             raise SourceChanged(f"{rel}: expected {end - start} bytes, got {len(data)}")
+        if version and _version(self._info(self.path(rel))) != version:
+            raise SourceChanged(rel)  # fsspec cannot pin a read to a version: look afterwards
         return data, {}
 
     def write(
@@ -190,8 +203,26 @@ class Fsspec:
     def rename_from(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
         raise NotImplementedError
 
-    def delete(self, rels: Sequence[str]) -> list[str]:
-        return delete_each(self, rels, lambda rel: self.fs.rm(self.path(rel)))
+    def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        return delete_each(self, old, self._remove)
+
+    def _remove(self, rel: str, version: str | None) -> None:
+        """Delete a file if it is still this version. Where a rename is one step, take it out
+        of reach first and look at what was taken, as on POSIX; elsewhere only look first."""
+        path = self.path(rel)
+        if version is not None:
+            if _version(self._info(path)) != version:
+                raise SourceChanged(rel)
+            if split_uri(self.spec.uri)[0] in _RENAMES:
+                taken = self.tmp(path)
+                self.fs.mv(path, taken)
+                if _version(self._info(taken)) != version:
+                    if self.fs.exists(path):
+                        raise SourceChanged(f"a version of it is now {taken}")
+                    self.fs.mv(taken, path)
+                    raise SourceChanged(rel)
+                path = taken
+        self.fs.rm(path)
 
     def classify(self, exc: BaseException) -> Classified:
         name = type(exc).__name__

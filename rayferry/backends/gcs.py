@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import xml.etree.ElementTree as ET
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 from urllib.parse import quote
 from xml.sax.saxutils import escape
@@ -302,9 +302,10 @@ class GCS:
     def rename_from(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
         raise NotImplementedError("GCS has no rename")
 
-    def delete(self, rels: Sequence[str]) -> list[str]:
-        return delete_each(self, rels,
-                           lambda rel: self.bucket.delete_blob(self.key(rel), retry=NO_RETRY))
+    def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        return delete_each(self, old, lambda rel, version: self.bucket.delete_blob(
+            self.key(rel), if_generation_match=int(version) if version else None,
+            retry=NO_RETRY))
 
     def classify(self, exc: BaseException) -> Classified:
         if isinstance(exc, GCSHTTPError):

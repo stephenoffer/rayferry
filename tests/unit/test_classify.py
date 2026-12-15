@@ -13,7 +13,13 @@ from botocore.exceptions import (
 from google.api_core import exceptions as gexc
 
 from rayferry.backends.azure import Azure
-from rayferry.backends.base import SourceChanged, classify_os, delete_each, http_class
+from rayferry.backends.base import (
+    CHANGED,
+    SourceChanged,
+    classify_os,
+    delete_each,
+    http_class,
+)
 from rayferry.backends.fsspec_ import Fsspec
 from rayferry.backends.gcs import GCS
 from rayferry.backends.posixfs import Posix
@@ -124,13 +130,13 @@ def test_deletes_raise_what_is_worth_retrying() -> None:
     errors = {"gone": gexc.NotFound("x"), "denied": gexc.Forbidden("x"),
               "busy": gexc.TooManyRequests("x")}
 
-    def one(rel: str) -> None:
+    def one(rel: str, version: str | None) -> None:
         if rel in errors:
             raise errors[rel]
 
-    assert delete_each(gcs, ["a", "gone", "denied", "b"], one) == ["denied"]
+    assert list(delete_each(gcs, dict.fromkeys(["a", "gone", "denied", "b"]), one)) == ["denied"]
     with pytest.raises(gexc.TooManyRequests):
-        delete_each(gcs, ["a", "busy"], one)
+        delete_each(gcs, dict.fromkeys(["a", "busy"]), one)
 
 
 def test_a_delete_that_cannot_succeed_fails_only_its_path() -> None:
@@ -142,14 +148,16 @@ def test_a_delete_that_cannot_succeed_fails_only_its_path() -> None:
         "slow": TimeoutError(),
     }
 
-    def one(rel: str) -> None:
+    def one(rel: str, version: str | None) -> None:
         if rel in errors:
             raise errors[rel]
 
-    names = ["a", "gone", "denied", "held", "leased", "read-only", "b"]
-    assert delete_each(posix, names, one) == ["denied", "held", "leased", "read-only"]
+    kept = delete_each(posix, dict.fromkeys(
+        ["a", "gone", "denied", "held", "leased", "read-only", "b"]), one)
+    assert list(kept) == ["denied", "held", "leased", "read-only"]
+    assert kept["leased"].startswith(CHANGED) and "PermissionError" in kept["denied"]
     with pytest.raises(TimeoutError):
-        delete_each(posix, ["a", "slow"], one)
+        delete_each(posix, dict.fromkeys(["a", "slow"]), one)
 
 
 def test_s3_looks_credentials_up_patiently(monkeypatch: pytest.MonkeyPatch) -> None:

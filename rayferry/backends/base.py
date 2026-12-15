@@ -18,6 +18,10 @@ GiB = 1 << 30
 TiB = 1 << 40
 
 
+CHANGED = "kept: it has changed since it was read"
+UNVERSIONED = "kept: the store gives nothing to tell whether it has changed since it was read"
+
+
 class SourceChanged(Exception):
     """The source no longer matches the version the copy was pinned to."""
 
@@ -116,9 +120,10 @@ class Backend(Protocol):
 
     def rename_from(self, src: Backend, rel: str, meta: FileMeta, no_clobber: bool) -> None: ...
 
-    def delete(self, rels: Sequence[str]) -> list[str]:
-        """Delete paths. Raise what is worth retrying (deleting again is harmless); return
-        the paths that cannot be deleted. Missing paths count as deleted."""
+    def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        """Delete each path if it is still the version given (None: whatever it is now). Raise
+        what is worth retrying (deleting again is harmless); return the paths that were kept,
+        with why. Missing paths count as deleted."""
         ...
 
     def classify(self, exc: BaseException) -> Classified: ...
@@ -221,19 +226,22 @@ def classify_os(exc: BaseException) -> Classified:
     return Classified(Kind.PERMANENT)
 
 
-def delete_each(b: Backend, rels: Sequence[str], one: Callable[[str], object]) -> list[str]:
+def delete_each(b: Backend, old: Mapping[str, str | None],
+                one: Callable[[str, str | None], object]) -> dict[str, str]:
     """Backend.delete for stores that delete one path per request."""
-    failed = []
-    for rel in rels:
+    kept = {}
+    for rel, version in old.items():
         try:
-            one(rel)
+            one(rel, version)
         except Exception as exc:
             c = b.classify(exc)
             if c.retryable:
                 raise
-            if c.kind is not Kind.NOT_FOUND:
-                failed.append(rel)
-    return failed
+            if c.kind is Kind.PRECONDITION:
+                kept[rel] = f"{CHANGED}{f': {exc}' if str(exc) != rel else ''}"[:300]
+            elif c.kind is not Kind.NOT_FOUND:
+                kept[rel] = f"{type(exc).__name__}: {exc}"[:300]
+    return kept
 
 
 def http_class(status: int, retry_after: float | None = None) -> Classified:

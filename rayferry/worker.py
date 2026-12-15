@@ -213,8 +213,9 @@ HANDLERS: dict[OpKind, Callable[[int, Op, FileMeta, Ctx], OpResult]] = {
 def _execute(i: int, op: Op, x: Ctx, bucket: TokenBucket) -> OpResult:
     bucket.take()
     if op.kind is OpKind.DELETE:
-        failed = x.meter.timed(x.src, "m", "", 0, x.src.delete, op.rels)
-        return OpResult(i, Outcome.DONE, failed_rels=tuple(failed))
+        kept = x.meter.timed(x.src, "m", "", 0, x.src.delete,
+                             {f.rel: f.version for f in op.spent})
+        return OpResult(i, Outcome.DONE, kept=tuple(kept.items()))
     assert op.file is not None
     return HANDLERS[op.kind](i, op, op.file, x)
 
