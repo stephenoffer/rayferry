@@ -39,6 +39,7 @@ class Caps:
     key_limit: int  # bytes per key (object stores) or per path (POSIX)
     delete_batch: int
     copy_part: bool = False  # server-side ranged copy into a multipart part
+    dirs: bool = False  # names are paths through real directories, where ".." means something
 
 
 class Writer(Protocol):
@@ -162,6 +163,19 @@ def split_uri(uri: str) -> tuple[str, str, str]:
 
 def join(prefix: str, rel: str) -> str:
     return f"{prefix}/{rel}" if prefix and rel else prefix or rel
+
+
+def unsafe(rel: str) -> bool:
+    """Whether a name would not stay one path under its root in a real directory tree: object
+    stores allow keys such as "a//b", "../x" and "/etc/x"."""
+    return "\0" in rel or not {"", ".", ".."}.isdisjoint(rel.removesuffix("/").split("/"))
+
+
+def checked(rel: str) -> str:
+    """rel, for joining to a directory; the scan has already reported the unsafe ones."""
+    if unsafe(rel):
+        raise ValueError(f"not a path under the root: {rel!r}")
+    return rel
 
 
 def b64crc(crc: int) -> str:

@@ -1,10 +1,14 @@
 import itertools
 import random
+from pathlib import Path
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from rayferry.meta import FileMeta
+from rayferry.backends.fsspec_ import Fsspec
+from rayferry.backends.posixfs import Posix
+from rayferry.meta import FileMeta, Spec
 from rayferry.scan import (
     LIMITS,
     ScanConfig,
@@ -106,6 +110,25 @@ def test_posix_destination_conflicts_and_markers() -> None:
                         "n" * 300: "name-too-long"}
     assert {f.rel for f in out.small} == {"a/b", "X"}
     assert "dir" in out.parents
+
+
+@pytest.mark.parametrize("rel", ["/etc/cron.d/x", "../x", "a/../../x", "a//b", "./a", "a/.",
+                                 "..", "/", "../../etc/", "a\0b"])
+def test_a_name_that_leaves_the_destination_is_reported(rel: str, tmp_path: Path) -> None:
+    """The S3 key "train//etc/cron.d/x" copied to a directory was written to /etc/cron.d/x."""
+    cfg = ScanConfig("always", 0, dst_posix=True, dst_dirs=True, max_key=4095)
+    out = _Collector()
+    out.decide([meta(rel), meta("a/b..c/.d")], [], cfg)
+    assert out.info.special == [(rel, "unsafe-name")]
+    assert out.parents == {"a/b..c"}  # no directory is made for the bad name
+    for backend in (Posix(Spec(str(tmp_path / "root"))), Fsspec(Spec("memory://root"))):
+        with pytest.raises(ValueError, match="not a path under the root"):
+            backend.path(rel)
+        with pytest.raises(ValueError, match="not a path under the root"):
+            backend.mkdir(rel)
+    object_store = _Collector()
+    object_store.decide([meta(rel)], [], ScanConfig("always", 0))
+    assert [f.rel for f in object_store.small] == [rel]  # an ordinary key there
 
 
 def test_filters_and_own_files() -> None:

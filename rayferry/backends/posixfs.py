@@ -19,6 +19,7 @@ from rayferry.backends.base import (
     SourceChanged,
     Writer,
     check_options,
+    checked,
     classify_os,
     delete_each,
     join,
@@ -161,12 +162,12 @@ class Posix:
         self.caps = Caps(
             multipart=True, min_part=1, max_part=1 << 62, max_parts=1 << 31, max_object=1 << 62,
             seekable=False, conditional=True, native_crc=False, key_limit=4095,
-            delete_batch=1000, copy_part=True,
+            delete_batch=1000, copy_part=True, dirs=True,
         )
         self._dirs: set[str] = set()
 
     def path(self, rel: str) -> str:
-        return os.path.join(self.root, rel) if rel else self.root
+        return os.path.join(self.root, checked(rel)) if rel else self.root
 
     def _meta(self, rel: str, st: os.stat_result) -> FileMeta:
         special = ""

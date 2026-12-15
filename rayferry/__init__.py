@@ -130,7 +130,8 @@ def transfer(
     key_prefix = roots.dst if dst_posix else roots.dst.split("://", 1)[1].partition("/")[2]
     cfg = ScanConfig(
         overwrite=overwrite, run_start=state.start, skip_prefix=roots.skip, single=roots.single,
-        mkdirs=dst_posix, dst_posix=dst_posix, max_key=target.caps.key_limit,
+        mkdirs=dst_posix, dst_posix=dst_posix, dst_dirs=target.caps.dirs,
+        max_key=target.caps.key_limit,
         dst_prefix_bytes=len(key_prefix.encode()) + 1, max_object=target.caps.max_object, **filters)
     if roots.single and source.caps.seekable:  # list just the keys around that name
         work = [Work(lo=roots.single[:-1], hi=roots.single, ranged=True, budget=SCAN_BUDGET)]

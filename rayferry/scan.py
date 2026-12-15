@@ -18,7 +18,7 @@ import pyarrow as pa
 import ray
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import Backend
+from rayferry.backends.base import Backend, unsafe
 from rayferry.meta import FileMeta, Spec
 from rayferry.pack import LIMITS, queue_of
 
@@ -46,6 +46,7 @@ class ScanConfig:
     mkdirs: bool = False
     case_insensitive: bool = False
     dst_posix: bool = False
+    dst_dirs: bool = False  # the destination's names are paths through directories
     max_key: int = 1024
     dst_prefix_bytes: int = 0
     max_object: int = 1 << 62
@@ -183,6 +184,8 @@ def _fits(f: FileMeta, cfg: ScanConfig) -> bool:
 def _problem(f: FileMeta, cfg: ScanConfig, dirs: set[str]) -> str:
     if f.special:
         return f.special
+    if cfg.dst_dirs and unsafe(f.rel):
+        return "unsafe-name"
     if f.size > cfg.max_object:
         return "too-large"
     if cfg.dst_prefix_bytes + len(f.rel.encode()) > cfg.max_key or (
@@ -217,7 +220,7 @@ class _Collector:
         for f in sorted(src, key=lambda m: m.rel):
             if not _wanted(f.rel, cfg):
                 continue
-            if cfg.dst_posix and f.rel.endswith("/"):  # a directory marker key
+            if cfg.dst_posix and f.rel.endswith("/") and not unsafe(f.rel):  # a directory marker
                 self.parents.add(f.rel.rstrip("/"))
                 continue
             if not _fits(f, cfg):

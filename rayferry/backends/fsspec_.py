@@ -14,6 +14,7 @@ from rayferry.backends.base import (
     Attrs,
     Caps,
     SourceChanged,
+    checked,
     classify_os,
     delete_each,
     secret,
@@ -77,10 +78,11 @@ class Fsspec:
         self.caps = Caps(
             multipart=False, min_part=1, max_part=1 << 62, max_parts=1, max_object=1 << 62,
             seekable=False, conditional=False, native_crc=False, key_limit=4095, delete_batch=1000,
+            dirs=True,
         )
 
     def path(self, rel: str) -> str:
-        return f"{self.root}/{rel}" if rel else self.root
+        return f"{self.root}/{checked(rel)}" if rel else self.root
 
     def tmp(self, final: str) -> str:
         head, tail = posixpath.split(final)
