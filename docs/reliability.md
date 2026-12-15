@@ -7,6 +7,11 @@ This works because a file only appears under its final name once it is complete.
 temporary file that is renamed at the end, and object stores get an upload that is completed at the
 end.
 
+With other values for `--overwrite` or `--verify`, or `move` instead of `copy`, the command starts a
+new run, and files the first one copied are judged like any others. Open uploads are continued either
+way if they still fit: the source hasn't changed, and the destination's options are the same. Those
+of files your filters now leave out wait for a run that includes them.
+
 ## What happens when
 
 | Event | Response |
@@ -45,6 +50,14 @@ and 100 GB of parts already uploaded, and sent neither again. We have run this o
 `move` deletes a source file only after its copy has been written. With `--verify checksum` the copy
 must pass its check first. If the source can't be deleted, because of permissions or a hold, that
 file is reported and the rest of the move goes on.
+
+If a source file was replaced after it was copied, the new one is kept and reported.
+[How each store makes sure](stores.md#deleting). Rerun the move to copy it too.
+
+A move that stops between a copy and its delete finishes the delete when you rerun it, after checking
+that the copy is still there. If Rayferry itself is killed, the deletes it had yet to record, at most
+the last five seconds' worth, are not finished: those source files stay, and the rerun leaves them
+because both sides are the same.
 
 For a link to a file, the file's content is copied and only the link is deleted. A link to another
 file inside the source is reported and left where it is, because that file is moving too.
