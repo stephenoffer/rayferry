@@ -106,7 +106,7 @@ again.
 | File | Contents |
 |---|---|
 | `summary.json` | The last run's summary |
-| `failures.parquet` | Every path that failed or was skipped, with the reason. Written only when there is something to list. |
+| `failures.parquet` | Every path with a problem, and why: not copied (failed, vanished, kept changing, or not a regular file), or copied but not deleted as `move` or `sync` should. Only present when there is something to list. |
 | `uploads.json` | Open multipart uploads and the parts that have arrived, for resume |
 | `profile.json` | Speeds learned so far, loaded at the next run |
 | `timeline.parquet` | One row per node per second: what it used and what it was estimated to handle |

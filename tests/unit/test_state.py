@@ -27,3 +27,14 @@ def test_the_summary_shows_how_long_units_took_against_their_prediction(tmp_path
     ledger.unit_done("parts", predicted=5.0, task=6.5, wall=7.5)
     assert ledger.summary(10.0)["units"] == {
         "parts": {"n": 2, "predicted_s": 10, "task_s": 12, "wall_s": 14}}
+
+
+def test_a_run_without_failures_removes_an_earlier_runs_list(tmp_path: Path) -> None:
+    """Rerunning a failed command in the same state directory and succeeding left the old
+    failures.parquet behind, which then looked current."""
+    state = State(str(tmp_path / "state"), "s3://a", "s3://b", {})
+    state.write_table("failures.parquet", [{"rel": "x", "outcome": "failed"}])
+    assert (tmp_path / "state" / "failures.parquet").exists()
+    state.write_table("failures.parquet", [])
+    assert not (tmp_path / "state" / "failures.parquet").exists()
+    state.write_table("failures.parquet", [])  # and none to remove is fine

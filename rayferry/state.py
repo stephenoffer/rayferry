@@ -68,11 +68,18 @@ class State:
         self.fs.move(tmp, self._path(name))
 
     def write_table(self, name: str, rows: list[dict[str, Any]]) -> None:
-        if rows:  # every column any row has: from_pylist would take only the first row's
-            keys = dict.fromkeys(k for row in rows for k in row)
-            table = pa.Table.from_pydict({k: [row.get(k) for row in rows] for k in keys})
-            with self.fs.open_output_stream(self._path(name)) as f:
-                pq.write_table(table, f)
+        """Write rows, or remove the table when there are none: a rerun that fixed an earlier
+        run's failures must not leave that run's list looking current."""
+        path = self._path(name)
+        if not rows:
+            if self.fs.get_file_info(path).type != pafs.FileType.NotFound:
+                self.fs.delete_file(path)
+            return
+        # every column any row has: from_pylist would take only the first row's
+        keys = dict.fromkeys(k for row in rows for k in row)
+        table = pa.Table.from_pydict({k: [row.get(k) for row in rows] for k in keys})
+        with self.fs.open_output_stream(path) as f:
+            pq.write_table(table, f)
 
     def upload_opened(self, rel: str, upload_id: str, size: int, version: str | None,
                       attrs: tuple[tuple[str, str], ...]) -> None:
