@@ -7,7 +7,7 @@ import errno
 import os
 import stat
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 import google_crc32c
 import psutil
@@ -246,8 +246,10 @@ class Posix:
         """A name beside final, not made from its name, which may be as long as names can be."""
         return os.path.join(os.path.dirname(final), f".rayferry-{tag}.tmp")
 
-    def _publish(self, path: str, final: str, no_clobber: bool) -> None:
-        """Give a finished file its final name, in one step."""
+    def _publish(self, path: str, final: str, no_clobber: bool,
+                 unlink: Callable[[], None] | None = None) -> None:
+        """Give a finished file its final name, in one step. unlink: how to remove its old
+        name, if someone else may have put another file there."""
         if not no_clobber:
             os.replace(path, final)
             return
@@ -260,7 +262,7 @@ class Posix:
                 raise FileExistsError(final) from exc
             os.replace(path, final)
         else:
-            os.unlink(path)
+            unlink() if unlink else os.unlink(path)
 
     def _place(self, tmp: str, final: str, meta: FileMeta, no_clobber: bool) -> None:
         """Give the finished temp file its mode and mtime, then move it into place."""
@@ -407,6 +409,8 @@ class Posix:
                 os.fsync(dfd)
             finally:
                 os.close(dfd)
+            if version and _version(os.fstat(sfd)) != version:
+                raise SourceChanged(rel)
         finally:
             os.close(sfd)
         return str(number)
@@ -416,11 +420,13 @@ class Posix:
         source, final = src.path(rel), self.path(rel)
         if meta.version and _version(os.lstat(source)) != meta.version:
             raise SourceChanged(rel)  # or is a link now, which must not be what moves
-        if no_clobber:
-            os.link(source, final)
-            os.unlink(source)
-        else:
-            os.rename(source, final)
+        try:
+            self._publish(source, final, no_clobber, lambda: src._unlink(rel, meta.version))
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            self.copy(src, rel, meta, no_clobber)  # a directory below is a mount of its own
+            src._unlink(rel, meta.version)
         self._dirs.update((os.path.dirname(final), os.path.dirname(source)))
 
     def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:

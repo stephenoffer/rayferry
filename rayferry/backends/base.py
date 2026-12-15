@@ -226,6 +226,15 @@ def classify_os(exc: BaseException) -> Classified:
     return Classified(Kind.PERMANENT)
 
 
+def confirm_version(src: Backend, rel: str, version: str | None) -> None:
+    """After a copy that the store could not be held to one version for: if the source still
+    is that version, it was throughout."""
+    if version:
+        now = src.head(rel)
+        if now is None or now.version != version:
+            raise SourceChanged(rel)
+
+
 def delete_each(b: Backend, old: Mapping[str, str | None],
                 one: Callable[[str, str | None], object]) -> dict[str, str]:
     """Backend.delete for stores that delete one path per request."""

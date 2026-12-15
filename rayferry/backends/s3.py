@@ -35,6 +35,7 @@ from rayferry.backends.base import (
     b64crc,
     check_options,
     classify_os,
+    confirm_version,
     flag,
     http_class,
     join,
@@ -373,6 +374,8 @@ class S3:
             Bucket=self.bucket, Key=self.key(rel), UploadId=upload_id, PartNumber=number,
             CopySourceRange=f"bytes={start}-{end - 1}", **self._source(src, rel, version),
             **self.read_kw, **self.sse_c)
+        if not self.aws:
+            confirm_version(src, rel, version)  # compatible stores may ignore the condition
         return resp["CopyPartResult"]["ETag"]
 
     def rename_from(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:

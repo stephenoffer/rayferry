@@ -41,6 +41,7 @@ from rayferry.backends.base import (
     Writer,
     check_options,
     classify_os,
+    confirm_version,
     delete_each,
     http_class,
     join,
@@ -310,6 +311,7 @@ class Azure:
         block = _block_id(upload_id, number)
         self._client(rel).stage_block_from_url(block, url, source_offset=start,
                                                source_length=end - start, **auth)
+        confirm_version(src, rel, version)  # the SDK takes no condition on the source here
         return block
 
     def rename_from(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:

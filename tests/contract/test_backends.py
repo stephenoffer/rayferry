@@ -234,6 +234,21 @@ def name_of(store: Backend) -> str:
     return {"file": "posix", "s3": "s3", "gs": "gcs", "az": "azure"}.get(scheme, "sftp")
 
 
+@every("copy")
+def test_a_part_is_copied_from_the_version_asked_for(store: Backend, tmp_path: Path) -> None:
+    if not store.caps.copy_part or "multipart" not in CAPS[name_of(store)]:
+        pytest.skip("copies whole files only")
+    other = open_backend(spec_for(name_of(store), tmp_path, uuid.uuid4().hex[:12]))
+    other.mkdir("")
+    old = put(store, "c", os.urandom(6 * MiB))
+    put(store, "c", os.urandom(6 * MiB))
+    upload = other.mpu_start("c", {}, old, False)
+    with pytest.raises(Exception) as err:
+        other.copy_part(store, "c", upload, 1, 0, 6 * MiB, old.version)
+    assert store.classify(err.value).kind is Kind.PRECONDITION
+    other.mpu_abort("c", upload)
+
+
 @every("seekable")
 def test_ranged_listing(store: Backend) -> None:
     for i in range(10):
