@@ -44,6 +44,11 @@ def ladder(x: float, cpu: float) -> float:
     return min(next((level for level in LADDER if level >= x - 1e-9), cpu), cpu)
 
 
+def rung(x: float) -> float:
+    """The largest of those values within x."""
+    return max((level for level in LADDER if level <= x + 1e-9), default=x)
+
+
 def mem_round(n: int) -> int:
     return 1 << max((max(n, 1) - 1).bit_length(), 26)
 

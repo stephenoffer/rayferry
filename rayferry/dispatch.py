@@ -48,6 +48,7 @@ from rayferry.pack import (
     meta_candidate,
     num_cpus,
     range_candidate,
+    rung,
     take_files,
     take_meta,
     take_parts,
@@ -177,15 +178,28 @@ class Dispatcher:
                 -s for s, _, _ in self.plan.waiting)
         return q.bytes[cand.queue] + q.count[cand.queue] * 256 * 1024
 
+    def _left(self) -> float:
+        """CPUs of --max-cpus, in the whole cluster, that no unit or listing holds."""
+        return (self.max_cpus or math.inf) - len(self.listing.running) - sum(
+            n.held for n in self.nodes.values())
+
+    def _num_cpus(self, cand: Candidate, node: cluster.Node) -> float:
+        """The unit's share of the node, but no more than we may ever hold there."""
+        nc = 1.0 if "adapt" in ABLATE else num_cpus(cand, node.cpu, node.caps())
+        most = min(node.limit, self.max_cpus or math.inf)
+        return nc if nc <= most + 1e-9 else rung(most)
+
     def _choose(self, node: cluster.Node, now: float) -> tuple[Candidate, float] | None:
         node_caps = node.caps()
         caps = {**node_caps, **{k: r.cap for k, r in self.ep_res.items()}}
         used = {**node.demand, **self.ep_used}
-        scored = []
+        scored, left = [], self._left() + 1e-9
         for cand in self._candidates(node):
-            nc = 1.0 if "adapt" in ABLATE else num_cpus(cand, node.cpu, node_caps)
-            if node.running and node.held + nc > node.limit + 1e-9:
+            nc = self._num_cpus(cand, node)
+            if node.held + nc > node.limit + 1e-9:
                 node.blocked.add(tightest(cand, node_caps)[1])  # what set its num_cpus
+                continue
+            if nc > left:
                 continue
             if node.running and node.mem_held + cand.memory > node.ray_mem:
                 continue
@@ -232,7 +246,9 @@ class Dispatcher:
 
     def _send(self, node: cluster.Node, cand: Candidate, now: float) -> None:
         cand = self._take(cand, node)
-        nc = 1.0 if "adapt" in ABLATE else num_cpus(cand, node.cpu, node.caps())
+        # What was taken can need more than what was chosen, as queues mix sizes.
+        nc, room = self._num_cpus(cand, node), min(node.limit - node.held, self._left())
+        nc = nc if nc <= room + 1e-9 else rung(room)
         memory = int(min(cand.memory, node.ray_mem / 2)) if node.ray_mem else cand.memory
         rate = max((v for k, v in cand.demand.items() if k.endswith("|ops")), default=0.0)
         self.uid += 1
@@ -297,7 +313,9 @@ class Dispatcher:
                 continue
             busy = set(map(id, flight.refs.values()))
             spare = [n for n in self.nodes.values() if n.alive and id(n) not in busy
-                     and n.running < n.cpu and n.held + flight.unit.num_cpus <= n.limit]
+                     and n.running < n.cpu and n.held + flight.unit.num_cpus <= n.limit
+                     and n.mem_held + flight.unit.memory <= n.ray_mem
+                     and flight.unit.num_cpus <= self._left()]
             if spare:
                 flight.twinned = True
                 self._launch(flight, min(spare, key=lambda n: n.held / n.limit))
@@ -433,11 +451,12 @@ class Dispatcher:
             len(self.flights), nodes, endpoints)
 
     def _share(self) -> None:
-        """Leave room for other work on the cluster: CPUs held by anyone else are not ours."""
+        """Leave room for other work on the cluster: CPUs held by anyone else are not ours.
+        And spread --max-cpus over the nodes: each has a network card to use."""
         total = ray.cluster_resources().get("CPU", 0.0)
         free = ray.available_resources().get("CPU", 0.0)
         alive = [n for n in self.nodes.values() if n.alive]
-        others = max(0.0, total - free - sum(n.held for n in alive))
+        others = max(0.0, total - free - sum(n.held for n in alive) - len(self.listing.running))
         ours = min(1 - others / total, (self.max_cpus or total) / total) if total else 1.0
         for n in alive:
             n.limit = max(n.cpu * ours, min(1.0, n.cpu))
@@ -496,7 +515,7 @@ class Dispatcher:
                 last_tick = now
                 self._tick(now)
                 self._speculate(now)
-            self.listing.step([n for n in self.nodes.values() if n.alive])
+            self.listing.step([n for n in self.nodes.values() if n.alive], self._left())
             if not self.stopping and not self.cfg.dry_run:
                 self._fill(now)
             if not self.nodes and not self.stopping:

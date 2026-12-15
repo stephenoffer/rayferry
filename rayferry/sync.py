@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import errno
 import logging
+import math
 import os
 import stat
 import unicodedata
@@ -101,7 +102,7 @@ def _everywhere(disp: Any, task: Any, todo: list[Any], args: tuple[Any, ...],
             nodes = [n for n in disp.nodes.values() if n.alive]
             if not nodes:
                 raise RootLost("no usable nodes are left")
-            while todo and len(running) < 2 * len(nodes):
+            while todo and len(running) < min(2 * len(nodes), disp.max_cpus or math.inf):
                 item, node, turn = todo.pop(), nodes[turn % len(nodes)], turn + 1
                 refs = task.options(max_retries=0, scheduling_strategy=(
                     NodeAffinitySchedulingStrategy(node.id, soft=False))).remote(*args, item)

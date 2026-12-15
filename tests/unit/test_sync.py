@@ -222,6 +222,7 @@ def mirrored(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answers: dict[str,
 
     store = SimpleNamespace(spec=None, caps=SimpleNamespace(seekable=False))
     sync.mirror(SimpleNamespace(ledger=ledger, nodes=nodes, lost=lost, src=store, dst=store,
+                                max_cpus=None,
                                 cfg=CFG, plan=SimpleNamespace(empty=lambda: True)), None)
     return ray, ledger
 

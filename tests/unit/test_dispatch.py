@@ -132,6 +132,8 @@ def learner() -> tuple[Any, Node]:
     d = cast(Any, object.__new__(Dispatcher))
     d.model, d.ep_sig, d.throttled, d.cut_at = Model(), {}, set(), {}
     d.route = SimpleNamespace(dst_ep="s3://dst")
+    d.nodes, d.max_cpus = {}, None
+    d.listing = SimpleNamespace(running={})
     return d, Node(id="n", cpu=8, ray_mem=1e9, probe=None, res={}, limit=8)
 
 
@@ -154,7 +156,7 @@ def flying(monkeypatch: pytest.MonkeyPatch, rename: bool = False, no_clobber: bo
     d.nodes = {n.id: n for n in nodes}
     d.route, d.plan = SimpleNamespace(rename=rename), SimpleNamespace(failed=[])
     d.plan.unit_failed = lambda ops, why, lost: d.plan.failed.append((ops, lost))
-    d.listing = SimpleNamespace(busy=False)
+    d.listing, d.max_cpus = SimpleNamespace(busy=False, running={}), None
     d.ledger = SimpleNamespace(remaining_fraction=lambda: 0.0)
     unit = SimpleNamespace(predicted=1.0, queue=queue, num_cpus=1.0, memory=1, ops=["op"],
                            no_clobber=no_clobber)

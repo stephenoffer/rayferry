@@ -3,6 +3,7 @@ files they wrote, loaded into the plan as its size queues run low."""
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterable
 from itertools import zip_longest
 from typing import Any
@@ -45,13 +46,15 @@ class Listing:
     def busy(self) -> bool:
         return bool(self.todo or self.running or self.shards)
 
-    def step(self, nodes: list[cluster.Node]) -> None:
-        """Start listings, round robin over `nodes`, and load a shard if the queues run low.
+    def step(self, nodes: list[cluster.Node], cpus: float = math.inf) -> None:
+        """Start listings, round robin over `nodes` and with one of `cpus` each, and load a
+        shard if the queues run low.
 
         Only nodes that passed preflight list: elsewhere a POSIX root may be another directory.
         """
-        while self.todo and nodes and len(self.running) < max(4, 2 * len(nodes)):
+        while self.todo and nodes and cpus >= 1 and len(self.running) < max(4, 2 * len(nodes)):
             work = self.todo.pop()
+            cpus -= 1
             self.turn += 1
             node = nodes[self.turn % len(nodes)]
             refs: Any = scan_task.options(

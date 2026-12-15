@@ -117,7 +117,7 @@ def transfer(
     from rayferry.scan import ScanConfig, Work, scan_task
     from rayferry.state import State, default_dir, hold
 
-    _check(overwrite, verify, move, mirror)
+    _check(overwrite, verify, move, mirror, max_cpus)
     filters = _filters(include, exclude, min_size, max_size, min_age, max_age, files_from)
     src, dst = _normalize(src), _normalize(dst)
     src_opts = tuple(sorted({**(src_options or {}), "symlinks": symlinks}.items()))
@@ -199,13 +199,16 @@ def transfer(
     return summary
 
 
-def _check(overwrite: str, verify: str, move: bool, mirror: bool) -> None:
+def _check(overwrite: str, verify: str, move: bool, mirror: bool,
+           max_cpus: float | None) -> None:
     if overwrite not in ("never", "if-different", "always"):
         raise ValueError(f"overwrite must be never, if-different or always, not {overwrite!r}")
     if verify not in ("size", "checksum"):
         raise ValueError(f"verify must be size or checksum, not {verify!r}")
     if mirror and move:
         raise ValueError("mirror applies to a copy: a move leaves no source to mirror")
+    if max_cpus is not None and max_cpus < 1:
+        raise ValueError(f"max_cpus must be at least 1, not {max_cpus:g}: a listing takes one")
 
 
 def _filters(include: Sequence[str], exclude: Sequence[str], min_size: int,
