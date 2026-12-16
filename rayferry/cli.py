@@ -171,6 +171,8 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
     if not args.quiet:
         print(describe(summary), file=sys.stderr)
     print(json.dumps(summary, indent=1), file=out, flush=True)
+    if args.command == "scan":  # it copies nothing, and a real destination may take every name
+        return 0
     return 0 if summary["status"] == "complete" else 1
 
 
