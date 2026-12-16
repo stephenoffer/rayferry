@@ -267,7 +267,8 @@ class Dispatcher:
             used[k] = used.get(k, 0.0) + sign * v if users[k] > 0 else 0.0
 
     def _fill(self, now: float) -> None:
-        self.plan.open_uploads(max(8, 2 * len(self.nodes)))
+        # Copied inside the store, a node's unit takes up to COPY_THREADS parts: several files.
+        self.plan.open_uploads(max(8, (8 if self.route.copy else 2) * len(self.nodes)))
         idle = not self.listing.busy and not self.flights
         self.plan.flush_deletes(self.src.caps.delete_batch, idle)
         if not self.listing.busy and not self.claimed:

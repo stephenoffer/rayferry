@@ -96,8 +96,11 @@ class Plan:
                 and old.get("made_with", self.state.made_with) == self.state.made_with)
 
     def open_uploads(self, limit: int) -> None:
-        """Start the largest waiting files while fewer than `limit` uploads are open."""
-        while self.waiting and len(self.queues.open) < limit:
+        """Start the largest waiting files while fewer than `limit` uploads have bytes left to
+        send. Those that only wait for their last parts do not count: 16 of them once kept
+        eight nodes idle for half of a copy of 640 files of 17 GB."""
+        ready = sum(large.remaining > 0 for large in self.queues.open.values())
+        for _ in range(min(limit - ready, len(self.waiting))):
             _, rel, f = heapq.heappop(self.waiting)
             self.queues.open[rel] = Large(f)
             self.queues.meta.append(Op(OpKind.START, f))
