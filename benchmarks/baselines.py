@@ -16,8 +16,9 @@
     juicefs-nodes-32, juicefs-nodes-default  with 32 threads a node, and with its own settings
     msc-nodes    NVIDIA's Multi-Storage Client, msc sync on this Ray cluster, as it comes: 8
                  workers of 8 threads, each batch of files staged on local disk
-    msc-nodes-tuned  the same with 64 workers of 2 threads, its Rust client, and batches of 10
-                 files staged in memory, which no file may then exceed
+    msc-nodes-tuned  the same with 32 workers of 4 threads, its Rust client, and batches of 10
+                 files staged in memory, which no file may then exceed. (With more workers on a
+                 node, some are refused credentials by EC2 and their files fail.)
     raydata      Ray Data: its binary-file reader, then map_batches writing each file
     raydata-io   the same, tuned: 0.25 CPU a task for both, as they mostly wait on I/O, and
                  files shuffled, as in listing order the largest share one task
@@ -339,7 +340,7 @@ def run_msc_nodes_tuned(src: str, dst: str) -> dict[str, Any]:
             "base_path": bucket, "region_name": os.environ.get("AWS_REGION", "us-east-1"),
             "rust_client": {}}}} for name, bucket in (("src", sbucket), ("dst", dbucket))}}, f)
     return run_msc_nodes(f"msc://src/{sroot}", f"msc://dst/{droot}", MSC_CONFIG=config,
-                         MSC_NUM_PROCESSES="64", MSC_NUM_THREADS_PER_PROCESS="2",
+                         MSC_NUM_PROCESSES="32", MSC_NUM_THREADS_PER_PROCESS="4",
                          MSC_SYNC_BATCH_SIZE="10", TMPDIR="/dev/shm")
 
 

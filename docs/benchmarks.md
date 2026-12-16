@@ -122,6 +122,9 @@ files after the clock stopped. The Ray Data times do include that count. Tools t
 cluster, except Ray Data, which ran in a separate job on the same machines. Rayferry's one-machine
 time is for its streaming mode, the only one that applies there.
 
+Rayferry's times are for commit `112e36b`, before a fix that makes `sync` safer and adds checks to
+every copy. We are timing the new version.
+
 Rayferry ran without any tuning. We raised the other tools' limits where that helped, and
 [`benchmarks/baselines.py`](../benchmarks/baselines.py) has every setting.
 
