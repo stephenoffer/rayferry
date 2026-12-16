@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import heapq
 import logging
+import math
 import os
 from collections import deque
 from collections.abc import Callable
@@ -13,7 +14,7 @@ from rayferry.backends.base import CHANGED, UNVERSIONED, Backend, GiB
 from rayferry.crc import crc32c_combine
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome
-from rayferry.pack import LIMITS, Large, Queues, Route
+from rayferry.pack import LIMITS, Large, Queues, Route, footprint, part_size
 from rayferry.roots import local_root
 from rayferry.state import State
 
@@ -95,10 +96,17 @@ class Plan:
                 and ends <= f.size and old.get("crc", crcs) == self.verify
                 and old.get("made_with", self.state.made_with) == self.state.made_with)
 
-    def open_uploads(self, limit: int) -> None:
-        """Start the largest waiting files while fewer than `limit` uploads are open."""
+    def open_uploads(self, limit: int, memory: float = math.inf) -> None:
+        """Start the largest waiting files while fewer than `limit` uploads are open. One whose
+        parts would not fit in `memory`, the most any node has, fails."""
         while self.waiting and len(self.queues.open) < limit:
             _, rel, f = heapq.heappop(self.waiting)
+            part = part_size(f.size, 0, 1, self.route.caps)
+            if not self.route.copy and footprint(1, part) > memory:
+                self.ledger.settled(f, "failed", (
+                    f"the destination takes this file only in parts of at least {part / GiB:.1f} "
+                    "GiB, and no node has the memory for one"))
+                continue
             self.queues.open[rel] = Large(f)
             self.queues.meta.append(Op(OpKind.START, f))
 

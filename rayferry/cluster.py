@@ -13,7 +13,7 @@ import ray
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 import rayferry
-from rayferry.backends.base import GiB, MiB
+from rayferry.backends.base import GiB
 from rayferry.control import Breaker, Resource, Signal
 from rayferry.meta import Seen, Spec
 from rayferry.probe import Counters, NodeProbe, Preflight
@@ -155,9 +155,11 @@ class Node:
         self.last = c
 
     def mem_budget(self) -> float:
-        """Buffer bytes one unit may hold."""
-        per_unit = self.res["mem"].cap / (2 * self.cpu)
-        return min(max(per_unit, 64 * MiB), 2 * GiB, max(self.ray_mem / 4, 64 * MiB))
+        """Memory one unit may be sized for."""
+        return min(self.res["mem"].cap / self.cpu, 3 * GiB, self.ray_mem / 4)
+
+    def mem_limit(self) -> float:
+        return min(self.ray_mem, self.res["mem"].cap)
 
 
 def new_node(info: NodeInfo, probe: Any, pf: Preflight) -> Node:
@@ -171,7 +173,8 @@ def new_node(info: NodeInfo, probe: Any, pf: Preflight) -> Node:
         "disk_r": Resource(500e6, floor=1e6),
         "disk_w": Resource(pf.disk_w_bps or 500e6, floor=1e6),
         "cpu": Resource(0.9 * cpu, floor=0.25, ceiling=cpu),
-        "mem": Resource(0.6 * pf.mem_limit, floor=GiB, ceiling=0.9 * pf.mem_limit),
+        "mem": Resource(0.6 * pf.mem_limit, floor=min(GiB, 0.2 * pf.mem_limit),
+                        ceiling=0.9 * pf.mem_limit),
         "proc": Resource(500e6, floor=50e6),
     }
     return Node(info.id, info.cpu, info.memory, probe, res, limit=info.cpu)

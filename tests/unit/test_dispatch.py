@@ -152,7 +152,8 @@ def flying(monkeypatch: pytest.MonkeyPatch, rename: bool = False, no_clobber: bo
            queue: int = 0) -> tuple[Any, list[Any]]:
     """A dispatcher with one late unit on the first of three nodes, and what it launches."""
     d = cast(Any, object.__new__(Dispatcher))
-    nodes = [Node(id=i, cpu=8, ray_mem=1e9, probe=None, res={}, limit=8) for i in "abc"]
+    nodes = [Node(id=i, cpu=8, ray_mem=1e9, probe=None, res={"mem": Resource(1e9)}, limit=8)
+             for i in "abc"]
     d.nodes = {n.id: n for n in nodes}
     d.route, d.plan = SimpleNamespace(rename=rename), SimpleNamespace(failed=[])
     d.plan.unit_failed = lambda ops, why, lost: d.plan.failed.append((ops, lost))

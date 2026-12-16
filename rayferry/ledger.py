@@ -24,7 +24,7 @@ class Ledger:
         self.removed: list[str] = []  # what a sync deleted at the destination, or would
         self.rows: list[dict[str, Any]] = []
         self.rate_window: deque[tuple[float, int]] = deque(maxlen=11)
-        self.units: dict[str, tuple[int, float, float, float]] = {}
+        self.units: dict[str, tuple[int, float, float, float, int]] = {}
 
     def planned(self, f: FileMeta, sign: int = 1) -> None:
         self.planned_files += sign
@@ -40,11 +40,13 @@ class Ledger:
         for rel, why in info.special:
             self.record(rel, "special", why)
 
-    def unit_done(self, queue: str, predicted: float, task: float, wall: float) -> None:
+    def unit_done(self, queue: str, predicted: float, task: float, wall: float,
+                  peak: int = 0) -> None:
         """Per queue: units, and seconds they were predicted to take, ran, and held their
-        resources from dispatch to result (Ray's queueing and transfers included)."""
-        n, p, t, w = self.units.get(queue, (0, 0.0, 0.0, 0.0))
-        self.units[queue] = (n + 1, p + predicted, t + task, w + wall)
+        resources from dispatch to result (Ray's queueing and transfers included), and the
+        most memory one used."""
+        n, p, t, w, m = self.units.get(queue, (0, 0.0, 0.0, 0.0, 0))
+        self.units[queue] = (n + 1, p + predicted, t + task, w + wall, max(m, peak))
 
     def moved(self, nbytes: int) -> None:
         self.done_bytes += nbytes
@@ -97,7 +99,8 @@ class Ledger:
                 "files_planned": self.planned_files, "bytes_planned": self.planned_bytes,
                 **self.counts, **extra,
                 "units": {q: {"n": n, "predicted_s": round(p), "task_s": round(t),
-                              "wall_s": round(w)} for q, (n, p, t, w) in self.units.items()},
+                              "wall_s": round(w), "peak_mb": round(m / 1e6)}
+                          for q, (n, p, t, w, m) in self.units.items()},
                 # The rest are in failures.parquet in the state directory.
                 "first_problems": [f"{f['outcome']}: {f['rel']}: {f['detail'][:200]}"
                                    for f in self.failures[:10]],

@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextlib
 import math
 import random
+import resource
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -16,7 +18,7 @@ import google_crc32c
 import ray
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import Backend, MiB
+from rayferry.backends.base import Backend
 from rayferry.meta import (
     Classified,
     FileMeta,
@@ -31,12 +33,12 @@ from rayferry.meta import (
     Unit,
     UnitResult,
 )
+from rayferry.pack import STREAM_CHUNK
 from rayferry.roots import confirm
 
 ATTEMPTS = 8
 BACKOFF_BASE, BACKOFF_CAP = 0.1, 20.0
 RETRY_WINDOW = 600.0  # no new attempt this long after an op first started
-STREAM_CHUNK = 64 * MiB
 T = TypeVar("T")
 
 
@@ -318,10 +320,26 @@ def _run_op(i: int, op: Op, x: Ctx, bucket: TokenBucket, stop: threading.Event) 
     return OpResult(i, Outcome.RETRY, "attempts exhausted")
 
 
+def _peak_memory(reset: bool = False) -> int:
+    """The most memory this process has held, in bytes: since the last reset on Linux, and
+    since it started elsewhere."""
+    try:
+        if reset:
+            with open("/proc/self/clear_refs", "w") as f:
+                f.write("5")
+            return 0
+        with open("/proc/self/status") as f:
+            return next(int(line.split()[1]) for line in f if line.startswith("VmHWM")) * 1024
+    except (OSError, StopIteration):
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return peak if sys.platform == "darwin" else peak * 1024
+
+
 @ray.remote
 def run_unit(unit: Unit) -> UnitResult:
     """Execute a unit. Resources, placement and system retries are set by the dispatcher."""
     started = time.monotonic()
+    _peak_memory(reset=True)
     confirm(unit.src, unit.dst)
     src, dst = open_backend(unit.src), open_backend(unit.dst)
     meter, bucket, stop = Meter(), TokenBucket(unit.ops_rate, unit.threads), threading.Event()
@@ -347,4 +365,5 @@ def run_unit(unit: Unit) -> UnitResult:
         uid=unit.uid, duration=time.monotonic() - started, results=results, stats=meter.stats,
         bytes_read=meter.read, bytes_written=meter.written, requests=meter.requests,
         throttles=meter.throttles, transient=meter.transient, paced=paced,
+        peak=_peak_memory(),
     )

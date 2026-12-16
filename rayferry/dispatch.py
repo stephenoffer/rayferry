@@ -216,7 +216,8 @@ class Dispatcher:
                 continue
             if nc > left:
                 continue
-            if node.running and node.mem_held + cand.memory > node.ray_mem:
+            if node.running and node.mem_held + cand.memory > node.mem_limit():
+                node.blocked.add("mem")
                 continue
             score = alignment(cand, caps, used)
             if score is not None:
@@ -253,7 +254,7 @@ class Dispatcher:
             real.ops = [op]
             return real
         real = take_parts(plan.queues, cand, self._range_kind(), self.route, self.model,
-                          self.route.caps)
+                          node.mem_budget())
         for op in real.ops:
             assert op.file is not None
             self.state.part_started(op.file.rel, op.part, op.start, op.end)
@@ -266,7 +267,7 @@ class Dispatcher:
         # What was taken can need more than what was chosen, as queues mix sizes.
         nc, room = self._num_cpus(cand, node), min(node.limit - node.held, self._left())
         nc = nc if nc <= room + 1e-9 else rung(room)
-        memory = int(min(cand.memory, node.ray_mem / 2)) if node.ray_mem else cand.memory
+        memory = int(min(cand.memory, node.ray_mem)) if node.ray_mem else cand.memory
         rate = max((v for k, v in cand.demand.items() if k.endswith("|ops")), default=0.0)
         self.uid += 1
         unit = Unit(self.uid, cand.queue, cand.ops, cand.threads, self.src.spec, self.dst.spec,
@@ -300,7 +301,8 @@ class Dispatcher:
             used[k] = used.get(k, 0.0) + sign * v if users[k] > 0 else 0.0
 
     def _fill(self, now: float) -> None:
-        self.plan.open_uploads(max(8, 2 * len(self.nodes)))
+        self.plan.open_uploads(max(8, 2 * len(self.nodes)), max(
+            (n.ray_mem for n in self.nodes.values() if n.alive), default=math.inf))
         idle = not self.listing.busy and not self.flights
         self.plan.flush_deletes(self.src.caps.delete_batch, idle)
         if not self.listing.busy and not self.claimed:
@@ -331,7 +333,7 @@ class Dispatcher:
             busy = set(map(id, flight.refs.values()))
             spare = [n for n in self.nodes.values() if n.alive and id(n) not in busy
                      and n.running < n.cpu and n.held + flight.unit.num_cpus <= n.limit
-                     and n.mem_held + flight.unit.memory <= n.ray_mem
+                     and n.mem_held + flight.unit.memory <= n.mem_limit()
                      and flight.unit.num_cpus <= self._left()]
             if spare:
                 flight.twinned = True
@@ -347,7 +349,9 @@ class Dispatcher:
             result: UnitResult = ray.get(ref)
         except RayError as exc:  # a twin that we cancelled, too: its flight is done
             oom = isinstance(exc, OutOfMemoryError)
-            node.oom |= oom
+            if oom and not node.oom:  # at once, as more units go out before the next tick
+                mem = node.res["mem"]
+                mem.cap, node.oom = max(mem.cap * 0.7, mem.floor), True
             lost = self.lost(node, exc) or oom
             if not flight.done and not flight.refs:  # no twin left to finish it
                 flight.done = True
@@ -358,7 +362,7 @@ class Dispatcher:
             return
         flight.done = True
         self.ledger.unit_done(QUEUE_NAMES[flight.unit.queue], flight.unit.predicted,
-                              result.duration, time.monotonic() - flight.sent)
+                              result.duration, time.monotonic() - flight.sent, result.peak)
         self.model.unit_done(flight.unit.queue, flight.unit.predicted / (
             flight.scale * flight.cand.slowed), result.duration - result.paced)
         for other in flight.refs:
@@ -416,12 +420,10 @@ class Dispatcher:
                 step(f"node {node.id[:8]} {dim}", r, admitted, node.sig,
                       hard=retrans if dim in ("rx", "tx") else None, blocked=dim in node.blocked,
                       measured=node.rates.get(dim, 0.0), units=node.users.get(dim, 0))
-            node.blocked.clear()
             mem = node.res["mem"]
-            if node.oom:
-                mem.cap = max(mem.cap * 0.7, mem.floor)
-            elif node.mem_held >= 0.85 * mem.cap:
+            if not node.oom and ("mem" in node.blocked or node.mem_held >= 0.85 * mem.cap):
                 mem.cap = min(mem.cap * 1.05, mem.ceiling)
+            node.blocked.clear()
             step(f"node {node.id[:8]} proc", node.res["proc"], node.peak_unit, node.sig,
                   units=2)  # one unit's threads can reach a process's ceiling on their own
             node.oom, node.peak_unit = False, 0.0

@@ -4,19 +4,21 @@ on made-up nodes, with launches recorded instead of sent to Ray."""
 import itertools
 import math
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from ray.exceptions import OutOfMemoryError
 
 from rayferry import cluster, transfer
 from rayferry.backends.base import Caps, GiB, MiB, TiB
 from rayferry.cluster import Node, NodeInfo, new_node
 from rayferry.dispatch import Dispatcher, Flight
-from rayferry.meta import FileMeta, Spec
+from rayferry.meta import FileMeta, OpResult, Outcome, Spec
 from rayferry.model import Model
-from rayferry.pack import Route
+from rayferry.pack import RANGE, STREAM_CHUNK, Route, memory_for, threads_in
 from rayferry.probe import Preflight
 from rayferry.scan import ScanConfig, Work
 from rayferry.state import State
@@ -49,6 +51,8 @@ def sim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Sim:
             sent.append(flight)
 
         monkeypatch.setattr(d, "_launch", launch)
+        monkeypatch.setattr(d, "_read_counters", lambda: None)
+        monkeypatch.setattr(d, "_discover", lambda: None)
         monkeypatch.setattr(cluster.ray, "cluster_resources", lambda: {"CPU": nodes * cpu})
         monkeypatch.setattr(cluster.ray, "available_resources", lambda: {
             "CPU": nodes * cpu - sum(n.held for n in d.nodes.values()) - len(d.listing.running)})
@@ -158,3 +162,99 @@ def test_copies_inside_a_store_are_not_paced(sim: Sim) -> None:
     d.plan.add(small(100, 10 * MiB))
     d._fill(1.0)
     assert sent and all(math.isinf(f.unit.bytes_rate) for f in sent)
+
+
+# Peak memory of one unit in a fresh worker on Linux and macOS: MiB a thread, threads, MiB used.
+MEASURED = [(0.01, 16, 149), (8, 1, 169), (8, 4, 219), (8, 16, 475), (64, 1, 327), (64, 4, 853),
+            (64, 16, 1894)]
+
+
+@pytest.mark.parametrize(("size", "threads", "peak"), MEASURED)
+def test_a_unit_reserves_what_one_was_seen_to_use(size: float, threads: int, peak: int) -> None:
+    """16 threads of 64 MiB reserved 1.1 GiB and used 1.9: a worker takes 140 MiB before any
+    data, not 64, and a transfer holds its bytes more than once."""
+    reserved = memory_for(threads, int(size * MiB))
+    assert peak * MiB <= reserved <= 4 * peak * MiB
+    if size > 1:  # and a budget of that much gives those threads
+        assert threads_in(reserved, int(size * MiB)) >= threads
+
+
+def test_a_stream_is_costed_by_the_chunk_it_holds(sim: Sim) -> None:
+    """A 1 TB file to a store without multipart uploads reserved half the node's memory for
+    one 64 MiB chunk, and counted as one request."""
+    d, sent = sim(caps=replace(S3, multipart=False))
+    d.plan.add([FileMeta("big", 10**12, version="v")])
+    d._fill(1.0)
+    [flight] = sent
+    assert flight.unit.memory <= 512 * MiB
+    ops = flight.cand.demand["s3://b|w|ops"] * flight.cand.seconds
+    assert ops == pytest.approx(10**12 / STREAM_CHUNK, rel=0.01)
+
+
+@pytest.mark.parametrize("size", [300 * MiB, 10 * GiB, 5 * TiB, 40 * TiB])
+def test_parts_are_sized_legally_before_threads_are_counted(sim: Sim, size: int) -> None:
+    """A 40 TiB file needs parts of 4.1 GiB. Threads were chosen for parts of 512 MiB, so one
+    unit took eight times the memory it had asked for."""
+    d, sent = sim(mem=512 * GiB)
+    d.plan.add([FileMeta(f"big{i}", size, version="v") for i in range(3)])
+    d.plan.open_uploads(8)
+    for op in list(d.plan.queues.meta):
+        d.plan.outcome(op, OpResult(0, Outcome.DONE, etag=f"u-{op.file.rel if op.file else ''}"))
+    d.plan.queues.meta.clear()
+    d._fill(1.0)
+    units = [f for f in sent if f.unit.queue == RANGE]
+    node = d.nodes["0"]
+    for f in units:
+        biggest = max(op.end - op.start for op in f.unit.ops)
+        assert biggest >= size // S3.max_parts
+        assert memory_for(f.unit.threads, biggest) <= f.unit.memory
+        assert f.unit.threads == 1 or f.unit.memory <= 2 * node.mem_budget() + 512 * MiB
+    assert units and node.mem_held <= node.ray_mem
+
+
+def test_a_file_whose_parts_fit_no_node_fails_and_says_so(sim: Sim) -> None:
+    d, _ = sim(mem=8 * GiB)
+    d.plan.add([FileMeta("huge", 40 * TiB, version="v"), FileMeta("big", 10 * GiB, version="v")])
+    d._fill(1.0)
+    [f] = d.ledger.failures
+    assert f["rel"] == "huge" and "parts of at least 4.1 GiB" in f["detail"]
+    assert list(d.plan.queues.open) == ["big"]
+    d, _ = sim(mem=8 * GiB, copy=True)  # a store's own copy holds nothing here
+    d.plan.add([FileMeta("huge", 40 * TiB, version="v")])
+    d._fill(1.0)
+    assert not d.ledger.failures
+
+
+def test_running_out_of_memory_lowers_the_estimate_at_once(sim: Sim,
+                                                           monkeypatch: pytest.MonkeyPatch
+                                                           ) -> None:
+    """It waited for the next tick, so the same units went straight out again. And a node of
+    2 GiB could not go below 1 GiB, half of it."""
+    d, _ = sim(mem=2 * GiB, cpu=2)
+    mem = d.nodes["0"].res["mem"]
+    before = mem.cap
+    d.plan.add(small(50, 8 * MiB))
+    d._fill(1.0)
+
+    def oom(ref: Any) -> None:
+        raise OutOfMemoryError("killed")
+
+    monkeypatch.setattr(cluster.ray, "get", oom)
+    first, *_ = d.flights
+    d._on_unit(first)
+    assert mem.cap == pytest.approx(0.7 * before)
+    for ref in list(d.flights):  # more units of the same moment say the same thing
+        d._on_unit(ref)
+    assert mem.cap == pytest.approx(0.7 * before)
+    d._tick(2.0)
+    assert mem.cap == pytest.approx(0.7 * before)
+    assert mem.floor <= 0.5 * GiB
+
+
+def test_units_stay_within_the_memory_estimate(sim: Sim) -> None:
+    d, sent = sim(cpu=64, mem=16 * GiB)
+    d.plan.add(small(400, 200 * MiB))
+    for now in range(1, 4):
+        d._fill(now)
+    node = d.nodes["0"]
+    assert len(sent) > 1 and node.mem_held <= min(node.ray_mem, node.res["mem"].cap)

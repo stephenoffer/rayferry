@@ -28,10 +28,10 @@ def test_tables_keep_columns_the_first_row_lacks(tmp_path: Path) -> None:
 
 def test_the_summary_shows_how_long_units_took_against_their_prediction(tmp_path: Path) -> None:
     ledger = Ledger(State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {}))
-    ledger.unit_done("parts", predicted=5.0, task=6.0, wall=7.0)
-    ledger.unit_done("parts", predicted=5.0, task=6.5, wall=7.5)
+    ledger.unit_done("parts", predicted=5.0, task=6.0, wall=7.0, peak=300_000_000)
+    ledger.unit_done("parts", predicted=5.0, task=6.5, wall=7.5, peak=200_000_000)
     assert ledger.summary(10.0)["units"] == {
-        "parts": {"n": 2, "predicted_s": 10, "task_s": 12, "wall_s": 14}}
+        "parts": {"n": 2, "predicted_s": 10, "task_s": 12, "wall_s": 14, "peak_mb": 300}}
 
 
 def test_a_run_without_failures_removes_an_earlier_runs_list(tmp_path: Path) -> None:

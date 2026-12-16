@@ -225,3 +225,4 @@ class UnitResult:
     throttles: dict[tuple[str, str], int] = field(default_factory=dict)
     transient: int = 0
     paced: float = 0.0  # seconds of the duration spent waiting for that rate
+    peak: int = 0  # the most memory its process held, in bytes

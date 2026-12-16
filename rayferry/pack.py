@@ -30,7 +30,8 @@ MAX_THREADS = 32
 COPY_THREADS = 128  # an op that moves no bytes here only waits on the store's reply
 MAX_FILES = 5000
 MAX_META = 64
-OVERHEAD = 64 * MiB  # a worker process before buffers
+OVERHEAD = 160 * MiB  # a worker process before any data: 130-150 MiB measured
+STREAM_CHUNK = 64 * MiB  # what a STREAM op reads and writes at a time
 _STREAMED = (OpKind.FILE, OpKind.PART, OpKind.STREAM)
 _SERVER = (OpKind.COPY, OpKind.COPY_PART, OpKind.RENAME)
 
@@ -51,6 +52,22 @@ def rung(x: float) -> float:
 
 def mem_round(n: int) -> int:
     return 1 << max((max(n, 1) - 1).bit_length(), 26)
+
+
+def footprint(threads: int, held: int) -> int:
+    """Memory a unit uses whose threads each hold up to `held` bytes of a file. As measured:
+    about half of them have a second copy of their bytes at any moment, to join, checksum or
+    read back, and the one at its peak a third."""
+    return OVERHEAD + int(held * (1.5 * threads + 1))
+
+
+def memory_for(threads: int, held: int) -> int:
+    return mem_round(footprint(threads, held))
+
+
+def threads_in(budget: float, held: int) -> int:
+    """The most threads for which that stays within the budget; at least one."""
+    return max(1, int(((budget - OVERHEAD) / held - 1) / 1.5)) if held else COPY_THREADS
 
 
 def part_size(remaining: int, used: int, target: int, caps: Caps) -> int:
@@ -81,33 +98,39 @@ class Route:
         return "rename" if self.rename else ("server-side" if self.copy else "streamed")
 
 
-def op_cost(op: Op, route: Route, model: Model) -> tuple[float, float, int, int, int]:
-    """(seconds, CPU seconds, bytes through the node, source requests, destination requests)."""
+def op_cost(op: Op, route: Route, model: Model) -> tuple[float, float, int, int, int, int]:
+    """(seconds, CPU seconds, bytes through the node, bytes held in memory, source requests,
+    destination requests)."""
     meta = op.file
     tkey = meta.type_key if meta else ""
     size = op.end - op.start if op.kind in (OpKind.PART, OpKind.COPY_PART) else (
         meta.size if meta else 0)
     if op.kind in _STREAMED:
-        tr, cr = model.predict(route.src_ep, "r", tkey, size)
-        tw, cw = model.predict(route.dst_ep, "w", tkey, size)
-        return tr + tw, cr + cw, size, 1 if size else 0, 1
+        chunk = min(size, STREAM_CHUNK) if op.kind is OpKind.STREAM else size
+        chunks = size / chunk if chunk else 1.0
+        tr, cr = model.predict(route.src_ep, "r", tkey, chunk)
+        tw, cw = model.predict(route.dst_ep, "w", tkey, chunk)
+        n = math.ceil(chunks)
+        return (tr + tw) * chunks, (cr + cw) * chunks, size, chunk, n if size else 0, n
     if op.kind in _SERVER:
         t, c = model.predict(route.dst_ep, "c", tkey, size)
         moved = size if route.copy_bytes and op.kind is not OpKind.RENAME else 0
-        return t, c, moved, 1, 1
+        return t, c, moved, 0, 1, 1
     if op.kind is OpKind.DELETE:
         t, c = model.predict(route.src_ep, "m", "", 0)
-        return t, c, 0, 1, 0
+        return t, c, 0, 0, 1, 0
     t, c = model.predict(route.dst_ep, "m", "", 0)
-    return t, c, 0, 0, 1
+    return t, c, 0, 0, 0, 1
 
 
-def threads_for(seconds: float, cpu: float, nbytes: int, n_ops: int, mem_budget: float,
+def threads_for(cost: tuple[float, float, int, int, int, int], n_ops: int, mem_budget: float,
                 proc_cap: float) -> int:
-    """Threads that keep ~0.7 of a core busy, within the memory and per-process ceilings."""
-    k = 0.7 * seconds / max(cpu, 1e-6)
+    """Threads that keep ~0.7 of a core busy on ops of this cost, within the memory and
+    per-process ceilings."""
+    seconds, cpu, nbytes, held, _, _ = cost
+    k = min(0.7 * seconds / max(cpu, 1e-6), threads_in(mem_budget, held))
     if nbytes:
-        k = min(k, mem_budget / nbytes, proc_cap * seconds / nbytes)
+        k = min(k, proc_cap * seconds / nbytes)
     return int(max(1, min(k, MAX_THREADS if nbytes else COPY_THREADS, n_ops)))
 
 
@@ -120,18 +143,18 @@ class Cost:
     longest: float = 0.0
     cpu: float = 0.0
     moved: int = 0
-    biggest: int = 0
+    held: int = 0  # the most one op holds in memory
     src_reqs: int = 0
     dst_reqs: int = 0
 
-    def add(self, cost: tuple[float, float, int, int, int], times: int = 1) -> None:
-        t, c, b, rs, rd = cost
+    def add(self, cost: tuple[float, float, int, int, int, int], times: int = 1) -> None:
+        t, c, b, held, rs, rd = cost
         self.n += times
         self.total += t * times
         self.longest = max(self.longest, t)
         self.cpu += c * times
         self.moved += b * times
-        self.biggest = max(self.biggest, b)
+        self.held = max(self.held, held)
         self.src_reqs += rs * times
         self.dst_reqs += rd * times
 
@@ -177,8 +200,7 @@ def candidate(queue: int, cost: Cost, threads: int, route: Route, model: Model) 
         demand[f"{route.src_ep}|r|ops"] = cost.src_reqs / seconds
     if cost.dst_reqs:
         demand[f"{route.dst_ep}|w|ops"] = cost.dst_reqs / seconds
-    return Candidate(queue, cost.n, threads, seconds, demand,
-                     mem_round(threads * cost.biggest + OVERHEAD))
+    return Candidate(queue, cost.n, threads, seconds, demand, memory_for(threads, cost.held))
 
 
 def slow(cand: Candidate, times: float) -> Candidate:
@@ -234,12 +256,19 @@ class Large:
         return self.offset >= self.meta.size and not self.redo and len(self.done) == len(
             self.parts)
 
+    def next_size(self, target: int, caps: Caps) -> int:
+        """Bytes in the part that carve() gives next: about target, if the limits allow it."""
+        if self.redo:
+            start, end = self.parts[self.redo[-1]]
+            return end - start
+        return part_size(self.meta.size - self.offset, len(self.parts), target, caps)
+
     def carve(self, target: int, caps: Caps) -> tuple[int, int, int]:
         """(part number, start, end) of the next part to send."""
+        size = self.next_size(target, caps)
         if self.redo:
             number = self.redo.pop()
             return number, *self.parts[number]
-        size = part_size(self.meta.size - self.offset, len(self.parts), target, caps)
         number = len(self.parts) + 1
         self.parts[number] = (self.offset, self.offset + size)
         self.offset += size
@@ -296,7 +325,7 @@ def files_candidate(queues: Queues, q: int, route: Route, model: Model, target: 
     meta = head.file
     sample = Op(head.kind, replace(meta, size=queues.bytes[q] // count) if meta else None)
     one = op_cost(sample, route, model)
-    k = threads_for(one[0], one[1], one[2], count, mem_budget, proc_cap)
+    k = threads_for(one, count, mem_budget, proc_cap)
     seconds = one[0] * model.unit_scale(q)
     # Whole waves only: a unit lasts as long as its slowest thread, so a ragged last wave
     # leaves the other threads idle. Ops slower than the target run one wave.
@@ -321,7 +350,7 @@ def take_files(queues: Queues, cand: Candidate, route: Route, model: Model,
         n, total = n + 1, total + size
     ops = queues.take(q, n)
     cost = cost_of(ops, route, model)
-    k = min(cand.threads, max(1, int(mem_budget // max(cost.biggest, 1))))
+    k = min(cand.threads, threads_in(mem_budget, cost.held))
     real = candidate(cand.queue, cost, k, route, model)
     real.ops = ops
     return real
@@ -353,11 +382,11 @@ def range_candidate(queues: Queues, kind: OpKind, route: Route, model: Model, ta
         beta = model.params(route.src_ep, "r", tkey).beta + model.params(
             route.dst_ep, "w", tkey).beta
     size = int(min(max(target / max(beta * model.unit_scale(RANGE), 1e-12), MIN_PART), MAX_PART))
-    size = min(size, large.remaining)
+    size = large.next_size(size, route.caps)
     one = op_cost(Op(kind, large.meta, 0, size), route, model)
     available = sum(-(-lg.remaining // size) for lg in queues.open.values()
                     if lg.upload_id and not lg.finalizing)
-    k = threads_for(one[0], one[1], one[2], available, mem_budget, proc_cap)
+    k = threads_for(one, available, mem_budget, proc_cap)
     cost = Cost()
     cost.add(one, k)
     cand = candidate(RANGE, cost, k, route, model)
@@ -366,13 +395,18 @@ def range_candidate(queues: Queues, kind: OpKind, route: Route, model: Model, ta
 
 
 def take_parts(queues: Queues, cand: Candidate, kind: OpKind, route: Route, model: Model,
-               caps: Caps) -> Candidate:
+               mem_budget: float) -> Candidate:
     ops: list[Op] = []
+    held = 0
     for _ in range(cand.threads):
         large = queues.largest()
         if large is None:
             break
-        number, start, end = large.carve(cand.part, caps)
+        if kind is OpKind.PART:  # files differ in the least a part may be
+            held = max(held, large.next_size(cand.part, route.caps))
+            if ops and len(ops) >= threads_in(mem_budget, held):
+                break
+        number, start, end = large.carve(cand.part, route.caps)
         ops.append(Op(kind, large.meta, start, end, number, large.upload_id))
         queues.reheap(large.meta.rel)
     real = candidate(RANGE, cost_of(ops, route, model), len(ops), route, model)
