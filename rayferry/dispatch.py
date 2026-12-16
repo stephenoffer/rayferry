@@ -62,7 +62,9 @@ from rayferry.worker import run_unit
 
 log = logging.getLogger("rayferry")
 TARGET = 5.0  # seconds per unit; shrinks to 0.5 s over the last 10% of the work
-OPS_PRIORS = {"s3": (2750.0, 1750.0), "gs": (2500.0, 500.0), "az": (10_000.0, 10_000.0)}
+# Requests a second to start from, (reads, writes). S3's are what it documents one key prefix to
+# serve at least; it is asked for less when it answers SlowDown, and for more while it does not.
+OPS_PRIORS = {"s3": (5500.0, 3500.0), "gs": (2500.0, 500.0), "az": (10_000.0, 10_000.0)}
 NO_NODES_GRACE = 300.0
 RECHECK = 300.0  # a node that failed preflight is checked again after this long
 # Benchmark baselines only: "adapt" fixes num_cpus at 1 and every estimate at its prior;
@@ -267,8 +269,9 @@ class Dispatcher:
             used[k] = used.get(k, 0.0) + sign * v if users[k] > 0 else 0.0
 
     def _fill(self, now: float) -> None:
-        # Copied inside the store, a node's unit takes up to COPY_THREADS parts: several files.
-        self.plan.open_uploads(max(8, (8 if self.route.copy else 2) * len(self.nodes)))
+        # Copied inside the store, a unit takes up to COPY_THREADS parts, so several files, and
+        # a node runs many units: what holds it back should be the store, not files to open.
+        self.plan.open_uploads(max(8, (64 if self.route.copy else 2) * len(self.nodes)))
         idle = not self.listing.busy and not self.flights
         self.plan.flush_deletes(self.src.caps.delete_batch, idle)
         if not self.listing.busy and not self.claimed:
