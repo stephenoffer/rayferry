@@ -68,6 +68,19 @@ def test_azure_keeps_the_cloud_that_was_named(key: tuple[str, str], uri: str, ho
     store = open_backend(Spec(uri, (key,)))
     assert isinstance(store, Azure)
     assert (store.host, store.endpoint, store.prefix) == (host, endpoint, "a/b")
+    assert store.account == "acct"
+
+
+def test_an_azure_key_works_wherever_the_account_is(
+        key: tuple[str, str], monkeypatch: pytest.MonkeyPatch) -> None:
+    """The SDK looks for the account's name in the address, and finds it only in the usual ones."""
+    private = Azure(Spec("az://c", (key, ("account", "acct"), ("account_url", "https://in.house"))))
+    assert (private.account, private.host) == ("acct", "in.house")
+    emulator = Azure(Spec("az://c", (key, ("account_url", "http://127.0.0.1:10000/devacct"))))
+    assert emulator.account == "devacct"
+    monkeypatch.setenv("AZ_CONN", "AccountName=acct;AccountKey=a2V5;"
+                                  "BlobEndpoint=https://acct.z01.blob.storage.azure.net")
+    assert Azure(Spec("az://c", (("connection_string_env", "AZ_CONN"),))).account == "acct"
 
 
 def test_one_account_name_in_two_clouds_is_two_accounts(key: tuple[str, str]) -> None:

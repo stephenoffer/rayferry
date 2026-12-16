@@ -153,8 +153,11 @@ class Azure:
             self.account_key = self.account_key or (service.credential and getattr(
                 service.credential, "account_key", None))
         elif self.account_key or self.sas:
-            service = BlobServiceClient(account_url, credential=self.account_key or self.sas,
-                                        **common)
+            creds: Any = self.account_key or self.sas
+            if self.account_key and account and not re.search(r"\.blob\.core\.|//.+/", account_url):
+                # The SDK finds the name for a key only in hosts like these, or an emulator's path.
+                creds = {"account_name": account, "account_key": self.account_key}
+            service = BlobServiceClient(account_url, credential=creds, **common)
         else:
             from azure.identity import DefaultAzureCredential
 
@@ -163,7 +166,8 @@ class Azure:
                 **({"authority": login} if login and "AZURE_AUTHORITY_HOST" not in os.environ
                    else {}))
             service = BlobServiceClient(account_url, credential=self.token_credential, **common)
-        self.account = service.account_name or account
+        self.account = service.account_name or account or getattr(
+            service.credential, "account_name", "")  # as a connection string gives it
         self.container_name, self.prefix = container, prefix
         self.container = service.get_container_client(container)
         self.tier = option(spec, "tier")

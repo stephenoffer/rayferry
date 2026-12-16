@@ -330,6 +330,7 @@ def test_a_node_that_joins_and_never_answers_is_given_up(monkeypatch: pytest.Mon
     d, _ = learner()
     d.src = d.dst = SimpleNamespace(spec=None)
     d.cfg, d.joining, d.rejected = SimpleNamespace(dry_run=False), {}, {}
+    d.samples = ()
     clock = [1000.0]
     monkeypatch.setattr(dispatch.time, "monotonic", lambda: clock[0])
     d._discover()
