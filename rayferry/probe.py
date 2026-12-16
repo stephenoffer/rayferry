@@ -186,7 +186,8 @@ def overlap(src: Backend, dst: Backend, name: str) -> tuple[bool, str]:
         below = dst.prefix if there is None else os.path.realpath(there)
         parts, top = [part for part in below.split("/") if part], root
         look = [(root, "/".join([*parts[i:], name])) for i in range(len(parts), -1, -1)]
-        while (up := posixpath.dirname(top)) != top and not root.startswith(f"{up}//"):  # https:
+        while (up := posixpath.dirname(top)) != top and not (
+                up.endswith(":") and root.startswith(f"{up}//")):  # https: is no directory
             look.append((up, name))
             top = up
     at, unsure, doubt = copy(src), may_be_one(src, dst), ""

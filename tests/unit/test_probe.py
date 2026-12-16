@@ -236,6 +236,7 @@ def test_credentials_for_the_source_alone_do_not_refuse_the_run(
     ("https://h/up/a", "", ["https://h/up/a/new", "https://h/up/new", "https://h/new"]),
     ("bucket/a", "", ["bucket/a/new", "bucket/new", "/new"]),
     ("data:/a", "", ["data:/a/new", "data:/new", "/new"]),
+    ("a//b", "", ["a//b/new", "a/new", "/new"]),
     ("", "/to/b", ["/new", "/b/new", "/to/b/new"]),  # sftp://host/ has no root of its own
 ])
 def test_each_store_is_searched_by_the_paths_it_uses(root: str, to: str, asked: list[str],
