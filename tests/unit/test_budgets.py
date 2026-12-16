@@ -136,6 +136,35 @@ def test_deletes_that_wait_for_a_batch_do_not_hold_up_the_listing(sim: Sim, list
     assert len(d.listing.running) == 1
 
 
+def test_a_rounding_residue_does_not_stop_the_listing(sim: Sim, listings: None) -> None:
+    """Shares of a CPU, added and taken away again, left 1.1e-16 of one held. A listing then
+    found less than one free, for ever: a run with --max-cpus 1 never ended."""
+    d, _ = sim(max_cpus=1)
+    node = d.nodes["0"]
+    flights = [Flight(cast(Any, SimpleNamespace(num_cpus=share, memory=1)),
+                      cast(Any, SimpleNamespace(demand={})), 0.0)
+               for share in (2**-5.5, 2**-5.5, 0.5)]
+    for sign in (1, -1):
+        for flight in flights:
+            d._hold(flight, node, sign)
+    assert node.held == 0 and node.mem_held == 0
+    node.held = 1.1e-16  # as it can be while other units still run
+    d.listing.todo = [Work()]
+    d._list()
+    assert len(d.listing.running) == 1
+
+
+def test_a_run_that_only_has_to_list_says_so_when_it_is_stuck(
+        sim: Sim, caplog: pytest.LogCaptureFixture) -> None:
+    d, _ = sim()
+    d.listing.todo = [Work()]
+    d._report(100.0)
+    assert not caplog.records
+    d._report(131.0)
+    [record] = caplog.records
+    assert "stalled" in record.getMessage() and "to list 1" in record.getMessage()
+
+
 def test_our_own_listings_are_not_someone_elses_work(sim: Sim) -> None:
     """They were taken off the share of each node that units may hold."""
     d, _ = sim(nodes=2)

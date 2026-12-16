@@ -309,12 +309,15 @@ class Dispatcher:
         node.held += sign * flight.unit.num_cpus
         node.mem_held += sign * flight.unit.memory
         node.running += sign
+        # Exactly zero once no unit uses it: a rounding residue would look like a unit in flight.
+        # alignment() lets a unit past a full endpoint only when it is idle, and a listing needs
+        # all of the one CPU that --max-cpus 1 allows.
+        if not node.running:
+            node.held = node.mem_held = 0.0
         for k, v in flight.cand.demand.items():
             used, users = (node.demand, node.users) if k in NODE_DIMS else (
                 self.ep_used, self.ep_users)
             users[k] = users.get(k, 0) + sign
-            # Exactly zero once no unit uses it: a rounding residue would look like a unit in
-            # flight, and alignment() lets a unit past a full endpoint only when it is idle.
             used[k] = used.get(k, 0.0) + sign * v if users[k] > 0 else 0.0
 
     def _fill(self, now: float) -> None:
@@ -486,7 +489,8 @@ class Dispatcher:
 
     def _report(self, now: float) -> None:
         """Log the controller's state every 30 s (-v); warn if work waits but nothing runs."""
-        waiting = not self.flights and not self.listing.running and not self.plan.empty()
+        waiting = not self.flights and not self.listing.running and bool(
+            self.listing.todo or not self.plan.empty())
         self.idle_since = (self.idle_since or now) if waiting else 0.0
         stalled = waiting and now - self.idle_since > 30 and not self.stopping
         if now < self.next_report or not (stalled or log.isEnabledFor(logging.INFO)):
@@ -497,8 +501,9 @@ class Dispatcher:
         endpoints = "; ".join(f"{k} cap {r.cap:.3g} used {self.ep_used.get(k, 0.0):.3g} "
                               f"by {self.ep_users.get(k, 0)}" for k, r in self.ep_res.items())
         (log.warning if stalled else log.info)(
-            "%s: queues %s open %d meta %d waiting %d streams %d flights %d | %s | %s",
-            "stalled, work left but nothing running" if stalled else "state", q.count,
+            "%s: to list %d queues %s open %d meta %d waiting %d streams %d flights %d | %s | %s",
+            "stalled, work left but nothing running" if stalled else "state",
+            len(self.listing.todo), q.count,
             len(q.open), len(q.meta), len(self.plan.waiting), len(self.plan.streams),
             len(self.flights), nodes, endpoints)
 
