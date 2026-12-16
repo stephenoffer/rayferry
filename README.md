@@ -22,17 +22,13 @@ the machine you're on.
 
 ## How fast
 
-| Copy | Rayferry | s5cmd | rclone | AWS CLI |
-|---|---|---|---|---|
-| 1.1 TB, 11,651 Parquet files, S3 to S3 | **18 s** | 112 s | 392 s | 3,561 s |
-| 1.2 TB, 1,052,042 mixed files, S3 to S3 | **431 s** | 525 s, missed 48% of the bytes | 2,073 s | stopped at 3,600 s |
-| 50 GB, 47,342 files, S3 to one machine's NVMe | **64 s** | 74 s | 95 s | 282 s |
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/bench-even-dark.svg">
+  <img src="assets/bench-even-light.svg" width="800" alt="Seconds to copy 1.1 TB on eight machines. Rayferry 18, s5cmd split by hand 18, our own Ray Data pipeline 53, JuiceFS 102, Rayferry streaming 117, Ray Data tuned 126, Ray Data defaults 145.">
+</picture>
 
-For the two S3 to S3 copies, Rayferry used eight m6i.8xlarge nodes. The other tools ran on one
-machine, as they normally do, but it was a smaller one (m6i.2xlarge), so those two rows may
-flatter Rayferry. We are measuring them again on an m6i.8xlarge. Split the files by hand, start
-s5cmd on all eight nodes, and it nearly ties on the first copy (18 and 23 s) but takes 626 s on
-the second. [Every method and run](docs/benchmarks.md) is written up, including the close ones.
+Every tool had the same eight machines. [The benchmarks](docs/benchmarks.md) cover a million mixed
+files, one machine and cost, and say when another tool is the better choice.
 
 ## How it works
 
