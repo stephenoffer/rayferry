@@ -1,6 +1,7 @@
 """Pacing inside a unit."""
 
 import math
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -9,8 +10,8 @@ import pytest
 
 from rayferry import worker
 from rayferry.backends.posixfs import Posix
-from rayferry.meta import Classified, FileMeta, Kind, Op, OpKind, Spec
-from rayferry.worker import Ctx, Meter, Pace, PhaseError, TokenBucket
+from rayferry.meta import Classified, FileMeta, Kind, Op, OpKind, Outcome, Spec
+from rayferry.worker import Ctx, Meter, Pace, PhaseError, TokenBucket, patiently
 
 
 def test_a_units_first_wave_starts_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -95,3 +96,49 @@ def test_a_part_that_comes_back_short_is_not_written() -> None:
     with pytest.raises(PhaseError) as err:
         worker._part(0, Op(OpKind.PART, f, start=0, end=8, part=1, upload_id="u"), f, x)
     assert err.value.classified.kind is Kind.PRECONDITION and written == []
+
+
+def failing(kind: Kind, retry_after: float | None = None) -> Ctx:
+    """A worker's context whose source always fails this way."""
+    def read(*_: Any) -> None:
+        raise OSError("no")
+
+    src = SimpleNamespace(endpoint="s3://s", read=read,
+                          classify=lambda exc: Classified(kind, retry_after=retry_after))
+    return Ctx(cast(Any, SimpleNamespace(verify=False)), cast(Any, src),
+               cast(Any, SimpleNamespace(endpoint="s3://d")), Meter(), Pace(math.inf))
+
+
+def run(x: Ctx) -> Outcome:
+    op = Op(OpKind.FILE, FileMeta("f", 5, version="v"))
+    return worker._run_op(0, op, x, TokenBucket(math.inf, 1), threading.Event()).outcome
+
+
+def test_failed_requests_are_attempts_and_throttles_are_the_stores(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only successes were counted as requests, so 2 failures beside 10 of them made 20% and
+    paused the node. And being throttled says nothing about the node."""
+    clock = Clock(monkeypatch)
+    x = failing(Kind.TRANSIENT)
+    assert run(x) is Outcome.RETRY
+    assert x.meter.requests == {("s3://s", "r"): worker.ATTEMPTS} and x.meter.transient == 8
+    x = failing(Kind.THROTTLED)
+    run(x)
+    assert x.meter.transient == 0 and x.meter.requests == {("s3://s", "r"): worker.ATTEMPTS}
+    assert list(x.meter.throttled) == [("s3://s", "r")]
+    assert clock.now - 25 < x.meter.throttled["s3://s", "r"] <= clock.now  # when, the last time
+
+
+@pytest.mark.parametrize("asked", [599.0, 3600.0])
+def test_no_wait_outlasts_the_retry_window(monkeypatch: pytest.MonkeyPatch,
+                                           asked: float) -> None:
+    """A store that asked for an hour got it, with the unit's CPUs and memory held."""
+    clock = Clock(monkeypatch)
+    start = clock.now
+    assert run(failing(Kind.THROTTLED, asked)) is Outcome.RETRY
+    assert clock.now - start <= worker.RETRY_WINDOW
+    start = clock.now
+    with pytest.raises(OSError, match="no"):
+        store = failing(Kind.THROTTLED, asked).src
+        patiently(store, store.read, "f", 0, None, None)
+    assert clock.now - start <= worker.RETRY_WINDOW

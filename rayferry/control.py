@@ -145,22 +145,21 @@ def step(name: str, res: Resource, admitted: float, sig: Signal, **kw: Any) -> s
 
 @dataclass
 class Breaker:
-    """Stops sending work to a node whose transient error rate is high, then half-opens."""
+    """Stops sending work to a node where more than a fifth of requests fail. After a pause it
+    gets one unit at a time until one goes well. Each further failure doubles the pause."""
 
     level: int = 0
-    until: float = 0.0
+    until: float = 0.0  # units sent before this say nothing new, and are not recorded
+    trial: bool = False
 
     def record(self, now: float, ops: float, errors: float) -> None:
-        if ops < 10:
+        if ops < (1 if self.trial else 10):
             return
         if errors / ops > 0.2:
             self.level += 1
-            self.until = now + min(5.0 * 2 ** (self.level - 1), 300.0)
-        elif self.level and now > self.until:
-            self.level -= 1
+            self.until, self.trial = now + min(5.0 * 2 ** (self.level - 1), 300.0), True
+        elif self.level:
+            self.level, self.trial = self.level - 1, False
 
     def allows(self, now: float, running: int) -> bool:
-        if now < self.until:
-            return False
-        half_open = self.level > 0 and now < self.until + 10.0
-        return not half_open or running == 0
+        return now >= self.until and (not self.trial or running == 0)

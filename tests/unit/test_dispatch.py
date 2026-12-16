@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -61,14 +62,28 @@ def test_the_signal_compares_ops_with_the_model_before_it_learns_them() -> None:
 
 
 def test_throttles_from_before_the_last_cut_are_ignored() -> None:
-    """A unit sent before an estimate's last cut was throttled at the old rate, and that cut
-    answered it: units report only when they finish, and late reports compounded the cut."""
+    """That cut answered them: units report only when they finish, and late reports compounded
+    it. But one throttled after the cut counts, even in a unit sent before: the store still
+    refuses requests, and a long unit's reports were all thrown away."""
     d, node = learner()
-    d.cut_at["s3://src|r|ops"] = 10.0
-    d._learn(result({}, throttles={("s3://src", "r"): 3}), node, 5.0)
+    now = time.monotonic()
+    d.cut_at["s3://src|r|ops"] = now - 10.0
+    d._learn(result({}, throttles={("s3://src", "r"): 20.0}), node, now - 30.0)
     assert d.throttled == set()
-    d._learn(result({}, throttles={("s3://src", "r"): 3}), node, 11.0)
+    d._learn(result({}, throttles={("s3://src", "r"): 5.0}), node, now - 30.0)
     assert d.throttled == {("s3://src", "r")}
+
+
+def test_a_paused_node_is_judged_by_units_sent_since() -> None:
+    d, node = learner()
+    node.breaker.record(0.0, 100, 50)
+    sent_before, sent_after = node.breaker.until - 1, node.breaker.until + 1
+    failing = result({})
+    failing.requests, failing.transient = {("s3://src", "r"): 10}, 9
+    d._learn(failing, node, sent_before)
+    assert node.ops == node.errors == 0
+    d._learn(failing, node, sent_after)
+    assert (node.ops, node.errors) == (10, 9)
 
 
 def test_an_estimate_that_holds_work_back_is_binding() -> None:
@@ -144,7 +159,7 @@ def ops(seconds: float, n: int = 100) -> Stats:
     return st
 
 
-def result(stats: dict[Any, Stats], throttles: dict[Any, int] | None = None) -> Any:
+def result(stats: dict[Any, Stats], throttles: dict[Any, float] | None = None) -> Any:
     return SimpleNamespace(stats=stats, requests={}, transient=0, throttles=throttles or {})
 
 

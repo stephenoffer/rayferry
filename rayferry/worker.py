@@ -42,18 +42,27 @@ RETRY_WINDOW = 600.0  # no new attempt this long after an op first started
 T = TypeVar("T")
 
 
+def _delay(attempt: int, started: float, c: Classified) -> float | None:
+    """How long to wait after a failed attempt, or None to give up."""
+    delay = max(random.uniform(0, min(BACKOFF_CAP, BACKOFF_BASE * 2**attempt)),
+                c.retry_after or 0.0)
+    late = time.monotonic() + delay - started > RETRY_WINDOW
+    return None if late or attempt + 1 == ATTEMPTS else delay
+
+
 def patiently(b: Backend, fn: Callable[..., T], *args: Any) -> T:
     """Call a backend outside a unit, retried as a unit's ops are: one SlowDown must not
     exclude a node or fail a run."""
+    started = time.monotonic()
     for attempt in range(ATTEMPTS):
         try:
             return fn(*args)
         except Exception as exc:
             c = b.classify(exc)
-            if not c.retryable or c.scope is Scope.RUN or attempt + 1 == ATTEMPTS:
+            delay = _delay(attempt, started, c)
+            if not c.retryable or c.scope is Scope.RUN or delay is None:
                 raise
-            delay = random.uniform(0, min(BACKOFF_CAP, BACKOFF_BASE * 2**attempt))
-            time.sleep(max(delay, c.retry_after or 0.0))
+            time.sleep(delay)
     raise AssertionError("unreachable")
 
 
@@ -118,11 +127,14 @@ class Meter:
         self.lock = threading.Lock()
         self.stats: dict[StatKey, Stats] = {}
         self.requests: dict[tuple[str, str], int] = {}
-        self.throttles: dict[tuple[str, str], int] = {}
+        self.throttled: dict[tuple[str, str], float] = {}  # when, the last time
         self.read = self.written = self.transient = 0
 
     def timed(self, backend: Backend, side: str, tkey: str, size: int,
               fn: Callable[..., T], *args: Any) -> T:
+        key = (backend.endpoint, side)
+        with self.lock:
+            self.requests[key] = self.requests.get(key, 0) + 1
         t, c = time.perf_counter(), time.thread_time()
         try:
             result = fn(*args)
@@ -133,8 +145,6 @@ class Meter:
         seconds, cpu = time.perf_counter() - t, time.thread_time() - c
         with self.lock:
             self.stats.setdefault((backend.endpoint, side, tkey), Stats()).add(size, seconds, cpu)
-            key = (backend.endpoint, side)
-            self.requests[key] = self.requests.get(key, 0) + 1
             if side == "r":
                 self.read += size
             elif side == "w":
@@ -143,10 +153,10 @@ class Meter:
 
     def failed(self, err: PhaseError) -> None:
         with self.lock:
-            self.transient += 1
-            if err.classified.kind is Kind.THROTTLED:
-                key = (err.endpoint, err.side)
-                self.throttles[key] = self.throttles.get(key, 0) + 1
+            if err.classified.kind is Kind.THROTTLED:  # which is about the store, not this node
+                self.throttled[err.endpoint, err.side] = time.monotonic()
+            else:
+                self.transient += 1
 
 
 def _crc(data: bytes, verify: bool) -> int | None:
@@ -311,10 +321,10 @@ def _run_op(i: int, op: Op, x: Ctx, bucket: TokenBucket, stop: threading.Event) 
             if not err.classified.retryable or err.classified.scope is Scope.RUN:
                 return _outcome(i, op, err, stop)
             x.meter.failed(err)
-            if attempt + 1 == ATTEMPTS or time.monotonic() - started > RETRY_WINDOW:
+            delay = _delay(attempt, started, err.classified)
+            if delay is None:
                 return _outcome(i, op, err, stop)
-            delay = random.uniform(0, min(BACKOFF_CAP, BACKOFF_BASE * 2 ** attempt))
-            time.sleep(max(delay, err.classified.retry_after or 0.0))
+            time.sleep(delay)
         except Exception as exc:  # a defect here must not fail the unit's other ops
             return OpResult(i, Outcome.FAILED, f"internal error: {exc!r}"[:1000])
     return OpResult(i, Outcome.RETRY, "attempts exhausted")
@@ -364,6 +374,6 @@ def run_unit(unit: Unit) -> UnitResult:
     return UnitResult(
         uid=unit.uid, duration=time.monotonic() - started, results=results, stats=meter.stats,
         bytes_read=meter.read, bytes_written=meter.written, requests=meter.requests,
-        throttles=meter.throttles, transient=meter.transient, paced=paced,
-        peak=_peak_memory(),
+        throttles={k: time.monotonic() - t for k, t in meter.throttled.items()},
+        transient=meter.transient, paced=paced, peak=_peak_memory(),
     )

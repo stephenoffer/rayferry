@@ -120,6 +120,20 @@ def test_breaker_opens_on_errors_then_half_opens() -> None:
     assert b.level == 0 and b.allows(20.0, 3)
 
 
+def test_a_node_gets_more_than_a_trial_only_once_one_has_succeeded() -> None:
+    """Ten seconds after a pause it got a full load again, whatever the trial had shown, or if
+    there had been none."""
+    b = Breaker()
+    b.record(0.0, 100, 50)
+    assert b.allows(60.0, 0) and not b.allows(60.0, 1)
+    b.record(60.0, 0, 0)  # a tick with nothing to report
+    assert not b.allows(61.0, 1)
+    b.record(61.0, 3, 3)  # the trial fails, small as it was: pause for twice as long
+    assert not b.allows(70.0, 0) and b.allows(72.0, 0)
+    b.record(80.0, 3, 0)
+    assert b.allows(80.0, 5)
+
+
 def congested_signal() -> Signal:
     sig = Signal()
     for ratio in [1.0] * 12 + [3.0] * 3:  # as predicted past warm-up, then three times slower

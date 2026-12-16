@@ -6,8 +6,10 @@ import base64
 import errno
 import os
 import socket
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from typing import Protocol
 
 from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec
@@ -275,6 +277,10 @@ def retry_after(headers: Mapping[str, str] | None) -> float | None:
         if key.lower() == "retry-after":
             try:
                 return float(value)
+            except ValueError:
+                pass
+            try:
+                return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
             except ValueError:
                 return None
     return None

@@ -386,11 +386,13 @@ class Dispatcher:
             node.sig.add(st.t, predicted, st.n)
         if "adapt" not in ABLATE:
             self.model.update(result.stats, time.monotonic())
-        node.ops += sum(result.requests.values())
-        node.errors += result.transient
-        for ep, side in (self._side((e, s, "")) for e, s in result.throttles):
-            # Sent before the last cut, it was throttled at the old rate: that cut answered it.
-            if sent > self.cut_at.get(f"{ep}|{side}|ops", -math.inf):
+        if sent >= node.breaker.until:
+            node.ops += sum(result.requests.values())
+            node.errors += result.transient
+        for (e, s), ago in result.throttles.items():
+            ep, side = self._side((e, s, ""))
+            # Throttled before the last cut, it was at the old rate: that cut answered it.
+            if time.monotonic() - ago > self.cut_at.get(f"{ep}|{side}|ops", -math.inf):
                 self.throttled.add((ep, side))
 
     def _side(self, key: StatKey) -> tuple[str, str]:

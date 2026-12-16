@@ -1,6 +1,8 @@
 """Each backend's errors map to the reaction they need: retry, slow down, skip, or stop."""
 
 import errno
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
 
 import pytest
 from azure.core import exceptions as az
@@ -19,6 +21,7 @@ from rayferry.backends.base import (
     classify_os,
     delete_each,
     http_class,
+    retry_after,
 )
 from rayferry.backends.fsspec_ import Fsspec
 from rayferry.backends.gcs import GCS
@@ -54,6 +57,16 @@ def s3_error(code: str, status: int, headers: dict[str, str] | None = None) -> C
 def test_s3(exc: BaseException, kind: Kind, scope: Scope) -> None:
     c = object.__new__(S3).classify(exc)
     assert (c.kind, c.scope) == (kind, scope)
+
+
+def test_retry_after_may_be_a_date() -> None:
+    """Both forms are standard. A date was ignored, so the store was asked again at once."""
+    soon = format_datetime(datetime.now(UTC) + timedelta(seconds=30), usegmt=True)
+    assert retry_after({"retry-after": soon}) == pytest.approx(30, abs=2)
+    past = format_datetime(datetime.now(UTC) - timedelta(seconds=30), usegmt=True)
+    assert retry_after({"Retry-After": past}) == 0
+    assert retry_after({"Retry-After": "7"}) == 7
+    assert retry_after({"Retry-After": "later"}) is None and retry_after({}) is None
 
 
 def test_s3_retry_after() -> None:

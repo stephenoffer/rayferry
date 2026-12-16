@@ -221,8 +221,9 @@ class UnitResult:
     stats: dict[StatKey, Stats] = field(default_factory=dict)
     bytes_read: int = 0
     bytes_written: int = 0
-    requests: dict[tuple[str, str], int] = field(default_factory=dict)
-    throttles: dict[tuple[str, str], int] = field(default_factory=dict)
-    transient: int = 0
+    requests: dict[tuple[str, str], int] = field(default_factory=dict)  # failed ones too
+    # seconds before the unit's end that each endpoint and side last throttled it
+    throttles: dict[tuple[str, str], float] = field(default_factory=dict)
+    transient: int = 0  # requests that failed but not for good, throttles aside
     paced: float = 0.0  # seconds of the duration spent waiting for that rate
     peak: int = 0  # the most memory its process held, in bytes
