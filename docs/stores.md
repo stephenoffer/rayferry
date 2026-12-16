@@ -88,10 +88,16 @@ file has been replaced since, it stays and is reported.
 | Filesystems, SFTP, HDFS, SMB | The file is renamed, checked, and then deleted. If it turns out to be a new one, it gets its name back. |
 | Other fsspec stores | A look just before the delete. |
 
-Two gaps are left. On a filesystem, a program that has the file open can still write to it after the
-check. And fsspec stores tell versions apart by size and modification time, so a new file with both
-the same is taken for the old one. If a store gives no size for a file, the file stays and is
-reported.
+If a store gives no size for a file, the file stays and is reported.
+
+Three gaps are left:
+
+- On a filesystem, a program that has the file open can still write to it after the check.
+- fsspec stores tell versions apart by size and modification time, so a new file with both the same
+  is taken for the old one.
+- Where files are renamed first, a worker killed before the check leaves the file in the same folder
+  as `.rayferry-old-*.tmp`. A retry in the same run settles it, but later runs don't list such names.
+  If an error keeps a file from getting its name back, the report gives the hidden name.
 
 ## Copies inside one store
 
