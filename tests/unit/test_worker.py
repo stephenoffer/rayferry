@@ -53,3 +53,13 @@ def test_a_part_that_comes_back_short_is_not_written() -> None:
     with pytest.raises(PhaseError) as err:
         worker._part(0, Op(OpKind.PART, f, start=0, end=8, part=1, upload_id="u"), f, x)
     assert err.value.classified.kind is Kind.PRECONDITION and written == []
+
+
+def test_a_throttled_request_does_not_count_against_the_node() -> None:
+    """S3 asked a whole cluster to slow down, each node took it for a fault of its own, and
+    all eight were paused at once: 255 units fell to 2 for ten seconds of a 70 s copy."""
+    meter = Meter()
+    meter.failed(PhaseError("c", "s3://b", Classified(Kind.THROTTLED), OSError("SlowDown")))
+    assert meter.transient == 0 and meter.throttles == {("s3://b", "c"): 1}
+    meter.failed(PhaseError("c", "s3://b", Classified(Kind.TRANSIENT), OSError("reset")))
+    assert meter.transient == 1
