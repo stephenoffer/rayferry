@@ -37,6 +37,7 @@ NETWORK_FS = {
     "fuse.mountpoint-s3", "fuse.juicefs", "fuse.sshfs", "fuse.rclone", "fuse.blobfuse",
 }
 _BLOCK = 1 << 16
+_ZEROS = bytes(_BLOCK)
 _CHUNK = 64 << 20
 _NO_KERNEL_COPY = {errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.EBADF}
 _NO_LINK = {errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EMLINK}
@@ -88,7 +89,7 @@ def _write_holes(fd: int, data: bytes, offset: int) -> None:
     view = memoryview(data)
     for i in range(0, len(data), _BLOCK):
         j = min(i + _BLOCK, len(data))
-        if data.count(0, i, j) != j - i:
+        if not data.startswith(_ZEROS if j - i == _BLOCK else _ZEROS[:j - i], i):
             _write_all(fd, view[i:j], offset + i)
 
 
