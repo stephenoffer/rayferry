@@ -136,10 +136,10 @@ def test_a_sync_stops_if_its_source_turns_up_at_the_destination(
     driver's marker is in the source, so the destination must not have it below its root."""
     _, dst, args = roots
     assert args[0].seen
-    compare(args)  # at its root it has its own, of the same name
+    assert not compare(args)[1].nested  # at its root it has its own, of the same name
     (dst / "gone" / args[0].seen.mark).write_text("")
-    with pytest.raises(RootLost, match="inside the destination"):
-        compare(args)
+    table, found = compare(args)
+    assert found.nested and not found.count and not table.num_rows
 
 
 def delete(args: tuple[Spec, Spec, ScanConfig], table: Any) -> Any:
@@ -254,6 +254,14 @@ def test_a_scan_that_fails_everywhere_deletes_nothing_and_says_so(
     _, ledger = mirrored(monkeypatch, tmp_path, {N1: error, N2: error})
     assert ledger.counts["failed"] == 1 and ledger.counts["removed"] == 0
     assert "stopped after deleting 0 files" in ledger.failures[0]["detail"]
+
+
+def test_a_sync_into_its_own_source_says_why_it_deleted_nothing(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Each node that saw it was given up, and the reason said that no usable nodes were left."""
+    ray, ledger = mirrored(monkeypatch, tmp_path, {N1: sync.Found(count=1, nested=True)})
+    assert ray.sent == [N1] and ledger.counts["removed"] == 0
+    assert "the source is inside the destination" in ledger.failures[0]["detail"]
 
 
 def test_half_a_cpu_is_not_enough_for_another_scan(monkeypatch: pytest.MonkeyPatch) -> None:

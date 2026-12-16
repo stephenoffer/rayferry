@@ -64,6 +64,10 @@ def mirror(disp: Any, max_delete: int | None) -> None:
     todo: list[Any] = [Work(dirs=("",), ranged=disp.dst.caps.seekable, budget=BUDGET)]
     try:
         for (table, _), found in _everywhere(disp, _compare, todo, args):
+            if found.nested:
+                ledger.record("(mirror)", "failed", "the source is inside the destination, under "
+                              "another name: nothing deleted")
+                return
             todo += found.work
             count += found.count
             unsure |= found.unsure
@@ -130,6 +134,7 @@ class Found:
     count: int = 0
     work: list[Work] = field(default_factory=list)
     unsure: Unsure = field(default_factory=dict)
+    nested: bool = False  # the source's own marker is in here
 
 
 @ray.remote(num_returns=2)
@@ -144,7 +149,7 @@ def _compare(src: Spec, dst: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Tabl
     mark, own = src.seen.mark if src.seen else "", dst.seen.mark if dst.seen else ""
     for page in pages(d, work, here, found.work):
         if mark and any(f.rel.rpartition("/")[2] == mark and f.rel != own for f in page.files):
-            raise RootLost("the source is inside the destination, under another name")
+            return to_table([]), Found(nested=True)
         have = {f.rel: f for f in page.files if not f.special and not f.rel.endswith("/")
                 and wanted(f.rel, here) and fits(f, cfg)}  # folder markers stay
         gone, unsure = lacking(s, sorted(have), cfg)

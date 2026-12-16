@@ -22,8 +22,8 @@ import psutil
 import ray
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import Backend, MiB, join, redact
-from rayferry.meta import FileMeta, Kind, Spec
+from rayferry.backends.base import Backend, MiB, redact
+from rayferry.meta import FileMeta, Kind, Scope, Spec
 from rayferry.roots import local_root, may_be_one, paths_overlap, sees, within
 from rayferry.worker import patiently
 
@@ -180,22 +180,28 @@ def overlap(src: Backend, dst: Backend, name: str) -> tuple[bool, str]:
     local = local_root(src.spec)
     root = src.prefix if local is None else os.path.realpath(local)
     if kind == other and kind in ("s3", "gs", "az"):  # both write a path the same way
-        look = [dst.prefix] if paths_overlap(src, dst) else []
-    else:  # dst may be src's root, a directory above it, or one below by some part of its path
-        look, parts = [root], [part for part in dst.prefix.split("/") if part]
-        while (up := posixpath.dirname(look[-1])) != look[-1] and not up.endswith(":"):
-            look.append(up)
-        look += [join(root, "/".join(parts[i:])) for i in range(len(parts))]
+        look = [(dst.prefix, name)] if paths_overlap(src, dst) else []
+    else:  # dst may be src's root, one below it by some part of dst's path, or one above it
+        there = local_root(dst.spec)
+        below = dst.prefix if there is None else os.path.realpath(there)
+        parts, top = [part for part in below.split("/") if part], root
+        look = [(root, "/".join([*parts[i:], name])) for i in range(len(parts), -1, -1)]
+        while (up := posixpath.dirname(top)) != top and not root.startswith(f"{up}//"):  # https:
+            look.append((up, name))
+            top = up
     at, unsure, doubt = copy(src), may_be_one(src, dst), ""
-    for path in look:
+    for path, rel in look:
         for attr in {"prefix", "root"} & vars(at).keys():
             setattr(at, attr, path.rstrip("/") or ("" if local is None else "/"))
         try:
-            if patiently(at, at.head, name) is not None:
+            if patiently(at, at.head, rel) is not None:
                 return True, ""
         except Exception as exc:  # not a no, though one to be expected above the source
-            if unsure or at.classify(exc).retryable:
+            c = at.classify(exc)
+            if unsure or (c.retryable and c.scope is not Scope.NODE):
                 doubt = f"{type(exc).__name__}: {exc}"[:200]
+            elif c.scope is Scope.NODE:  # credentials for the source only: no use further up
+                break
     if unsure and any(e.endswith(".mrap") for e in (src.endpoint, dst.endpoint)):
         doubt = doubt or "a multi-region access point may answer from a copy that lags"
     return False, doubt

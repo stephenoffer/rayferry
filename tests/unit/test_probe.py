@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
+from botocore.exceptions import NoCredentialsError
 
 from rayferry import _samples, probe, worker
 from rayferry.backends import open_backend
@@ -201,20 +202,51 @@ def test_one_passing_error_is_not_a_no(errors: int, seen: bool,
     assert found is seen and ("reset" in why) is not seen
 
 
-@pytest.mark.parametrize(("root", "asked"), [
-    ("/up/a", ["/up/a/new", "/up/new", "/new"]),
-    ("https://h/up/a", ["https://h/up/a/new", "https://h/up/new", "https://h/new"]),
-    ("bucket/a", ["bucket/a/new", "bucket/new", "/new"]),
+def test_a_destination_that_is_a_link_is_searched_for_by_where_it_leads(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "bucket" / "x" / "a").mkdir(parents=True)
+    (tmp_path / "backup").symlink_to(tmp_path / "bucket" / "x" / "a")
+    monkeypatch.setattr(S3, "head", lambda self, rel: self.key(rel) == "x/a/new" or None)
+    src = open_backend(Spec("s3://bucket/x", (("region", "us-east-1"),)))
+    assert overlap(src, open_backend(Spec(str(tmp_path / "backup"))), "new") == (True, "")
+
+
+def test_credentials_for_the_source_alone_do_not_refuse_the_run(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A token limited to one folder is refused above it, as if it had expired. That counted as
+    doubt, so no sync from there to a disk could start."""
+    asked: list[str] = []
+
+    def head(self: S3, rel: str) -> None:
+        asked.append(self.prefix)
+        if self.prefix != "x/y/a":
+            raise NoCredentialsError
+
+    monkeypatch.setattr(S3, "head", head)
+    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
+    region = (("region", "us-east-1"),)
+    src = open_backend(Spec("s3://b/x/y/a", region))
+    assert overlap(src, open_backend(Spec(str(tmp_path))), "new") == (False, "")
+    assert set(asked) == {"x/y/a", "x/y"}  # and it does not wait at each one further up
+    assert overlap(src, open_backend(Spec(f"{POINT}/x", region)), "new")[1]  # here it matters
+
+
+@pytest.mark.parametrize(("root", "to", "asked"), [
+    ("/up/a", "", ["/up/a/new", "/up/new", "/new"]),
+    ("https://h/up/a", "", ["https://h/up/a/new", "https://h/up/new", "https://h/new"]),
+    ("bucket/a", "", ["bucket/a/new", "bucket/new", "/new"]),
+    ("data:/a", "", ["data:/a/new", "data:/new", "/new"]),
+    ("", "/to/b", ["/new", "/b/new", "/to/b/new"]),  # sftp://host/ has no root of its own
 ])
-def test_each_store_is_searched_by_the_paths_it_uses(root: str, asked: list[str],
+def test_each_store_is_searched_by_the_paths_it_uses(root: str, to: str, asked: list[str],
                                                      monkeypatch: pytest.MonkeyPatch) -> None:
     """Every path was asked for from "/", which is no path in a web or a bucket store."""
     paths: list[str] = []
     monkeypatch.setattr(Fsspec, "head", lambda self, rel: paths.append(self.path(rel)))
     src = copy(open_backend(Spec("memory://up/a")))
     vars(src).update(root=root, prefix=root)
-    assert overlap(src, open_backend(Spec("s3://b", (("region", "us-east-1"),))), "new") == (
-        False, "")
+    dst = open_backend(Spec(f"s3://b{to}", (("region", "us-east-1"),)))
+    assert overlap(src, dst, "new") == (False, "")
     assert paths == asked
 
 
