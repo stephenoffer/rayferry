@@ -288,6 +288,7 @@ class Nodes:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, answers: dict[str, Any]) -> None:
         self.answers, self.killed = answers, list[str]()
         self.cancelled: list[Any] = []
+        self.asked: list[tuple[Any, ...]] = []
         info = {n: cluster.NodeInfo(n, 8, 1e10, f"ip-{n}") for n in answers}
         monkeypatch.setattr(cluster, "alive_nodes", lambda: info)
         monkeypatch.setattr(cluster, "start_probe", self.probe)
@@ -295,7 +296,11 @@ class Nodes:
             monkeypatch.setattr(dispatch.ray, name, getattr(self, name))
 
     def probe(self, node: str) -> Any:
-        return SimpleNamespace(node=node, preflight=SimpleNamespace(remote=lambda *_: node))
+        def remote(*args: Any) -> str:
+            self.asked.append(args)
+            return node
+
+        return SimpleNamespace(node=node, preflight=SimpleNamespace(remote=remote))
 
     def get(self, ref: str) -> Preflight:
         if isinstance(self.answers[ref], Exception):
@@ -330,7 +335,8 @@ def test_a_node_that_joins_and_never_answers_is_given_up(monkeypatch: pytest.Mon
     nodes = Nodes(monkeypatch, {"good": OK, "dead": NodeDiedError("gone"), "hung": None})
     d, _ = learner()
     d.src = d.dst = SimpleNamespace(spec=None)
-    d.cfg, d.joining, d.rejected = SimpleNamespace(dry_run=False), {}, {}
+    d.cfg = cast(Any, SimpleNamespace(dry_run=False, move=False, mirror=True))
+    d.joining, d.rejected = {}, {}
     d.samples = ()
     clock = [1000.0]
     monkeypatch.setattr(dispatch.time, "monotonic", lambda: clock[0])
@@ -343,6 +349,7 @@ def test_a_node_that_joins_and_never_answers_is_given_up(monkeypatch: pytest.Mon
     clock[0] += dispatch.RECHECK + 1
     d._discover()
     assert set(d.nodes) == {"good", "hung"}
+    assert all(args[-1] for args in nodes.asked)  # a sync looks for an overlap from each of them
 
 
 def test_everything_stops_however_the_run_ends(monkeypatch: pytest.MonkeyPatch) -> None:
