@@ -225,6 +225,7 @@ def flying(monkeypatch: pytest.MonkeyPatch, rename: bool = False, no_clobber: bo
     d.plan.unit_failed = lambda ops, why, lost: d.plan.failed.append((ops, lost))
     d.listing, d.max_cpus = SimpleNamespace(busy=False, running={}), None
     d.max_connections = None
+    d.capped = ""
     d.ledger = SimpleNamespace(remaining_fraction=lambda: 0.0)
     unit = SimpleNamespace(predicted=1.0, queue=queue, num_cpus=1.0, memory=1, ops=["op"],
                            no_clobber=no_clobber, threads=1)

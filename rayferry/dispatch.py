@@ -216,10 +216,22 @@ class Dispatcher:
         return self.max_connections is None or threads + sum(
             f.unit.threads for f in self.flights.values()) <= self.max_connections
 
+    def _for_listing(self) -> float:
+        """CPUs of --max-cpus that units leave to listings until everything is listed."""
+        return self.max_cpus // 2 if self.max_cpus and self.listing.busy else 0.0
+
+    def _list(self) -> None:
+        """Start listings. While files wait to be copied, only on their own share: each finds
+        more to list, and they would take every CPU of --max-cpus that comes free."""
+        cpus = self._left()
+        if self.max_cpus and self.plan.waits():
+            cpus = min(cpus, self._for_listing() - len(self.listing.running))
+        self.listing.step([n for n in self.nodes.values() if n.alive], cpus)
+
     def _num_cpus(self, cand: Candidate, node: cluster.Node) -> float:
         """The unit's share of the node, but no more than we may ever hold there."""
         nc = 1.0 if "adapt" in ABLATE else num_cpus(cand, node.cpu, node.caps())
-        most = min(node.limit, self.max_cpus or math.inf)
+        most = min(node.limit, (self.max_cpus or math.inf) - self._for_listing())
         return nc if nc <= most + 1e-9 else rung(most)
 
     def _choose(self, node: cluster.Node, now: float) -> tuple[Candidate, float] | None:
@@ -242,6 +254,9 @@ class Dispatcher:
             if node.running and node.mem_held + cand.memory > node.mem_limit():
                 node.blocked.add("mem")
                 continue
+            if 0 < node.ray_mem < cand.memory and any(
+                    n.alive and n.ray_mem > node.ray_mem for n in self.nodes.values()):
+                continue  # more than this node has: a larger one takes it
             score = alignment(cand, caps, used)
             if score is not None:
                 scored.append((score, cand, nc))
@@ -352,7 +367,7 @@ class Dispatcher:
         for flight in {id(f): f for f in self.flights.values()}.values():
             slow = now - flight.sent > 4 * flight.unit.predicted + 5
             if flight.done or flight.twinned or not slow or flight.unit.queue >= RANGE or (
-                    flight.unit.no_clobber):
+                    flight.unit.no_clobber) or self._excess(flight.cand) > 1:  # over --max-gbps
                 continue
             busy = set(map(id, flight.refs.values()))
             spare = [n for n in self.nodes.values() if n.alive and id(n) not in busy
@@ -611,7 +626,7 @@ class Dispatcher:
                 self._speculate(now)
                 self._overdue(now)
             if not self.stopping:
-                self.listing.step([n for n in self.nodes.values() if n.alive], self._left())
+                self._list()
                 if not self.cfg.dry_run:
                     self._fill(now)
             if not self.nodes and not self.stopping:

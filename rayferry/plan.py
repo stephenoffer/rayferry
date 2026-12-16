@@ -43,8 +43,12 @@ class Plan:
         self.worked = 0  # ops done
         self.denied: dict[tuple[str, int, Outcome], int] = {}  # that, when last refused
 
+    def waits(self) -> bool:
+        """Whether files wait to be copied. Deletes do not count: they wait for a full batch."""
+        return bool(not self.queues.empty() or self.waiting or self.streams)
+
     def empty(self) -> bool:
-        return self.queues.empty() and not self.waiting and not self.streams and not self.deletes
+        return not self.waits() and not self.deletes
 
     # -- adding work -------------------------------------------------------------------------
 
