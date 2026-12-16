@@ -221,7 +221,11 @@ class Azure:
         dirs: list[str] = []
         for item in self.container.walk_blobs(name_starts_with=base or None, delimiter="/",
                                               include=["metadata"]):
-            if isinstance(item, BlobPrefix):
+            if isinstance(item, BlobPrefix) and item.name == f"{base}/":
+                # Names such as "a//b": no folder has an empty name, so take all of them now.
+                files += [self._meta(b.name[len(root):], b) for b in self.container.list_blobs(
+                    name_starts_with=item.name, include=["metadata"])]
+            elif isinstance(item, BlobPrefix):
                 dirs.append(item.name[len(root):].rstrip("/"))
             elif item.name != base:
                 files.append(self._meta(item.name[len(root):], item))

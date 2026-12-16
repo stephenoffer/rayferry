@@ -261,6 +261,23 @@ def test_ranged_listing(store: Backend) -> None:
 
 
 @every()
+def test_a_walk_takes_in_names_with_empty_parts(store: Backend) -> None:
+    """On Azure, "a//b/2" made the folder "a" its own subfolder, and the walk never ended."""
+    if store.caps.dirs or store.caps.seekable:
+        pytest.skip("cannot hold such names, or is listed by range")
+    names = ["/c", "a/1", "a//b/2"]
+    for rel in names:
+        put(store, rel, b"x")
+    todo, seen = [""], list[str]()
+    for _ in range(10):
+        if todo:
+            files, dirs = store.list_dir(todo.pop())
+            seen += [f.rel for f in files]
+            todo += dirs
+    assert not todo and sorted(seen) == sorted(names)
+
+
+@every()
 def test_delete_in_batches(store: Backend) -> None:
     for i in range(5):
         put(store, f"d{i}", b"x")
