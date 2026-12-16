@@ -107,6 +107,7 @@ def test_a_mount_lost_during_a_unit_is_noticed_at_its_end(
         body(run_unit)(unit)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read and write anything")
 def test_a_read_only_source_is_recognized_by_its_entries(tmp_path: Path) -> None:
     src, other = tmp_path / "src", tmp_path / "other"
     for root in (src, other):
@@ -136,6 +137,7 @@ def test_case_folding_is_found_without_writing(tmp_path: Path) -> None:
     assert not folds_case(None)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read and write anything")
 def test_an_empty_root_is_recognized_only_while_it_is_empty(tmp_path: Path) -> None:
     (tmp_path / "src").mkdir(mode=0o555)
     spec = Markers().stamp(Spec(str(tmp_path / "src")))

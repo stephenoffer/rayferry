@@ -93,6 +93,7 @@ def posix(root: Path, cfg: ScanConfig, *rels: str) -> tuple[list[str], dict[str,
     return sorted(found), unsure
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read and write anything")
 @pytest.mark.parametrize("cfg", [CFG, FOLD], ids=["exact", "folded"])
 def test_what_counts_as_there_in_a_directory_tree(tmp_path: Path, cfg: ScanConfig) -> None:
     (tmp_path / "dir" / "sub").mkdir(parents=True)
