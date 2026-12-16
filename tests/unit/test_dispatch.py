@@ -118,6 +118,24 @@ def test_max_cpus_caps_each_nodes_share(monkeypatch: pytest.MonkeyPatch) -> None
     assert [n.limit for n in d.nodes.values()] == [8.0, 8.0]
 
 
+def test_a_copy_ends_without_waiting_for_a_unit_whose_twin_is_done() -> None:
+    """One copy request hung for 50 s. Its unit's twin had long finished the work, yet the run
+    waited for the request: 63 s for a copy that takes 18."""
+    d, _ = learner()
+    d.listing = SimpleNamespace(busy=False, running={})
+    d.plan, d.stopping = SimpleNamespace(empty=lambda: True), ""
+    stuck = Flight(cast(Any, None), cast(Any, None), 0.0)
+    d.flights = {"ref": stuck}
+    d.cfg = SimpleNamespace(dst_posix=False)
+    assert not d._over()  # nobody has done its work yet
+    stuck.done = True
+    assert d._over()
+    d.cfg.dst_posix = True  # killed there, it could leave its temporary file behind
+    assert not d._over()
+    d.flights = {}
+    assert d._over()
+
+
 def test_early_units_are_short() -> None:
     """Until units report, the model is a guess: a copy prior ten times too fast once packed
     hundreds of 4 s copies into units sized for 5 s, and they ran for 45."""
