@@ -65,7 +65,7 @@ rayferry copy /mnt/data az://container/data \
 | `anonymous` | `true` sends no credentials, for public buckets and emulators. An object that isn't public then fails with "Anonymous credentials cannot be refreshed". |
 | `impersonate` | Service account to act as |
 | `ca_bundle` | Path to a certificate bundle |
-| `checksums` | `false` sends no CRC32C with each write |
+| `checksums` | `false` sends no CRC32C with each write. With `--overwrite never`, a large file that was copied can then be reported as skipped, if Google's reply was lost. |
 | `kms_key_name`, `storage_class` | Set on each object written |
 
 ## Azure Blob Storage

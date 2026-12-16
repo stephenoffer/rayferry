@@ -178,6 +178,8 @@ def test_completing_twice_is_completing_once(store: Backend) -> None:
     data = os.urandom(5 * MiB) + b"end"
     for no_clobber in (False, True):
         for crc in (google_crc32c.value(data), None):
+            if name_of(store) == "gcs" and no_clobber and crc is None:
+                continue  # only with checksums=false: then nothing tells our file from another
             meta = FileMeta("twice", len(data), version="v")
             upload = store.mpu_start("twice", {}, meta, crc is not None)
             parts = []
