@@ -1,7 +1,6 @@
 """Time copy methods on the same data, measured the same way, in interleaved order.
 
-Methods: the other tools in baselines.py (s5cmd, s5cmd-nodes, awscli, rclone, raydata,
-naive), and rayferry:
+Methods: the other tools, listed in baselines.py, and rayferry:
   fixed        num_cpus fixed at 1, estimates fixed at priors, no packing (streamed)
   pack         packing but no adaptation (streamed)
   full         rayferry, every byte through the cluster (--server-side never)
@@ -33,7 +32,7 @@ import baselines  # beside this script
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import ray
-from baselines import RUNNERS, listing
+from baselines import RUNNERS, landed, listing
 from ray import cloudpickle
 from wipe import wipe
 
@@ -133,10 +132,10 @@ def measure(method: str, src: str, dst: str, extra: list[str], expected: int,
         else:
             result = RUNNERS[method](src, dst)
         seconds = time.monotonic() - started
-    row = {"method": method, "seconds": seconds, "files": result["files"],
-           "bytes": result["bytes"], "failed": max(result.get("failed", 0),
-                                                   expected - result["files"]),
-           "gbps": result["bytes"] * 8 / seconds / 1e9, "error": ""}
+    there = landed(dst)  # counted the same way for every method, and outside its time
+    row = {"method": method, "seconds": seconds, **there,
+           "failed": max(result.get("failed", 0), expected - there["files"]),
+           "gbps": there["bytes"] * 8 / seconds / 1e9, "error": ""}
     for dim in ("rx", "tx"):
         row.update(shape(sampler.rows, dim))
     row["timeline"] = sampler.rows
@@ -193,6 +192,7 @@ def main() -> None:
         parser.error(f"unknown methods: {', '.join(sorted(unknown))}")
     expected = len(listing(args.src))
     baselines.TIMEOUT = args.timeout
+    baselines.install(methods)
     for rep in range(args.repeats):
         for method in methods[rep % len(methods):] + methods[:rep % len(methods)]:
             row = run(method, args.src, args.dst, args.rayferry_args.split(), expected)

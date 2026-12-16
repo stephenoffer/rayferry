@@ -45,21 +45,22 @@ def main() -> None:
     cpus = {nid[:12]: info.cpu for nid, info in nodes.items()}
     table = pq.read_table(args.timeline).to_pylist()
     rows = [r for r in table if r.get("node")]
-    print("| node | instance | CPUs | rx GB/s (steady) | learned rx cap GB/s | num_cpus held "
-          "| units | CPUs per GB/s |")
-    print("|---|---|---|---|---|---|---|---|")
+    # Medians over the half of its samples in which each node received most: a mixed copy can
+    # end in minutes of tiny files that leave the network idle.
+    print("| node | instance | CPUs | rx GB/s | learned rx cap GB/s | CPUs used | num_cpus held "
+          "| units | num_cpus per GB/s |")
+    print("|---|---|---|---|---|---|---|---|---|")
     for node in sorted({r["node"] for r in rows}):
-        mine = sorted((r for r in rows if r["node"] == node), key=lambda r: r["t"])
-        busy = [r for r in mine if r["running"]]
-        steady = busy[len(busy) // 4: len(busy) * 3 // 4] or busy
-        if not steady:
+        mine = sorted((r for r in rows if r["node"] == node and r["running"]),
+                      key=lambda r: r.get("use_rx") or 0.0)
+        busy = mine[len(mine) // 2:]
+        if not busy:
             continue
-        rx = statistics.median(r.get("use_rx") or 0.0 for r in steady) / 1e9
-        cap = statistics.median(r.get("cap_rx") or 0.0 for r in steady) / 1e9
-        held = statistics.median(r["num_cpus"] for r in steady)
-        units = statistics.median(r["running"] for r in steady)
-        print(f"| {node} | {types.get(node, '?')} | {cpus.get(node, 0):.0f} | {rx:.2f} | {cap:.2f} "
-              f"| {held:.1f} | {units:.0f} | {held / rx if rx else float('nan'):.1f} |")
+        rx, cap, used, held, units = (statistics.median(r.get(k) or 0.0 for r in busy) for k in (
+            "use_rx", "cap_rx", "use_cpu", "num_cpus", "running"))
+        print(f"| {node} | {types.get(node, '?')} | {cpus.get(node, 0):.0f} | {rx / 1e9:.2f} "
+              f"| {cap / 1e9:.2f} | {used:.1f} | {held:.1f} | {units:.0f} "
+              f"| {held / rx * 1e9 if rx else float('nan'):.1f} |")
     endpoints(table)
 
 
