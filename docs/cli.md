@@ -111,8 +111,9 @@ Progress and logs go to stderr. Stdout carries only JSON. Its fields are describ
 
 The exit code is 0 if everything was copied, 1 if not, and 2 for a mistake in the command. It is 1
 when a file failed, when the run stopped early, and when a file that holds data was left out: an
-archived object, a folder that can't be read, a name the destination can't take. Links you skip and
-links to nothing, FIFOs, sockets and devices don't count. All of them are in `failures.parquet`.
+archived object, a folder that can't be read, a name the destination can't take. Links you skip,
+links to folders or to nothing, FIFOs, sockets and devices don't count. Links to folders are never
+followed, so what is behind one isn't copied. Everything left out is in `failures.parquet`.
 
 ## State directory
 
