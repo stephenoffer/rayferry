@@ -187,6 +187,25 @@ def test_large_file_lifecycle(setup: Setup) -> None:
     assert [(f.rel, f.version) for f in plan.queues.meta[0].spent] == [("big", "v1")]
 
 
+def test_uploads_that_wait_for_their_last_parts_do_not_hold_up_others(setup: Setup) -> None:
+    """640 files of 17 GB: the first 16 were handed out in a moment, and then eight nodes
+    waited for all of their parts before a 17th file was started."""
+    plan, _, _, _ = setup
+    plan.add([FileMeta(f"f{i}", GiB, version="v1") for i in range(4)])
+    plan.open_uploads(2)
+    starts = [plan.queues.meta.popleft() for _ in range(2)]
+    assert not plan.queues.meta  # no more than the limit while those have bytes to send
+    for n, op in enumerate(starts):
+        plan.outcome(op, OpResult(0, Outcome.DONE, etag=f"u{n}", meta=op.file))
+    plan.open_uploads(2)
+    assert not plan.queues.meta
+    while (large := plan.queues.largest()) is not None:  # hand out every part of both
+        large.carve(512 * MiB, S3)
+        plan.queues.reheap(large.meta.rel)
+    plan.open_uploads(2)
+    assert [op.kind for op in plan.queues.meta] == [OpKind.START, OpKind.START]
+
+
 def test_a_part_that_keeps_failing_abandons_the_upload(setup: Setup) -> None:
     plan, ledger, state, _ = setup
     f = FileMeta("big", GiB, version="v1")
