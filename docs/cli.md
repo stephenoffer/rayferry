@@ -79,6 +79,11 @@ either. fsspec stores only get a check just before the write.
 
 ## What `sync` deletes
 
+> **Known bug:** `sync` can delete files it should keep. A source file it cannot copy, such as one
+> archived to Glacier or inside a folder it may not read, counts as missing, so its copy at the
+> destination is deleted. Until this is fixed, use `copy`, or check `removed.parquet` after a
+> `--dry-run` first.
+
 Deleting happens last, and only if every copy succeeded. Files that your filters leave out are left
 alone on both sides. If the source lists no files at all, nothing is deleted, because an empty
 source is more often a mistake than an instruction.

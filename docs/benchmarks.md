@@ -49,8 +49,8 @@ tools copy inside S3, as they do by default.
 |---|---|---|---|---|
 | Rayferry, streamed | 377 (362-416, 3 runs) | 25.8 | all | |
 | Rayferry, inside S3 (the default) | 431 (430-439, 4 runs) | 22.5 | all | |
-| s5cmd 2.3.0, 256 workers | 525 | 9.6 | all but 37 | 1.4x faster |
-| s5cmd on all 8 nodes, files split by bytes | 626 | 8.0 | all but 37 | 1.7x faster |
+| s5cmd 2.3.0, 256 workers | 525 | 9.6 | all but 37, but only 52% of the bytes | 1.4x faster |
+| s5cmd on all 8 nodes, files split by bytes | 626 | 8.0 | the same | 1.7x faster |
 | rclone 1.68.2, 64 transfers | 2,073 | 4.7 | all | 5.5x faster |
 | AWS CLI 1.46.3, defaults | stopped at 3,600 | 2.3 | 19,823 | over 9x faster |
 | Ray, one task per file (`num_cpus=1`, pyarrow streams) | 9,723 | 1.0 | all | 26x faster |
@@ -59,7 +59,7 @@ tools copy inside S3, as they do by default.
 
 The last column uses Rayferry's streamed time. Against its default mode, s5cmd is 1.2x slower and
 the Ray Data copy pipeline takes about the same time. The 37 files s5cmd missed are over 5 GB, more
-than its S3 copy request allows.
+than its S3 copy request allows. They hold 588 of the 1,215 GB, so s5cmd did about half the work.
 
 Ray Data's own reader finished all but two of its tasks in 18 minutes and never finished those. It
 reads a file whole, which takes about twice the file's size in memory, and the two 50 GB files are
