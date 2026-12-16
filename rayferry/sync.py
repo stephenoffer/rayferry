@@ -24,7 +24,7 @@ from ray.exceptions import RayError
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import UNVERSIONED, Backend, join, unsafe
+from rayferry.backends.base import UNVERSIONED, Backend, join, redact, unsafe
 from rayferry.listing import RELIST
 from rayferry.meta import FileMeta, Spec
 from rayferry.roots import RootLost, confirm, local_root, sample
@@ -182,7 +182,7 @@ def still_there(src: Backend, dst: Backend) -> None:
     else:
         there = patiently(src, src.stat_root) == "dir"
     if not there:
-        raise RootLost(f"finds nothing at {src.spec.uri} any more")
+        raise RootLost(f"finds nothing at {redact(src.spec.uri)} any more")
 
 
 def lacking(src: Backend, rels: list[str], cfg: ScanConfig) -> tuple[list[str], Unsure]:

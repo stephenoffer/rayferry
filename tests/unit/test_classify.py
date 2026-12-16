@@ -3,6 +3,7 @@
 import errno
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
+from typing import Any, cast
 
 import pytest
 from azure.core import exceptions as az
@@ -49,6 +50,9 @@ def s3_error(code: str, status: int, headers: dict[str, str] | None = None) -> C
     (s3_error("NoSuchBucket", 404), P, Scope.RUN),
     (s3_error("InternalError", 500), T, Scope.OP),
     (s3_error("Weird", 502), T, Scope.OP),
+    # Full: 200 files went through 6,400 uploads to find that out.
+    (s3_error("XMinioStorageFull", 507), P, Scope.RUN),
+    (s3_error("Weird", 507), P, Scope.RUN),
     (EndpointConnectionError(endpoint_url="https://x"), T, Scope.OP),
     # Preflight proved the credentials: losing them later is a lookup that timed out.
     (NoCredentialsError(), T, Scope.NODE),
@@ -87,9 +91,10 @@ def test_gcs(exc: BaseException, kind: Kind, scope: Scope) -> None:
     assert (c.kind, c.scope) == (kind, scope)
 
 
-def az_status(status: int) -> az.HttpResponseError:
+def az_status(status: int, code: str = "") -> az.HttpResponseError:
     exc = az.HttpResponseError(message="x")
     exc.status_code = status
+    cast(Any, exc).error_code = code
     return exc
 
 
@@ -100,6 +105,9 @@ def az_status(status: int) -> az.HttpResponseError:
     (az_status(503), TH, Scope.ENDPOINT),
     (az_status(500), T, Scope.OP),
     (az_status(403), P, Scope.OP),
+    (az_status(403, "AuthorizationPermissionMismatch"), P, Scope.OP),
+    (az_status(403, "AuthenticationFailed"), T, Scope.NODE),  # a SAS that has expired
+    (az.ClientAuthenticationError(message="no token"), T, Scope.NODE),
     (az.ServiceRequestError("x"), T, Scope.OP),
 ])
 def test_azure(exc: BaseException, kind: Kind, scope: Scope) -> None:

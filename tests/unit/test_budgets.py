@@ -81,6 +81,18 @@ def test_max_cpus_holds_for_the_whole_cluster(sim: Sim, max_cpus: float) -> None
     assert held(d) > 0.6 * max_cpus  # and it is used
 
 
+@pytest.mark.parametrize("most", [1, 5, 100])
+def test_max_connections_holds_for_the_whole_cluster(sim: Sim, most: int) -> None:
+    """A thread uses one connection, so what 8 nodes run together may not need more."""
+    d, sent = sim(nodes=8, max_connections=most)
+    d.plan.add(small(200_000))
+    d._share()
+    for now in range(1, 4):
+        d._fill(now)
+    threads = sum(f.unit.threads for f in sent)
+    assert 0.6 * most < threads <= most
+
+
 def test_listings_count_against_max_cpus(sim: Sim) -> None:
     d, sent = sim(nodes=8, max_cpus=4)
     d.plan.add(small(200_000))

@@ -157,7 +157,7 @@ def transfer(
                 model.load_json(json.load(f))
         route = make_route(source, target, move, server_side != "never")
         dst_posix = local_root(dst_spec) is not None
-        key_prefix = roots.dst if dst_posix else roots.dst.split("://", 1)[1].partition("/")[2]
+        key_prefix = roots.dst if dst_posix else target.prefix
         cfg = ScanConfig(
             overwrite=overwrite, run_start=state.start, resumed=state.resumed, skip=skip,
             reserved=reserved, single=roots.single, dry_run=dry_run, move=move,
@@ -254,8 +254,10 @@ def _samples(source: Any, cfg: Any) -> tuple[Any, ...]:
         found = [patiently(source, source.head, cfg.single)]
     else:
         found = patiently(source, source.peek)
-    return tuple(f for f in found if f and f.size and not f.special and not f.rel.endswith("/")
-                 and wanted(f.rel, cfg) and fits(f, cfg))[:3]
+    files = [f for f in found if f and f.size and not f.special and not f.rel.endswith("/")
+             and wanted(f.rel, cfg) and fits(f, cfg)]
+    apart = {0, len(files) // 2, len(files) - 1}  # one folder may be closed to us, not the rest
+    return tuple(files[i] for i in sorted(apart)) if files else ()
 
 
 def _preflight(src: Any, dst: Any, write: bool, samples: tuple[Any, ...] = ()) -> dict[str, Any]:

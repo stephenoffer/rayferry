@@ -1,0 +1,115 @@
+"""What a node measures, and what it checks before it gets any work."""
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+
+import pytest
+
+from rayferry import _samples, probe
+from rayferry.cluster import Node
+from rayferry.meta import Classified, FileMeta, Kind
+from rayferry.probe import counted, readable
+from rayferry.scan import ScanConfig
+
+
+def interface(root: Path, name: str, card: bool = False, master: str = "",
+              lower: tuple[str, ...] = ()) -> None:
+    (root / name).mkdir()
+    if card:
+        (root / name / "device").mkdir()
+    if master:
+        (root / name / "master").symlink_to(f"../{master}")
+    for below in lower:
+        (root / name / f"lower_{below}").symlink_to(f"../{below}")
+
+
+def test_each_byte_is_counted_on_one_interface(tmp_path: Path,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    """On a node whose VLAN runs over a bridge, 524 MB sent were counted as 1,575: the estimate
+    of its network was three times what it had."""
+    monkeypatch.setattr(probe, "SYS_NET", str(tmp_path))
+    interface(tmp_path, "eth0", card=True, master="bond0")
+    interface(tmp_path, "eth1", card=True, master="bond0")
+    interface(tmp_path, "bond0", lower=("eth0", "eth1"))
+    interface(tmp_path, "bond0.5", lower=("bond0",))
+    interface(tmp_path, "br0", lower=("bond0.5",))
+    assert counted(["lo", "eth0", "eth1", "bond0", "bond0.5", "br0"]) == {"eth0", "eth1"}
+
+
+def test_azures_fast_path_is_counted_with_its_interface(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both are cards, and eth0 counts what goes over the other."""
+    monkeypatch.setattr(probe, "SYS_NET", str(tmp_path))
+    interface(tmp_path, "eth0", card=True, lower=("enP1s1",))
+    interface(tmp_path, "enP1s1", card=True, master="eth0")
+    assert counted(["lo", "eth0", "enP1s1"]) == {"eth0"}
+
+
+def test_without_cards_the_lowest_interfaces_count(tmp_path: Path,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(probe, "SYS_NET", str(tmp_path))
+    interface(tmp_path, "eth0")  # a container's end of a pair
+    assert counted(["lo", "eth0"]) == {"eth0"}
+    interface(tmp_path, "br0", lower=("eth0",))
+    assert counted(["lo", "eth0", "br0"]) == {"eth0"}
+    monkeypatch.setattr(probe, "SYS_NET", str(tmp_path / "nothing"))  # not Linux
+    assert counted(["lo", "en0"]) == {"en0"}
+
+
+def node() -> Node:
+    return Node(id="n", cpu=8, ray_mem=1e9, probe=None, res={}, limit=8)
+
+
+def test_traffic_the_counters_miss_is_taken_from_the_units() -> None:
+    """RDMA, and filesystems mounted outside the container, left the counters at zero: each
+    estimate looked unused, and the node did half of what it could."""
+    n = node()
+    n.rates, n.carried = {"rx": 1e6, "tx": 9e8}, {"rx": 1e9, "tx": 1e9}
+    seen = n.measured(1.0)
+    assert seen["rx"] == 1e9 and seen["tx"] == 9e8  # the kernel's number, where it saw most
+    assert n.measured(1.0)["rx"] == 5e8 and n.carried == {}  # units report in bursts: a mean
+
+
+def test_a_path_that_always_loses_packets_is_not_congested() -> None:
+    n = node()
+    for loss in (0.03, 0.031, 0.029):
+        n.rates["retrans"] = loss
+        n.losses.append(loss)
+        assert not n.losing
+    n.rates["retrans"] = 0.08
+    n.losses.append(0.08)
+    assert n.losing
+
+
+def store(*denied: str, gone: str = "") -> Any:
+    def read(rel: str, *_: Any) -> tuple[bytes, dict[str, str]]:
+        if rel in denied:
+            raise PermissionError("AccessDenied")
+        if rel == gone:
+            raise FileNotFoundError(rel)
+        return b"x", {}
+
+    return cast(Any, SimpleNamespace(read=read, classify=lambda exc: Classified(
+        Kind.NOT_FOUND if isinstance(exc, FileNotFoundError) else Kind.PERMANENT)))
+
+
+def test_a_source_that_can_only_be_listed_fails_preflight() -> None:
+    """Every one of 300 files failed by itself, after preflight had passed."""
+    files = [FileMeta(rel, 1) for rel in "abc"]
+    with pytest.raises(PermissionError, match=r"listed but not read.*AccessDenied"):
+        readable(store("a", "b", "c"), files)
+    readable(store("a", "b"), files)  # some can be: the others are reported one by one
+    readable(store("a", gone="b"), files)
+    readable(store(), [])
+
+
+def test_samples_are_files_the_run_would_copy_from_all_over_the_page() -> None:
+    page = [FileMeta(f"f{i:03}", 1) for i in range(100)]
+    page += [FileMeta("z/", 0), FileMeta("zz", 5, special="archived"), FileMeta("zzz.log", 5)]
+    src = cast(Any, SimpleNamespace(peek=lambda: page))
+    cfg = ScanConfig("always", 0, exclude=("*.log", "f00*"))
+    assert [f.rel for f in _samples(src, cfg)] == ["f010", "f055", "f099"]
+    assert _samples(src, ScanConfig("always", 0, include=("none",))) == ()
+    one = cast(Any, SimpleNamespace(head=lambda rel: FileMeta(rel, 3)))
+    assert [f.rel for f in _samples(one, ScanConfig("always", 0, single="only"))] == ["only"]

@@ -214,7 +214,7 @@ class S3:
             native_crc=flag(spec, "checksums", True), key_limit=1024, delete_batch=1000,
             copy_part=True,
             # Stores that only resemble S3 may not know the header: there, when asked to.
-            always_crc=flag(spec, "checksums", self.aws),
+            always_crc=flag(spec, "checksums", self.aws and not express),
         )
 
     def key(self, rel: str) -> str:
@@ -307,7 +307,8 @@ class S3:
         data = resp["Body"].read()
         if end is not None and len(data) != end - start:
             raise SourceChanged(f"{rel}: expected {end - start} bytes, got {len(data)}")
-        tags = self._tags(rel) if self.tags and resp.get("TagCount") else {}
+        whole = end is None  # a part's attributes come from head(), once
+        tags = self._tags(rel) if whole and self.tags and resp.get("TagCount") else {}
         return data, _attrs_from(resp) | tags
 
     def _exists_error(self, exc: ClientError, rel: str, no_clobber: bool) -> BaseException:

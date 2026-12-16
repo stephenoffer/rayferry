@@ -1,15 +1,19 @@
 """Run state and the run's record, written to the state directory."""
 
+import stat
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pyarrow.parquet as pq
 import pytest
 
-from rayferry import TransferError
+from rayferry import TransferError, ledger
+from rayferry.backends.base import redact
 from rayferry.backends.posixfs import Posix
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Spec
+from rayferry.scan import ScanInfo
 from rayferry.state import State, default_dir, hold
 
 
@@ -158,3 +162,99 @@ def test_deletes_and_aborts_still_owed_outlive_the_run(tmp_path: Path) -> None:
     assert second.deletes == {"a": ["v", 3]}
     assert second.aborts == {"u2": "big"}  # u1 is still listed as open, so it may go on
     assert State(where, "s3://a", "s3://c", {}).deletes == {}
+
+
+def test_the_state_directory_is_its_owners(tmp_path: Path) -> None:
+    """It names every file that failed, and anyone on the machine could read it."""
+    where = Spec(str(tmp_path / "state"))
+    lock = hold(where)
+    assert lock is not None
+    State(where, "s3://a", "s3://b", {})
+    lock.close()
+    assert stat.S_IMODE((tmp_path / "state").stat().st_mode) == 0o700
+    assert stat.S_IMODE((tmp_path / "state" / "run.json").stat().st_mode) == 0o600
+    (tmp_path / "shared").mkdir(mode=0o755)
+    lock = hold(Spec(str(tmp_path / "shared")))
+    assert lock is not None
+    lock.close()
+    assert stat.S_IMODE((tmp_path / "shared").stat().st_mode) == 0o755  # someone chose that
+
+
+@pytest.mark.parametrize(("uri", "shown"), [
+    ("sftp://me:s3cret@host:22/data", "sftp://me@host:22/data"),
+    ("https://a.blob.core.windows.net/c/p?sv=1&sig=s3cret", "https://a.blob.core.windows.net/c/p"),
+    ("s3://anonymous@bucket/a?b", "s3://anonymous@bucket/a?b"),
+    ("abfss://c@a.dfs.core.windows.net/p", "abfss://c@a.dfs.core.windows.net/p"),
+    ("/data/a:b@c", "/data/a:b@c"),
+])
+def test_addresses_are_written_down_without_passwords(uri: str, shown: str) -> None:
+    assert redact(uri) == shown
+
+
+def test_a_new_password_finds_the_same_state() -> None:
+    dst = Spec("/data")
+    assert default_dir(Spec("sftp://me:old@host/p"), dst) == (
+        default_dir(Spec("sftp://me:new@host/p"), dst)) != default_dir(
+        Spec("sftp://you:old@host/p"), dst)
+
+
+def scanned(*special: str) -> Ledger:
+    book = Ledger(State(Spec("memory://status"), "s3://a", "s3://b", {}, readonly=True))
+    book.scanned(ScanInfo(special=[(f"f{i}", why) for i, why in enumerate(special)]))
+    return book
+
+
+def test_a_run_that_left_data_behind_is_partial() -> None:
+    """One with an unreadable folder looked like any other run that had finished."""
+    assert scanned("fifo", "broken-symlink", "dir-symlink").summary(1.0)["status"] == "complete"
+    assert scanned("fifo", "permission-denied").summary(1.0)["status"] == "partial"
+    assert scanned("archived").summary(1.0)["status"] == "partial"
+    failed = scanned()
+    failed.record("f", "failed")
+    assert failed.summary(1.0)["status"] == "partial"
+    assert failed.summary(1.0, stopped="interrupted")["status"] == "stopped"
+
+
+def test_the_timeline_of_a_long_run_stays_small(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ten rows a second for a week is more than the driver can hold."""
+    monkeypatch.setattr(ledger, "MAX_ROWS", 10)
+    book = scanned()
+    for t in range(200):
+        book.timeline(float(t), {}, {"e": SimpleNamespace(cap=1.0)}, {}, {})
+        assert len(book.rows) <= 11
+    times = [r["t"] for r in book.rows]
+    assert len(times) > 4 and times[0] < 10 and times[-1] > 150  # all of it, less finely
+
+
+def test_the_list_of_copied_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ledger, "COPIED_ROWS", 2)
+    book = Ledger(State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {}), manifest=True)
+    for i in range(5):
+        book.finished(FileMeta(f"f{i}", i, version=f"v{i}", crc32c=7), 255 if i else None)
+    book.save()
+    parts = sorted((tmp_path / "state").glob("copied-*.parquet"))
+    rows = [row for part in parts for row in pq.read_table(part).to_pylist()]
+    assert len(parts) == 3 and [(r["rel"], r["size"], r["version"], r["crc32c"]) for r in rows] == [
+        (f"f{i}", i, f"v{i}", "000000ff" if i else "00000007") for i in range(5)]
+    plain = Ledger(State(Spec(str(tmp_path / "other")), "s3://a", "s3://b", {}))
+    plain.finished(FileMeta("f", 1))
+    plain.save()
+    assert not list((tmp_path / "other").glob("copied-*"))
+
+
+def test_a_list_that_cannot_be_written_yet_is_kept(tmp_path: Path,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ledger, "COPIED_ROWS", 2)
+    book = Ledger(State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {}), manifest=True)
+    write = book.state.write_table
+
+    def down(*_: Any, **__: Any) -> None:
+        raise OSError("no")
+
+    monkeypatch.setattr(book.state, "write_table", down)
+    for i in range(3):
+        book.finished(FileMeta(f"f{i}", i))
+    monkeypatch.setattr(book.state, "write_table", write)
+    book.save()
+    [part] = (tmp_path / "state").glob("copied-*.parquet")
+    assert pq.read_table(part).num_rows == 3

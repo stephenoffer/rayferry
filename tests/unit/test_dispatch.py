@@ -13,7 +13,7 @@ from rayferry import _preflight, cluster, dispatch
 from rayferry.cluster import Node
 from rayferry.control import Resource, Signal
 from rayferry.dispatch import Dispatcher, Flight
-from rayferry.meta import Stats
+from rayferry.meta import OpResult, Outcome, Stats
 from rayferry.model import Model
 from rayferry.pack import alignment
 from rayferry.probe import Preflight
@@ -93,7 +93,8 @@ def test_an_estimate_that_holds_work_back_is_binding() -> None:
     key = "s3://src|r|ops"
     d, node = learner()
     d.ep_res, d.ep_used, d.blocked = {key: Resource(560.0)}, {key: 436.0}, set()
-    d._candidates = lambda n: [SimpleNamespace(queue=0, demand={key: 218.0}, memory=1)]
+    d._candidates = lambda n: [SimpleNamespace(queue=0, demand={key: 218.0}, memory=1,
+                                               threads=1)]
     assert d._choose(node, 0.0) is None
     assert d.blocked == {key}
 
@@ -122,6 +123,46 @@ def test_a_lost_node_gets_no_more_work_at_once(monkeypatch: pytest.MonkeyPatch) 
     assert d.nodes == {} and "n" in d.rejected  # checked again later
 
 
+def judge(d: Any, node: Node, *outcomes: Outcome) -> None:
+    d._judge(SimpleNamespace(results=[OpResult(i, o, f"why{i}")
+                                      for i, o in enumerate(outcomes)]), node)
+
+
+def test_a_node_whose_credentials_expired_gets_no_more_work(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each of 200 files went through all of its retries first: 586 s and 5,780 requests."""
+    d, node = learner()
+    d.nodes, d.rejected, d.given_up, d.stopping = {"n": node}, {}, 0, ""
+    d.worked, d.dropped = time.monotonic(), ""
+    monkeypatch.setattr(dispatch.ray, "kill", lambda probe: None)
+    judge(d, node, Outcome.LOST, Outcome.DONE)  # renewed in the middle of the unit
+    assert "n" in d.nodes
+    judge(d, node, Outcome.LOST, Outcome.LOST)
+    assert d.nodes == {} and "n" in d.rejected  # checked again later, when they may be back
+    assert "credentials" in d.dropped and "why0" in d.dropped
+
+
+def test_a_run_in_which_nothing_works_stops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A store that answered every request with an error was asked 6,400 times over ten minutes,
+    and the run then ended as if it had finished."""
+    d, node = learner()
+    d.nodes, d.given_up, d.stopping, d.worked = {"n": node}, 0, "", time.monotonic()
+    judge(d, node, *[Outcome.RETRY] * dispatch.GIVEN_UP)
+    assert not d.stopping  # it may be a short outage
+    d.worked -= dispatch.HOPELESS + 1
+    judge(d, node, Outcome.DONE, Outcome.RETRY)
+    judge(d, node, *[Outcome.RETRY] * dispatch.GIVEN_UP)
+    assert not d.stopping  # something worked a moment ago
+    d.worked -= dispatch.HOPELESS + 1
+    judge(d, node, *[Outcome.FAILED] * 100)
+    assert d.given_up == dispatch.GIVEN_UP  # files closed to us say nothing about the others
+    d.given_up = 0
+    judge(d, node, *[Outcome.FAILED] * 100)
+    assert not d.stopping
+    judge(d, node, *[Outcome.RETRY] * dispatch.GIVEN_UP)
+    assert "nothing has worked for 5 minutes" in d.stopping and "why" in d.stopping
+
+
 def test_max_cpus_caps_each_nodes_share(monkeypatch: pytest.MonkeyPatch) -> None:
     """--max-cpus 16 on two idle 32-CPU nodes: each may hold 8, leaving the rest free."""
     d, _ = learner()
@@ -147,7 +188,7 @@ def learner() -> tuple[Any, Node]:
     d = cast(Any, object.__new__(Dispatcher))
     d.model, d.ep_sig, d.throttled, d.cut_at = Model(), {}, set(), {}
     d.route = SimpleNamespace(dst_ep="s3://dst")
-    d.nodes, d.max_cpus, d.capped = {}, None, ""
+    d.nodes, d.max_cpus, d.max_connections, d.capped = {}, None, None, ""
     d.listing = SimpleNamespace(running={})
     return d, Node(id="n", cpu=8, ray_mem=1e9, probe=None, res={}, limit=8)
 
@@ -173,9 +214,10 @@ def flying(monkeypatch: pytest.MonkeyPatch, rename: bool = False, no_clobber: bo
     d.route, d.plan = SimpleNamespace(rename=rename), SimpleNamespace(failed=[])
     d.plan.unit_failed = lambda ops, why, lost: d.plan.failed.append((ops, lost))
     d.listing, d.max_cpus = SimpleNamespace(busy=False, running={}), None
+    d.max_connections = None
     d.ledger = SimpleNamespace(remaining_fraction=lambda: 0.0)
     unit = SimpleNamespace(predicted=1.0, queue=queue, num_cpus=1.0, memory=1, ops=["op"],
-                           no_clobber=no_clobber)
+                           no_clobber=no_clobber, threads=1)
     flight = Flight(cast(Any, unit), cast(Any, SimpleNamespace(demand={})), 0.0)
     launched = []
 

@@ -63,6 +63,19 @@ def test_late_throttle_reports_cut_once() -> None:
     assert statistics.mean(rates[60:]) >= 0.75 * 500
 
 
+def test_lost_packets_do_not_cut_below_what_was_just_carried() -> None:
+    """A link that always lost 3% was cut every few seconds, to a third of its speed."""
+    res, sig = Resource(1000.0, floor=1.0), Signal()
+    for _ in range(60):
+        sig.add(100, 100, 100)
+        sig.tick()
+        res.tick(900.0, sig, 0.85, measured=900.0)
+    assert res.cap >= 900.0
+    throttled = Resource(1000.0, floor=1.0)  # a store gives no such counter: cut as before
+    throttled.tick(900.0, sig, 0.7)
+    assert throttled.cap == 700.0
+
+
 def test_burst_credits_running_out() -> None:
     caps, rates, _ = simulate(lambda t: 1000.0 if t < 120 else 500.0, 300, 300.0)
     assert max(caps[150:]) <= 1.35 * 500

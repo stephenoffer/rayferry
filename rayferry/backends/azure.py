@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import os
+import re
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -13,6 +14,7 @@ from typing import Any
 import requests
 from azure.core import MatchConditions
 from azure.core.exceptions import (
+    AzureError,
     ClientAuthenticationError,
     HttpResponseError,
     ResourceExistsError,
@@ -88,6 +90,19 @@ def _block_id(upload_id: str, number: int) -> str:
     return base64.b64encode(f"{upload_id}{number:08d}".encode()).decode()
 
 
+class _Transport(RequestsTransport):
+    """A connection error quotes the whole address, and in it the signature of a SAS token, which
+    would end up in logs and in the state directory. These leave it out."""
+
+    def send(self, request: Any, **kwargs: Any) -> Any:
+        try:
+            return super().send(request, **kwargs)
+        except AzureError as exc:
+            if "sig=" not in str(exc):
+                raise
+            raise type(exc)(re.sub(r"\bsig=[^&\s)]+", "sig=...", str(exc))) from None
+
+
 OPTIONS = frozenset({
     "account", "account_key_env", "account_url", "ca_bundle", "connection_string_env",
     "sas_token_env", "tier",
@@ -117,14 +132,15 @@ class Azure:
         account, _, rest = host.partition(".")
         account_url = option(spec, "account_url") or (  # blob storage's side of a Data Lake
             f"https://{account}.{rest.replace('dfs.', 'blob.', 1)}")
+        account_url = account_url.rstrip("/")
         session = requests.Session()
         adapter = HTTPAdapter(pool_connections=64, pool_maxsize=64,
                                                 max_retries=0)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
-        transport = RequestsTransport(session=session, session_owner=False,
-                                      connection_verify=option(spec, "ca_bundle") or True,
-                                      connection_timeout=10, read_timeout=120)
+        transport = _Transport(session=session, session_owner=False,
+                               connection_verify=option(spec, "ca_bundle") or True,
+                               connection_timeout=10, read_timeout=120)
         # Whole parts in one request: by default the SDK reads 4 MiB at a time, one after another.
         common: dict[str, Any] = {
             "transport": transport, "retry_total": 0, "max_single_put_size": 256 * MiB,

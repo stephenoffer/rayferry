@@ -20,7 +20,7 @@ import psutil
 import ray
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import Backend, MiB
+from rayferry.backends.base import Backend, MiB, redact
 from rayferry.meta import FileMeta, Kind, Spec
 from rayferry.roots import local_root, sees
 from rayferry.worker import patiently
@@ -160,8 +160,9 @@ def readable(s: Backend, samples: Sequence[FileMeta]) -> None:
             if s.classify(exc).kind is Kind.NOT_FOUND:  # deleted since: that says nothing
                 return
             if i + 1 == len(samples):
-                raise PermissionError(f"can be listed but not read, as with {f.rel}: "
-                                      f"{type(exc).__name__}: {exc}") from exc
+                raise PermissionError(
+                    f"can be listed but not read, as with {f.rel} ({type(exc).__name__}: {exc}). "
+                    "If only some of it is closed to you, leave that out with --exclude") from exc
 
 
 def folds_case(root: str | None) -> bool:
@@ -202,7 +203,7 @@ class NodeProbe:
             s = open_backend(src)
             kind = patiently(s, s.stat_root)
             if kind == "missing":
-                out.errors.append(f"source not found: {src.uri}")
+                out.errors.append(f"source not found: {redact(src.uri)}")
             elif kind == "dir":
                 patiently(s, s.peek)
                 readable(s, samples)
