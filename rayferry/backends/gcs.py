@@ -269,13 +269,22 @@ class GCS:
             return
         made = crc_from_b64(dict(h.strip().split("=", 1) for h in resp.headers.get(
             "x-goog-hash", "").split(",") if "=" in h).get("crc32c"))
-        if made != crc:
+        if made == crc:
+            return
+        try:
             now = self.head(rel)
             if made is None and now is not None and now.crc32c == crc:
                 return  # a server that does not send the hash
-            if made is not None and now is not None and now.crc32c == made:
-                self.delete({rel: now.version})  # ours, and not what it should be
-            raise ChecksumMismatch(rel)
+            # Ours, and not what it should be, so it goes if the hash shows which it is.
+            left = now is not None and (made is None or (
+                now.crc32c == made and bool(self.delete({rel: now.version}))))
+        except Exception:
+            if not no_clobber:
+                raise
+            left = True
+        if left and no_clobber:  # a retry would take it for someone else's, and skip the file
+            raise RuntimeError(f"{rel}: the copy made there may be damaged; delete it and rerun")
+        raise ChecksumMismatch(rel)
 
     def mpu_abort(self, rel: str, upload_id: str) -> None:
         try:

@@ -113,6 +113,23 @@ def test_a_server_that_sends_no_hash_is_asked_for_the_object() -> None:
     assert store.deleted == []
 
 
+def test_a_damaged_object_that_stays_is_a_failure_not_a_skip() -> None:
+    """With --overwrite never, a retry takes whatever is there for someone else's."""
+    class Forbidden(Bucket):
+        def delete(self, old: Any) -> dict[str, str]:
+            return {"f": "Forbidden: no"}
+
+    class Dropped(Bucket):
+        def delete(self, old: Any) -> dict[str, str]:
+            raise ConnectionError
+
+    for store in (Bucket(None, reply=BAD, header=False), Forbidden(None, reply=BAD),
+                  Dropped(None, reply=BAD)):
+        with pytest.raises(RuntimeError) as err:
+            store.complete(no_clobber=True)
+        assert store.classify(err.value).kind is Kind.PERMANENT
+
+
 MD5S = [hashlib.md5(part).digest() for part in (b"one", b"two")]
 ETAG = f'"{hashlib.md5(b"".join(MD5S)).hexdigest()}-2"'
 

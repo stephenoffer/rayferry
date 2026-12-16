@@ -26,7 +26,7 @@ import pyarrow as pa
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import ray
-from botocore.exceptions import ClientError
+from wipe import abort_uploads
 
 KiB, MiB, GiB = 1 << 10, 1 << 20, 1 << 30
 BLOCK = 64 * MiB
@@ -95,28 +95,6 @@ def filesystem(uri: str) -> tuple[pafs.FileSystem, str]:
     return fs, root
 
 
-def abort_leftovers(fs: pafs.FileSystem, uri: str) -> None:
-    """Uploads a killed run left open are invisible but billed: abort those under uri, where
-    the role may list them (one test cloud's may not; the data does not depend on it)."""
-    if not isinstance(fs, pafs.S3FileSystem):
-        return
-    bucket, _, prefix = uri.removeprefix("s3://").partition("/")
-    s3 = boto3.client("s3", region_name=fs.region)
-    aborted = 0
-    try:
-        for page in s3.get_paginator("list_multipart_uploads").paginate(Bucket=bucket,
-                                                                         Prefix=prefix + "/"):
-            for upload in page.get("Uploads", []):
-                s3.abort_multipart_upload(Bucket=bucket, Key=upload["Key"],
-                                          UploadId=upload["UploadId"])
-                aborted += 1
-    except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "AccessDenied":
-            raise
-        print(f"cannot list open uploads under {uri}: {exc}"[:300], flush=True)
-    print(f"aborted {aborted} open uploads left by an earlier run", flush=True)
-
-
 def pieces(key: str, size: int) -> Iterator[bytes]:
     data, start = block(), offset_of(key)
     for done in range(0, size, CHUNK):
@@ -173,7 +151,9 @@ def main() -> None:
     root = args.root.rstrip("/")
     started, pending = time.time(), []
     fs, base = filesystem(root)
-    abort_leftovers(fs, root)
+    if isinstance(fs, pafs.S3FileSystem):  # a killed run's parts are invisible but billed
+        bucket, _, prefix = base.partition("/")
+        abort_uploads(boto3.client("s3", region_name=fs.region), bucket, prefix + "/")
     found = fs.get_file_info(pafs.FileSelector(base, recursive=True, allow_not_found=True))
     existing = {i.path[len(base) + 1:]: i.size for i in found if i.type == pafs.FileType.File}
     print(f"{len(existing)} files already there", flush=True)

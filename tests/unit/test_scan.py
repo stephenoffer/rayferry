@@ -12,7 +12,10 @@ from rayferry.backends.posixfs import Posix
 from rayferry.meta import FileMeta, Spec
 from rayferry.scan import (
     LIMITS,
+    Page,
     ScanConfig,
+    Work,
+    _beside,
     _Collector,
     covers,
     from_table,
@@ -157,6 +160,21 @@ def test_a_name_that_leaves_the_destination_is_reported(rel: str, tmp_path: Path
     object_store = _Collector()
     object_store.decide([meta(rel)], [], ScanConfig("always", 0))
     assert [f.rel for f in object_store.small] == [rel]  # an ordinary key there
+
+
+@pytest.mark.parametrize("rel", ["train//etc/cron.d/x", "a/../../x", "n" * 300 + "/x"])
+def test_a_name_that_cannot_be_written_is_not_looked_for(rel: str, tmp_path: Path) -> None:
+    """Looking for its folder at the destination failed, and one such key stopped the run."""
+    cfg = ScanConfig("always", 0, dst_posix=True, dst_dirs=True, max_key=4095)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "f").write_text("x")
+    src = [meta(rel), meta("a/f")]
+    disk = Posix(Spec(str(tmp_path)))
+    assert [f.rel for f in _beside(disk, Page(src, []), Work(ranged=True), cfg)] == ["a/f"]
+    assert _beside(disk, Page(src[:1], [], at=rel.rpartition("/")[0]), Work(), cfg) == []
+    walked = Fsspec(Spec(f"local://{tmp_path}"))
+    found = _beside(walked, Page(src, []), Work(ranged=True), replace(cfg, dst_posix=False))
+    assert [f.rel for f in found] == ["a/f"]
 
 
 def test_filters_and_own_files() -> None:

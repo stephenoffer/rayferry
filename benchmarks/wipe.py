@@ -1,17 +1,21 @@
-"""Delete everything under a URI, such as a benchmark copy of a million objects.
+"""Delete everything under a URI, such as a benchmark copy of a million objects, with the parts
+of uploads that a tool stopped halfway left open: S3 bills for them but does not list them.
 
     python benchmarks/wipe.py s3://bucket/prefix
 """
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import boto3
 import pyarrow.fs as pafs
 from botocore.config import Config
+from botocore.exceptions import ClientError
 
 PASSES = 5  # a DeleteObjects call can succeed while failing some of its keys
 
@@ -33,8 +37,9 @@ def _wipe_s3(bucket: str, prefix: str) -> None:
         raise ValueError(f"s3://{bucket}: refusing to delete a whole bucket")
     # Adaptive retries slow down when S3 throttles, instead of giving up.
     s3 = boto3.client("s3", config=Config(retries={"mode": "adaptive", "max_attempts": 20},
-                                          max_pool_connections=8))
+                                          max_pool_connections=32))
     prefix = prefix.strip("/") + "/"  # never a sibling that shares the name's start
+    abort_uploads(s3, bucket, prefix)
     for _ in range(PASSES):
         pages = s3.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=prefix)
         with ThreadPoolExecutor(8) as pool:
@@ -46,6 +51,28 @@ def _wipe_s3(bucket: str, prefix: str) -> None:
         if not batches:
             return
     raise RuntimeError(f"s3://{bucket}/{prefix}: objects left after {PASSES} passes")
+
+
+def abort_uploads(s3: Any, bucket: str, prefix: str) -> None:
+    """Abort the uploads open under prefix, where the role may list them (one test cloud's may
+    not, and nothing copied depends on it)."""
+    def abort(upload: dict[str, Any]) -> None:
+        with contextlib.suppress(s3.exceptions.NoSuchUpload):  # it ended by itself
+            s3.abort_multipart_upload(Bucket=bucket, Key=upload["Key"],
+                                      UploadId=upload["UploadId"])
+
+    aborted = 0
+    try:
+        with ThreadPoolExecutor(32) as pool:
+            for page in s3.get_paginator("list_multipart_uploads").paginate(Bucket=bucket,
+                                                                             Prefix=prefix):
+                aborted += len(list(pool.map(abort, page.get("Uploads", []))))
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "AccessDenied":
+            raise
+        print(f"cannot list open uploads under s3://{bucket}/{prefix}", flush=True)
+    if aborted:
+        print(f"aborted {aborted} open uploads under s3://{bucket}/{prefix}", flush=True)
 
 
 if __name__ == "__main__":

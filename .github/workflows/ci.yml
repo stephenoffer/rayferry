@@ -71,16 +71,34 @@ jobs:
       - uses: astral-sh/setup-uv@v5
       - name: Start local stores
         run: |
+          # Nothing here comes from Docker Hub: it limits downloads by address, GitHub's machines
+          # share theirs, and the job then fails before any test runs.
           # MinIO no longer publishes images; moto's S3 server stands in (the suite is
           # run on real S3 by hand).
-          docker run -d -p 5000:5000 motoserver/moto:5.2.7
+          uv venv --python 3.12 /tmp/moto && uv pip install --python /tmp/moto "moto[server]==5.2.7"
+          /tmp/moto/bin/moto_server -p 5000 > /tmp/moto.log 2>&1 &
+
+          curl -sSfL --retry 5 -o /tmp/gcs.tar.gz https://github.com/fsouza/fake-gcs-server/releases/download/v1.56.1/fake-gcs-server_1.56.1_Linux_amd64.tar.gz
+          echo "0f2f9f6884417acd5cc27126a9aa237ccc627372a4aa5008b399641de6db9469  /tmp/gcs.tar.gz" | sha256sum --check
+          tar -xzf /tmp/gcs.tar.gz -C /tmp fake-gcs-server
+          /tmp/fake-gcs-server -scheme http -port 4443 -public-host localhost:4443 -filesystem-root /tmp/gcs > /tmp/gcs.log 2>&1 &
+
           docker run -d -p 10000:10000 mcr.microsoft.com/azure-storage/azurite azurite-blob --blobHost 0.0.0.0 --loose --skipApiVersionCheck
-          docker run -d -p 4443:4443 fsouza/fake-gcs-server -scheme http -port 4443 -public-host localhost:4443
-          docker run -d -p 2222:22 atmoz/sftp tester:tester-password:::upload
+
+          # SFTP from the machine's own OpenSSH, shut into a directory that only root may change.
+          sudo useradd --no-create-home --home-dir / tester
+          echo tester:tester-password | sudo chpasswd
+          sudo mkdir -p /run/sshd /srv/sftp && sudo install -d -o tester /srv/sftp/upload
+          sudo ssh-keygen -A
+          printf '%s\n' 'Port 2222' 'PasswordAuthentication yes' 'Subsystem sftp internal-sftp' \
+            'ForceCommand internal-sftp' 'ChrootDirectory /srv/sftp' | sudo tee /etc/ssh/sshd_sftp
+          sudo /usr/sbin/sshd -f /etc/ssh/sshd_sftp
       - run: uv venv --python 3.12 && uv pip install -e ".[all,test]" paramiko
       - name: Create buckets
         run: |
-          sleep 5
+          for port in 5000 4443 10000; do
+            curl -s --retry 60 --retry-delay 1 --retry-connrefused -o /dev/null http://localhost:$port/
+          done
           .venv/bin/python - <<'PY'
           import boto3, requests
           from azure.storage.blob import BlobServiceClient
