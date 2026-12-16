@@ -72,7 +72,9 @@ file inside the source is reported and left where it is, because that file is mo
   filesystem that ignores it.
 - A key ending in `/` becomes a directory on a filesystem.
 - Sparse files keep their holes between filesystems.
-- Unicode names keep their exact bytes.
+- Unicode names keep their exact bytes. A name that isn't valid UTF-8, which Linux allows, is
+  reported and left where it is. `sync` leaves such a file at the destination too. The report writes
+  the bytes that aren't valid as `\xe9`, for example.
 - Google Cloud Storage objects stored with gzip encoding are copied as stored, never unpacked.
 - Keys that aren't safe as paths, such as `a//b`, `../x` or `/etc/x`, are reported and never written
   to a filesystem or an fsspec store. Between object stores they are ordinary keys.

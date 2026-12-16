@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+import pyarrow.parquet as pq
 import pytest
 
 from rayferry import TransferError, transfer
@@ -100,6 +101,22 @@ def test_sync_keeps_what_the_source_has_but_cannot_copy(dirs: tuple[Path, Path])
         (src / "private").chmod(0o755)
     assert summary["removed"] == 1 and not (dst / "gone").exists()
     assert {"pipe", "link", "loop/x", "private/a", "private/b", "ok"} <= set(tree(dst))
+
+
+def test_names_that_are_not_utf8_are_reported_and_left(dirs: tuple[Path, Path]) -> None:
+    src, dst = dirs
+    (src / "ok").write_text("ok")
+    (dst / "gone").write_text("x")
+    try:
+        (src / os.fsdecode(b"caf\xe9")).write_text("x")
+        (dst / os.fsdecode(b"old\xe9")).write_text("x")
+    except OSError:
+        pytest.skip("this filesystem takes only UTF-8 names")
+    summary = run(src, dst, mirror=True)
+    assert set(tree(dst)) == {"ok", os.fsdecode(b"old\xe9")}
+    assert (summary["special"], summary["removed"], summary["failed"]) == (2, 1, 0)
+    reported = pq.read_table(src.parent / "state" / "failures.parquet").to_pylist()
+    assert {row["rel"] for row in reported} == {"caf\\xe9", "old\\xe9"}
 
 
 def test_a_dry_run_writes_nothing(dirs: tuple[Path, Path]) -> None:

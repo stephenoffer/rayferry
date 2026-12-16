@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import deque
 from typing import Any
 
+from rayferry.backends.base import shown
 from rayferry.meta import FileMeta
 from rayferry.scan import ScanInfo
 from rayferry.state import State
@@ -56,7 +57,8 @@ class Ledger:
         key = outcome if outcome in self.counts else "failed"
         self.counts[key] += 1
         if outcome != "skipped":
-            self.failures.append({"rel": rel, "outcome": outcome, "detail": detail[:1000]})
+            self.failures.append({"rel": shown(rel), "outcome": outcome,
+                                  "detail": shown(detail)[:1000]})
 
     def settled(self, f: FileMeta, outcome: str, detail: str = "") -> None:
         """A planned file that ended without being copied."""

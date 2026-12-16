@@ -23,7 +23,7 @@ from ray.exceptions import RayError
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import UNVERSIONED, Backend, join, unsafe
+from rayferry.backends.base import UNVERSIONED, Backend, join, shown, unsafe
 from rayferry.listing import RELIST
 from rayferry.meta import FileMeta, Spec
 from rayferry.roots import RootLost, confirm, local_root, sample
@@ -142,9 +142,10 @@ def _compare(src: Spec, dst: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Tabl
     for page in pages(d, work, here, found.work):
         have = {f.rel: f for f in page.files if not f.special and not f.rel.endswith("/")
                 and wanted(f.rel, here) and fits(f, cfg)}  # folder markers stay
-        gone, unsure = lacking(s, sorted(have), cfg)
+        odd = {rel: "not-utf8" for rel in have if shown(rel) != rel}
+        gone, unsure = lacking(s, sorted(have.keys() - odd.keys()), cfg)
         extra += [have[rel] for rel in gone]
-        found.unsure |= unsure
+        found.unsure |= unsure | odd
     still_there(s, d)
     found.count = len(extra)
     return to_table(extra), found
