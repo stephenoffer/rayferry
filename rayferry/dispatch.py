@@ -520,8 +520,9 @@ class Dispatcher:
     def _over(self) -> bool:
         """Whether nothing is left to wait for. Not for a unit whose twin has finished its
         work: one request can hang for a minute, and if it goes through it writes the same
-        file whole. Except to a filesystem, where killing it could leave a temporary file."""
-        waiting = [f for f in self.flights.values() if not f.done or self.cfg.dst_posix]
+        file whole. Except to a store with directories, such as a disk or SFTP, where files
+        are written under a temporary name that killing it could leave behind."""
+        waiting = [f for f in self.flights.values() if not f.done or self.cfg.dst_dirs]
         finished = not self.listing.busy and self.plan.empty()
         return not waiting and not self.listing.running and bool(finished or self.stopping)
 

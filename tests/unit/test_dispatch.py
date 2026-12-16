@@ -126,11 +126,11 @@ def test_a_copy_ends_without_waiting_for_a_unit_whose_twin_is_done() -> None:
     d.plan, d.stopping = SimpleNamespace(empty=lambda: True), ""
     stuck = Flight(cast(Any, None), cast(Any, None), 0.0)
     d.flights = {"ref": stuck}
-    d.cfg = SimpleNamespace(dst_posix=False)
+    d.cfg = SimpleNamespace(dst_dirs=False)
     assert not d._over()  # nobody has done its work yet
     stuck.done = True
     assert d._over()
-    d.cfg.dst_posix = True  # killed there, it could leave its temporary file behind
+    d.cfg.dst_dirs = True  # killed there, it could leave its temporary file behind
     assert not d._over()
     d.flights = {}
     assert d._over()
