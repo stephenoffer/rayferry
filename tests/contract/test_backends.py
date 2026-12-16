@@ -22,7 +22,7 @@ import google_crc32c
 import pytest
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import Backend, MiB
+from rayferry.backends.base import CHANGED, Backend, MiB
 from rayferry.meta import FileMeta, Kind, Spec
 from rayferry.roots import RootLost
 from rayferry.scan import ScanConfig
@@ -33,14 +33,15 @@ ENV = {"s3": "RAYFERRY_TEST_S3", "gcs": "RAYFERRY_TEST_GCS", "azure": "RAYFERRY_
        "sftp": "RAYFERRY_TEST_SFTP"}
 CONFIGURED = ["posix", *(name for name, env in ENV.items() if os.environ.get(env))]
 CAPS = {
-    "posix": {"conditional", "versions", "multipart", "copy"},
-    "s3": {"conditional", "versions", "multipart", "copy", "seekable"},
-    "gcs": {"conditional", "versions", "multipart", "copy", "seekable"},
-    "azure": {"conditional", "versions", "multipart", "copy"},
-    "sftp": set(),
+    "posix": {"conditional", "versions", "deletes", "multipart", "copy"},
+    "s3": {"conditional", "versions", "deletes", "multipart", "copy", "seekable"},
+    "gcs": {"conditional", "versions", "deletes", "multipart", "copy", "seekable"},
+    "azure": {"conditional", "versions", "deletes", "multipart", "copy"},
+    "sftp": {"versions", "deletes"},
 }
 if os.environ.get("STORAGE_EMULATOR_HOST"):  # fake-gcs-server has no XML multipart API and
-    CAPS["gcs"] -= {"multipart", "versions"}  # ignores generation preconditions on reads
+    # ignores generation preconditions on reads and deletes
+    CAPS["gcs"] -= {"multipart", "versions", "deletes"}
 
 
 def stores_with(capability: str) -> list[str]:
@@ -67,7 +68,7 @@ def wipe(backend: Backend) -> None:
     files, dirs = backend.list_dir("")
     for d in dirs:
         files += backend.list_dir(d)[0]
-    backend.delete([f.rel for f in files])
+    backend.delete({f.rel: None for f in files})
 
 
 @pytest.fixture
@@ -106,7 +107,7 @@ def test_declared_capabilities(name: str, tmp_path: Path) -> None:
                                      ("multipart", b.caps.multipart),
                                      ("seekable", b.caps.seekable),
                                      ("copy", other.can_copy_from(b))) if has}
-    expected = CAPS[name] - {"versions"}
+    expected = CAPS[name] - {"versions", "deletes"}
     if name == "gcs" and os.environ.get("STORAGE_EMULATOR_HOST"):
         declared -= {"multipart"}
     assert declared == expected
@@ -169,6 +170,35 @@ def test_multipart_any_order_with_checksums(store: Backend) -> None:
 
 
 @every("multipart")
+def test_completing_twice_is_completing_once(store: Backend) -> None:
+    """The reply to a completion can be lost. Trying again found no upload, or with
+    no-clobber our own file in the way, and the whole file was sent again or left out."""
+    if not store.network:
+        pytest.skip("only a reply over a network is lost")
+    data = os.urandom(5 * MiB) + b"end"
+    for no_clobber in (False, True):
+        for crc in (google_crc32c.value(data), None):
+            meta = FileMeta("twice", len(data), version="v")
+            upload = store.mpu_start("twice", {}, meta, crc is not None)
+            parts = []
+            for n, start, end in ((1, 0, 5 * MiB), (2, 5 * MiB, len(data))):
+                part_crc = None if crc is None else google_crc32c.value(data[start:end])
+                etag = store.mpu_part("twice", upload, n, start, data[start:end], part_crc)
+                parts.append((n, etag, end - start, part_crc))
+            for _ in range(2):
+                store.mpu_complete("twice", upload, parts, {}, meta, crc, no_clobber)
+            assert store.read("twice", 0, None, None)[0] == data
+            put(store, "twice", b"another's")
+            with pytest.raises(Exception) as err:
+                store.mpu_complete("twice", upload, parts, {}, meta, crc, no_clobber)
+            # moto fails here with a 500; tests/unit/test_completing.py has S3's own replies
+            assert store.classify(err.value).kind in (Kind.EXISTS, Kind.NOT_FOUND) or (
+                name_of(store) == "s3" and os.environ.get("RAYFERRY_TEST_S3_ENDPOINT"))
+            assert store.read("twice", 0, None, None)[0] == b"another's"
+            store.delete({"twice": None})
+
+
+@every("multipart")
 def test_abort_leaves_nothing(store: Backend) -> None:
     meta = FileMeta("ab", 6 * MiB)
     upload = store.mpu_start("ab", {}, meta, False)
@@ -187,7 +217,7 @@ def test_server_side_copy(store: Backend) -> None:
         other.copy(store, "c", meta, False)
         assert other.read("c", 0, None, None)[0] == data
         if other.caps.copy_part and "multipart" in CAPS[name_of(store)]:
-            other.delete(["c"])
+            other.delete({"c": None})
             upload = other.mpu_start("c", {}, meta, False)
             first = other.copy_part(store, "c", upload, 1, 0, 6 * MiB, meta.version)
             second = other.copy_part(store, "c", upload, 2, 6 * MiB, len(data), meta.version)
@@ -204,6 +234,21 @@ def name_of(store: Backend) -> str:
     return {"file": "posix", "s3": "s3", "gs": "gcs", "az": "azure"}.get(scheme, "sftp")
 
 
+@every("copy")
+def test_a_part_is_copied_from_the_version_asked_for(store: Backend, tmp_path: Path) -> None:
+    if not store.caps.copy_part or "multipart" not in CAPS[name_of(store)]:
+        pytest.skip("copies whole files only")
+    other = open_backend(spec_for(name_of(store), tmp_path, uuid.uuid4().hex[:12]))
+    other.mkdir("")
+    old = put(store, "c", os.urandom(6 * MiB))
+    put(store, "c", os.urandom(6 * MiB))
+    upload = other.mpu_start("c", {}, old, False)
+    with pytest.raises(Exception) as err:
+        other.copy_part(store, "c", upload, 1, 0, 6 * MiB, old.version)
+    assert store.classify(err.value).kind is Kind.PRECONDITION
+    other.mpu_abort("c", upload)
+
+
 @every("seekable")
 def test_ranged_listing(store: Backend) -> None:
     for i in range(10):
@@ -216,12 +261,49 @@ def test_ranged_listing(store: Backend) -> None:
 
 
 @every()
+def test_a_walk_takes_in_names_with_empty_parts(store: Backend) -> None:
+    """On Azure, "a//b/2" made the folder "a" its own subfolder, and the walk never ended."""
+    if store.caps.dirs or store.caps.seekable:
+        pytest.skip("cannot hold such names, or is listed by range")
+    names = ["/c", "a/1", "a//b/2"]
+    for rel in names:
+        put(store, rel, b"x")
+    todo, seen = [""], list[str]()
+    for _ in range(10):
+        if todo:
+            files, dirs = store.list_dir(todo.pop())
+            seen += [f.rel for f in files]
+            todo += dirs
+    assert not todo and sorted(seen) == sorted(names)
+
+
+@every()
 def test_delete_in_batches(store: Backend) -> None:
     for i in range(5):
         put(store, f"d{i}", b"x")
-    failed = store.delete([f"d{i}" for i in range(5)] + ["never-existed"])
-    assert failed == []
+    kept = store.delete(dict.fromkeys([f"d{i}" for i in range(5)] + ["never-existed"]))
+    assert kept == {}
     assert all(store.head(f"d{i}") is None for i in range(5))
+
+
+@every("deletes")
+def test_delete_keeps_what_has_changed_since(store: Backend) -> None:
+    """A move deletes the source it copied, not a newer file written under that name."""
+    old = {rel: put(store, rel, b"old").version for rel in ("same", "new", "gone")}
+    assert all(old.values())
+    put(store, "new", b"newer")
+    store.delete({"gone": None})
+    kept = store.delete(old)
+    assert list(kept) == ["new"] and CHANGED in kept["new"]
+    assert store.head("same") is None and store.read("new", 0, None, None)[0] == b"newer"
+    assert [f.rel for f in store.list_dir("")[0]] == ["new"]  # and no temporary names
+
+
+@every("versions")
+def test_listings_and_heads_agree_on_the_version(store: Backend) -> None:
+    put(store, "v", b"x")
+    [listed], head = store.list_dir("")[0], store.head("v")
+    assert head is not None and listed.version == head.version
 
 
 @every()
@@ -236,7 +318,7 @@ def test_a_sync_knows_what_any_store_lacks(store: Backend) -> None:
         assert not unsure
     still_there(store, store)
     for rel in ("a", "b/c", "b/e/f", "z"):
-        store.delete([rel])
+        store.delete({rel: None})
     with pytest.raises(RootLost):
         still_there(replaced(store, "nothing/here"), store)
 

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
+import hashlib
 import os
 import socket
 from collections.abc import Callable, Mapping, Sequence
@@ -16,6 +18,10 @@ Attrs = Mapping[str, str]
 MiB = 1 << 20
 GiB = 1 << 30
 TiB = 1 << 40
+
+
+CHANGED = "kept: it has changed since it was read"
+UNVERSIONED = "kept: the store gives nothing to tell whether it has changed since it was read"
 
 
 class SourceChanged(Exception):
@@ -116,9 +122,10 @@ class Backend(Protocol):
 
     def rename_from(self, src: Backend, rel: str, meta: FileMeta, no_clobber: bool) -> None: ...
 
-    def delete(self, rels: Sequence[str]) -> list[str]:
-        """Delete paths. Raise what is worth retrying (deleting again is harmless); return
-        the paths that cannot be deleted. Missing paths count as deleted."""
+    def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        """Delete each path if it is still the version given (None: whatever it is now). Raise
+        what is worth retrying (deleting again is harmless); return the paths that were kept,
+        with why. Missing paths count as deleted."""
         ...
 
     def classify(self, exc: BaseException) -> Classified: ...
@@ -206,7 +213,8 @@ def classify_os(exc: BaseException) -> Classified:
         return Classified(Kind.TRANSIENT)
     if isinstance(exc, FileExistsError):
         return Classified(Kind.EXISTS)
-    if isinstance(exc, FileNotFoundError):
+    if isinstance(exc, FileNotFoundError) or (  # smbprotocol's own error is not one
+            isinstance(exc, OSError) and exc.errno == errno.ENOENT):
         return Classified(Kind.NOT_FOUND)
     if isinstance(exc, PermissionError):
         return Classified(Kind.PERMANENT)
@@ -221,19 +229,73 @@ def classify_os(exc: BaseException) -> Classified:
     return Classified(Kind.PERMANENT)
 
 
-def delete_each(b: Backend, rels: Sequence[str], one: Callable[[str], object]) -> list[str]:
+def confirm_version(src: Backend, rel: str, version: str | None) -> None:
+    """After a copy that the store could not be held to one version for: if the source still
+    is that version, it was throughout."""
+    if version:
+        now = src.head(rel)
+        if now is None or now.version != version:
+            raise SourceChanged(rel)
+
+
+def aside(path: str) -> str:
+    """Tag of the temporary name that a delete gives a file. It follows from the file's name, so
+    that a retry finds what an earlier try left there."""
+    name = path.rpartition("/")[2].encode("utf-8", "surrogateescape")
+    return f"old-{hashlib.sha256(name).hexdigest()[:16]}"
+
+
+def hidden(exc: Exception, taken: str) -> OSError:
+    """A file taken aside could not go back: say where it is. Never "not found", which would
+    count it as deleted."""
+    code = getattr(exc, "errno", None)
+    return OSError(errno.EIO if code in (None, errno.ENOENT) else code,
+                   f"the file may now be named {taken.rpartition('/')[2]}: {exc}")
+
+
+def delete_aside(rel: str, version: str, path: str, taken: str, look: Callable[[str], str | None],
+                 rename: Callable[[str, str], object], remove: Callable[[str], object],
+                 put_back: Callable[[str, str], bool]) -> None:
+    """Delete a file if it is still this version, where no request can say so: take it out of
+    reach first, then look at what was taken. A file put in its place in between is seen, and
+    goes back; so does any file that an error leaves there, or a retry would find nothing at
+    path and count it as deleted."""
+    put_back(taken, path)  # from an earlier try that was cut short
+    if look(path) != version:
+        raise SourceChanged(rel)
+    same = False
+    try:
+        with contextlib.suppress(FileNotFoundError):  # NFS can say this of one that worked
+            rename(path, taken)
+        with contextlib.suppress(FileNotFoundError):  # gone, or a link to nothing: not our file
+            same = look(taken) == version
+        if same:
+            remove(taken)
+            return
+    except BaseException:
+        put_back(taken, path)
+        raise
+    if not put_back(taken, path):
+        look(path)  # not found: someone else deleted it
+    raise SourceChanged(rel)
+
+
+def delete_each(b: Backend, old: Mapping[str, str | None],
+                one: Callable[[str, str | None], object]) -> dict[str, str]:
     """Backend.delete for stores that delete one path per request."""
-    failed = []
-    for rel in rels:
+    kept = {}
+    for rel, version in old.items():
         try:
-            one(rel)
+            one(rel, version)
         except Exception as exc:
             c = b.classify(exc)
             if c.retryable:
                 raise
-            if c.kind is not Kind.NOT_FOUND:
-                failed.append(rel)
-    return failed
+            if c.kind is Kind.PRECONDITION:
+                kept[rel] = f"{CHANGED}{f': {exc}' if str(exc) != rel else ''}"[:300]
+            elif c.kind is not Kind.NOT_FOUND:
+                kept[rel] = f"{type(exc).__name__}: {exc}"[:300]
+    return kept
 
 
 def http_class(status: int, retry_after: float | None = None) -> Classified:

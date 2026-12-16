@@ -194,7 +194,7 @@ class NodeProbe:
             if d.caps.multipart:
                 upload = patiently(d, d.mpu_start, probe, {}, meta, False)
                 patiently(d, d.mpu_abort, probe, upload)
-            if patiently(d, d.delete, [probe]):  # allowed to write but not to delete
+            if patiently(d, d.delete, {probe: None}):  # allowed to write but not to delete
                 out.notes.append(f"could not delete the preflight object {probe} on the "
                                  "destination")
             patiently(d, d.flush)

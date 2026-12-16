@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-s3 = ["boto3>=1.36"]
+s3 = ["boto3>=1.40.61"]  # conditional copies and deletes
 gcs = ["google-cloud-storage>=3", "google-auth>=2.20", "requests>=2.31"]
 azure = ["azure-storage-blob>=12.20", "azure-identity>=1.15"]
 all = ["rayferry[s3,gcs,azure]"]

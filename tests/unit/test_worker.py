@@ -1,9 +1,15 @@
 """Pacing inside a unit."""
 
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
+
 import pytest
 
 from rayferry import worker
-from rayferry.worker import TokenBucket
+from rayferry.backends.posixfs import Posix
+from rayferry.meta import Classified, FileMeta, Kind, Op, OpKind, Spec
+from rayferry.worker import Ctx, Meter, PhaseError, TokenBucket
 
 
 def test_a_units_first_wave_starts_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -19,3 +25,31 @@ def test_a_units_first_wave_starts_at_once(monkeypatch: pytest.MonkeyPatch) -> N
         bucket.take()
     with pytest.raises(AssertionError):
         bucket.take()  # the eleventh is paced
+
+
+def test_a_delete_for_an_earlier_attempt_looks_at_the_copies_first(tmp_path: Path) -> None:
+    """Between the two attempts anything may have happened to them."""
+    src, dst = Posix(Spec(str(tmp_path / "s"))), Posix(Spec(str(tmp_path / "d")))
+    for side, files in (("s", {"ok": "1", "lost": "2", "cut": "33"}),
+                        ("d", {"ok": "1", "cut": "3"})):
+        (tmp_path / side).mkdir()
+        for rel, text in files.items():
+            (tmp_path / side / rel).write_text(text)
+    spent = tuple(cast(FileMeta, src.head(rel)) for rel in ("ok", "lost", "cut"))
+    op = Op(OpKind.DELETE, spent=spent, check=True)
+    r = worker._execute(0, op, Ctx(cast(Any, None), src, dst, Meter()), TokenBucket(100.0, 1))
+    assert {rel for rel, _ in r.kept} == {"lost", "cut"}
+    assert sorted(p.name for p in (tmp_path / "s").iterdir()) == ["cut", "lost"]
+
+
+def test_a_part_that_comes_back_short_is_not_written() -> None:
+    """Stores that answer with fewer bytes than asked made a file with a hole in its middle."""
+    written: list[bytes] = []
+    src = SimpleNamespace(endpoint="s3://s", read=lambda *_: (b"half", {}),
+                          classify=lambda exc: Classified(Kind.TRANSIENT))
+    dst = SimpleNamespace(endpoint="s3://d", mpu_part=lambda *a: written.append(a[4]))
+    x = Ctx(cast(Any, SimpleNamespace(verify=False)), cast(Any, src), cast(Any, dst), Meter())
+    f = FileMeta("f", 100, version="v")
+    with pytest.raises(PhaseError) as err:
+        worker._part(0, Op(OpKind.PART, f, start=0, end=8, part=1, upload_id="u"), f, x)
+    assert err.value.classified.kind is Kind.PRECONDITION and written == []

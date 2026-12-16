@@ -7,7 +7,7 @@ import errno
 import os
 import stat
 import uuid
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 import google_crc32c
 import psutil
@@ -18,10 +18,13 @@ from rayferry.backends.base import (
     ChecksumMismatch,
     SourceChanged,
     Writer,
+    aside,
     check_options,
     checked,
     classify_os,
+    delete_aside,
     delete_each,
+    hidden,
     join,
     option,
     split_uri,
@@ -62,6 +65,15 @@ def fstype(path: str) -> str:
 
 def _version(st: os.stat_result) -> str:
     return f"{st.st_ino}:{st.st_mtime_ns}:{st.st_size}"
+
+
+def _there(path: str) -> bool:
+    """os.path.lexists, which takes any error for a no."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _write_all(fd: int, data: bytes | memoryview, offset: int) -> None:
@@ -243,8 +255,26 @@ class Posix:
             os.close(fd)
 
     def _tmp(self, final: str, tag: str) -> str:
-        head, tail = os.path.split(final)
-        return os.path.join(head, f".{tail}.rayferry-{tag}.tmp")
+        """A name beside final, not made from its name, which may be as long as names can be."""
+        return os.path.join(os.path.dirname(final), f".rayferry-{tag}.tmp")
+
+    def _publish(self, path: str, final: str, no_clobber: bool,
+                 unlink: Callable[[], None] | None = None) -> None:
+        """Give a finished file its final name, in one step. unlink: how to remove its old
+        name, if someone else may have put another file there."""
+        if not no_clobber:
+            os.replace(path, final)
+            return
+        try:
+            os.link(path, final, follow_symlinks=False)  # fails if final exists: no race
+        except OSError as exc:
+            if exc.errno not in _NO_LINK:
+                raise
+            if _there(final):
+                raise FileExistsError(final) from exc
+            os.replace(path, final)
+        else:
+            unlink() if unlink else os.unlink(path)
 
     def _place(self, tmp: str, final: str, meta: FileMeta, no_clobber: bool) -> None:
         """Give the finished temp file its mode and mtime, then move it into place."""
@@ -253,18 +283,7 @@ class Posix:
             if meta.mtime:
                 ns = int(meta.mtime * 1e9)
                 os.utime(tmp, ns=(ns, ns))
-            if not no_clobber:
-                os.replace(tmp, final)
-            else:
-                try:
-                    os.link(tmp, final)  # fails if final exists: no check-then-write race
-                    os.unlink(tmp)
-                except OSError as exc:
-                    if exc.errno not in _NO_LINK:
-                        raise
-                    if os.path.lexists(final):
-                        raise FileExistsError(final) from exc
-                    os.replace(tmp, final)
+            self._publish(tmp, final, no_clobber)
         except BaseException:
             if os.path.lexists(tmp):
                 os.unlink(tmp)
@@ -349,8 +368,12 @@ class Posix:
         self._place(tmp, final, meta, no_clobber)
 
     def mpu_abort(self, rel: str, upload_id: str) -> None:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(self._tmp(self.path(rel), upload_id))
+        head, tail = os.path.split(self.path(rel))
+        for name in (f".rayferry-{upload_id}.tmp", f".{tail}.rayferry-{upload_id}.tmp"):  # 0.1's
+            path = os.path.join(head, name)
+            with contextlib.suppress(FileNotFoundError):
+                if os.path.lexists(path):  # or the name is too long to exist
+                    os.unlink(path)
 
     def can_copy_from(self, src: object) -> bool:
         return isinstance(src, Posix)
@@ -398,6 +421,8 @@ class Posix:
                 os.fsync(dfd)
             finally:
                 os.close(dfd)
+            if version and _version(os.fstat(sfd)) != version:
+                raise SourceChanged(rel)
         finally:
             os.close(sfd)
         return str(number)
@@ -405,17 +430,51 @@ class Posix:
     def rename_from(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
         assert isinstance(src, Posix)
         source, final = src.path(rel), self.path(rel)
-        if meta.version and _version(os.lstat(source)) != meta.version:
+        try:
+            now = os.lstat(source)
+        except FileNotFoundError:  # unless an earlier try was cut short deleting it
+            if not src._put_back(src._tmp(source, aside(source)), source):
+                raise
+            now = os.lstat(source)
+        if meta.version and _version(now) != meta.version:
             raise SourceChanged(rel)  # or is a link now, which must not be what moves
-        if no_clobber:
-            os.link(source, final)
-            os.unlink(source)
-        else:
-            os.rename(source, final)
+        try:
+            self._publish(source, final, no_clobber, lambda: src._unlink(rel, meta.version))
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            self.copy(src, rel, meta, no_clobber)  # a directory below is a mount of its own
+            src._unlink(rel, meta.version)
         self._dirs.update((os.path.dirname(final), os.path.dirname(source)))
 
-    def delete(self, rels: Sequence[str]) -> list[str]:
-        return delete_each(self, rels, lambda rel: os.unlink(self.path(rel)))
+    def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        return delete_each(self, old, self._unlink)
+
+    def _unlink(self, rel: str, version: str | None) -> None:
+        """Delete a file if it is still this version. (Someone who holds it open can still write
+        to it after the check.)"""
+        path = self.path(rel)
+        if version is None:
+            os.unlink(path)
+            return
+        delete_aside(rel, version, path, self._tmp(path, aside(path)),
+                     lambda p: _version(os.stat(p)), os.rename, os.unlink, self._put_back)
+
+    def _put_back(self, taken: str, path: str) -> bool:
+        """Give a file that a delete took aside its name back. False if there is none."""
+        try:
+            os.lstat(taken)
+            self._publish(taken, path, no_clobber=True)
+        except FileNotFoundError:
+            return False
+        except FileExistsError:  # another took its place: keep both
+            if not os.path.samestat(os.lstat(taken), os.lstat(path)):
+                raise SourceChanged(
+                    f"a version of it is now named {os.path.basename(taken)}") from None
+            os.unlink(taken)  # one file with both names: an earlier try got halfway
+        except OSError as exc:
+            raise hidden(exc, taken) from exc
+        return True
 
     def classify(self, exc: BaseException) -> Classified:
         return classify_os(exc)

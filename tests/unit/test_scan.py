@@ -12,8 +12,12 @@ from rayferry.backends.posixfs import Posix
 from rayferry.meta import FileMeta, Spec
 from rayferry.scan import (
     LIMITS,
+    Page,
     ScanConfig,
+    Work,
+    _beside,
     _Collector,
+    covers,
     from_table,
     needs_copy,
     pieces,
@@ -73,8 +77,34 @@ def test_overwrite_policy() -> None:
     assert needs_copy(meta("a", 10, mtime=500.0), meta("a", 10, mtime=200.0), CFG)
     assert needs_copy(meta("a", 10, crc=1), meta("a", 10, crc=2, mtime=999.0), CFG)
     assert not needs_copy(meta("a", 10, crc=1), meta("a", 10, crc=1), CFG)
-    resumed = ScanConfig(overwrite="always", run_start=150.0)
-    assert not needs_copy(src, meta("a", 10, changed=160.0), resumed)  # written by this run
+
+
+def test_only_a_resumed_attempt_trusts_what_the_run_wrote() -> None:
+    """The destination's clock was enough: a file that someone else had just written passed
+    for this run's, even with --overwrite always, with another checksum or an older source."""
+    for overwrite in ("always", "if-different"):
+        resumed = ScanConfig(overwrite=overwrite, run_start=150.0, resumed=True)
+        written = meta("a", mtime=160.0, changed=160.0)
+        assert not needs_copy(meta("a"), written, resumed)
+        assert needs_copy(meta("a", crc=1), replace(written, crc32c=2), resumed)
+        assert needs_copy(meta("a", mtime=200.0), written, resumed)  # changed since its copy
+        assert needs_copy(meta("a", 11), written, resumed)
+    always = ScanConfig(overwrite="always", run_start=150.0)
+    assert needs_copy(meta("a"), meta("a", changed=160.0), always)  # this run's first attempt
+    resumed = replace(always, resumed=True)
+    assert needs_copy(meta("a"), meta("a", changed=140.0), resumed)  # from before the run
+    assert needs_copy(meta("a", changed=158.0), meta("a", changed=160.0), resumed)  # too close
+    # a copy that keeps the source's old mtime, and a source whose content changed since: the
+    # times a filesystem keeps for itself tell
+    assert needs_copy(meta("a", changed=200.0), meta("a", changed=160.0), resumed)
+
+
+def test_a_file_the_filters_leave_out_is_another_runs_business() -> None:
+    cfg = ScanConfig("always", 0, include=("a*",), min_size=10, max_size=20)
+    assert covers("a1", 15, cfg) and not covers("b1", 15, cfg)
+    assert not covers("a1", 9, cfg) and not covers("a1", 21, cfg)
+    assert not covers("a1", 15, replace(cfg, modified_after=1.0))  # its age is not known
+    assert not covers("a1", 15, replace(cfg, modified_before=1.0))
 
 
 file_lists = st.lists(st.tuples(st.text("abc/", min_size=1, max_size=6),
@@ -130,6 +160,21 @@ def test_a_name_that_leaves_the_destination_is_reported(rel: str, tmp_path: Path
     object_store = _Collector()
     object_store.decide([meta(rel)], [], ScanConfig("always", 0))
     assert [f.rel for f in object_store.small] == [rel]  # an ordinary key there
+
+
+@pytest.mark.parametrize("rel", ["train//etc/cron.d/x", "a/../../x", "n" * 300 + "/x"])
+def test_a_name_that_cannot_be_written_is_not_looked_for(rel: str, tmp_path: Path) -> None:
+    """Looking for its folder at the destination failed, and one such key stopped the run."""
+    cfg = ScanConfig("always", 0, dst_posix=True, dst_dirs=True, max_key=4095)
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "f").write_text("x")
+    src = [meta(rel), meta("a/f")]
+    disk = Posix(Spec(str(tmp_path)))
+    assert [f.rel for f in _beside(disk, Page(src, []), Work(ranged=True), cfg)] == ["a/f"]
+    assert _beside(disk, Page(src[:1], [], at=rel.rpartition("/")[0]), Work(), cfg) == []
+    walked = Fsspec(Spec(f"local://{tmp_path}"))
+    found = _beside(walked, Page(src, []), Work(ranged=True), replace(cfg, dst_posix=False))
+    assert [f.rel for f in found] == ["a/f"]
 
 
 def test_filters_and_own_files() -> None:

@@ -26,6 +26,7 @@ from rayferry.pack import LIMITS, queue_of
 from rayferry.roots import confirm, leads_inside, local_root
 
 BUDGET = 20_000  # keys one task lists before handing the rest back
+CLOCK_SLACK = 5.0  # seconds that the clocks of two stores, and of the driver, may differ
 WALK_CHUNK = 16  # directories handed to one follow-up task
 LOW, BASE, WIDTH = 0x20, 0x7E - 0x20 + 3, 6  # printable ASCII digits for range boundaries
 
@@ -42,7 +43,8 @@ class Work:
 @dataclass(frozen=True, slots=True)
 class ScanConfig:
     overwrite: str  # never | if-different | always
-    run_start: float
+    run_start: float  # when this run's first attempt began
+    resumed: bool = False  # and this attempt is not that one
     include: tuple[str, ...] = ()
     exclude: tuple[str, ...] = ()
     skip: tuple[str, ...] = ()  # what the source holds that is not data: the destination, if
@@ -152,14 +154,16 @@ def needs_copy(src: FileMeta, dst: FileMeta | None, cfg: ScanConfig) -> bool:
         return True
     if cfg.overwrite == "never":
         return False
-    if dst.changed >= cfg.run_start and dst.size == src.size:
-        return False  # written by an earlier attempt of this run
+    crcs = src.crc32c is not None and dst.crc32c is not None
+    if dst.size != src.size or (crcs and src.crc32c != dst.crc32c):
+        return True
+    if cfg.resumed and dst.changed >= cfg.run_start and (
+            max(src.mtime, src.changed) + CLOCK_SLACK <= dst.changed):
+        return False  # written by an earlier attempt, and the source is no newer
     if cfg.overwrite == "always":
         return True
-    if dst.size != src.size:
-        return True
-    if src.crc32c is not None and dst.crc32c is not None:
-        return src.crc32c != dst.crc32c
+    if crcs:
+        return False
     return src.mtime > dst.mtime + 1.0  # the source changed after the destination was written
 
 
@@ -195,6 +199,13 @@ def fits(f: FileMeta, cfg: ScanConfig) -> bool:
             and (cfg.modified_before is None or f.mtime <= cfg.modified_before))
 
 
+def covers(rel: str, size: int, cfg: ScanConfig) -> bool:
+    """Whether the filters take in a file known only by name and size. Not if they ask its age."""
+    return (wanted(rel, cfg) and cfg.min_size <= size
+            and (cfg.max_size is None or size <= cfg.max_size)
+            and not cfg.modified_after and cfg.modified_before is None)
+
+
 def _problem(f: FileMeta, cfg: ScanConfig, dirs: set[str]) -> str:
     if f.special:
         return f.special
@@ -205,7 +216,8 @@ def _problem(f: FileMeta, cfg: ScanConfig, dirs: set[str]) -> str:
     if f.size > cfg.max_object:
         return "too-large"
     if cfg.dst_prefix_bytes + len(f.rel.encode()) > cfg.max_key or (
-            cfg.dst_posix and any(len(part.encode()) > 255 for part in f.rel.split("/"))):
+            (cfg.dst_posix or cfg.dst_dirs) and any(
+                len(part.encode()) > 255 for part in f.rel.split("/"))):
         return "name-too-long"
     if cfg.dst_posix and f.rel in dirs:
         return "file-dir-conflict"  # a key that is also a prefix ("a" and "a/b")
@@ -300,8 +312,9 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work]) -> Iterator
 
 
 def _beside(dst: Backend, page: Page, work: Work, cfg: ScanConfig) -> list[FileMeta]:
-    """The destination's side of a source page, by the cheapest means the store offers."""
-    files = page.files
+    """The destination's side of a source page, by the cheapest means the store offers. Files
+    that cannot be written there are only reported: looking for some of their names fails."""
+    files = [f for f in page.files if not _problem(f, cfg, set())]
     if not work.ranged:
         return dst.list_dir(page.at)[0] if files else []
     if dst.caps.seekable:

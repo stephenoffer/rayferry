@@ -75,6 +75,33 @@ variable `VAR` as `NAME`, which is the way to supply a password:
 rayferry copy sftp://host/data /mnt/data --src-opt username=me --src-opt password_env=SFTP_PASSWORD
 ```
 
+## Deleting
+
+`move` deletes the version of a file that it copied, and `sync` the version that it listed. If the
+file has been replaced since, it stays and is reported.
+
+| Store | How |
+|---|---|
+| S3 | The delete names the object's ETag. The credentials need `s3:GetObject` as well as `s3:DeleteObject`. |
+| Other stores with S3's API | The same, after a look at the object, because some ignore the ETag. With `conditional=false`, only the look. |
+| Google Cloud Storage, Azure | The delete names the object's generation or ETag. |
+| Filesystems, SFTP, HDFS, SMB | The file is renamed, checked, and then deleted. If it turns out to be a new one, it gets its name back. |
+| Other fsspec stores | A look just before the delete. |
+
+If a store gives no size for a file, the file stays and is reported.
+
+HDFS and SMB haven't been tested against real servers. A copy to SMB or WebHDFS can't replace a file
+that already exists: it is reported as failed.
+
+Three gaps are left:
+
+- On a filesystem, a program that has the file open can still write to it after the check.
+- fsspec stores tell versions apart by size and modification time, so a new file with both the same
+  is taken for the old one.
+- Where files are renamed first, a worker killed before the check leaves the file in the same folder
+  as `.rayferry-old-*.tmp`. A retry in the same run settles it, but later runs don't list such names.
+  If an error keeps a file from getting its name back, the report gives the hidden name.
+
 ## Copies inside one store
 
 With `--server-side auto`, the default, the store does the copying when it can and the bytes never

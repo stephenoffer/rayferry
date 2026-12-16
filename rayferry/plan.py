@@ -6,9 +6,10 @@ import heapq
 import logging
 import os
 from collections import deque
+from collections.abc import Callable
 from typing import Any
 
-from rayferry.backends.base import Backend, GiB
+from rayferry.backends.base import CHANGED, UNVERSIONED, Backend, GiB
 from rayferry.crc import crc32c_combine
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome
@@ -25,15 +26,18 @@ _WHOLE = (OpKind.FILE, OpKind.COPY, OpKind.RENAME, OpKind.STREAM)
 
 class Plan:
     def __init__(self, route: Route, src: Backend, state: State, ledger: Ledger, move: bool,
-                 verify: bool) -> None:
+                 verify: bool, covers: Callable[[str, int], bool] = lambda rel, size: True,
+                 ) -> None:
+        self.covers = covers  # whether this run's filters take in a file of this name and size
         self.route, self.src, self.state, self.ledger = route, src, state, ledger
         self.move, self.verify = move, verify
         self.queues = Queues()
         self.waiting: list[tuple[int, str, FileMeta]] = []  # large files not yet started
         self.streams: deque[Op] = deque()
-        self.deletes: list[str] = []
+        self.deletes: list[FileMeta] = []  # sources whose copies are done
+        self.owed = dict(state.deletes) if move else {}  # and those from an earlier attempt
         self.tries: dict[tuple[str, int, bool], int] = {}  # by path, part, and whether lost
-        self.delete_tries: dict[tuple[str, ...], int] = {}
+        self.delete_tries: dict[str, int] = {}  # by the first path of the batch
 
     def empty(self) -> bool:
         return self.queues.empty() and not self.waiting and not self.streams and not self.deletes
@@ -49,6 +53,8 @@ class Plan:
         for f in files:
             if count:
                 self.ledger.planned(f)
+            if self.owed.pop(f.rel, None) is not None:  # its copy is not good, then
+                self.state.settled(f.rel)
             whole = r.rename or (r.copy and (f.size <= COPY_WHOLE or not r.caps.copy_part))
             if f.size < LIMITS[-1] or whole:  # big files that cannot be split start first
                 # A rename would move the link itself: copy what it names, then delete the link.
@@ -61,7 +67,7 @@ class Plan:
 
     def _add_large(self, f: FileMeta) -> None:
         old = self.state.uploads.get(f.rel)
-        if old and old["size"] == f.size and old["version"] == f.version:
+        if old and self._usable(old, f):
             large = Large(f, upload_id=old["upload_id"],
                           attrs=tuple((k, v) for k, v in old.get("attrs", [])))
             large.parts = {int(n): (s, e) for n, (s, e) in old["parts"].items()}
@@ -76,6 +82,19 @@ class Plan:
             self._abort(f, old["upload_id"])
         heapq.heappush(self.waiting, (-f.size, f.rel, f))
 
+    def _usable(self, old: dict[str, Any], f: FileMeta) -> bool:
+        """Whether an upload left open can go on: it is of this very version of the file, was
+        made as this run would make it, and its parts follow on from each other."""
+        crcs = any(crc is not None for _, crc in old["done"].values())  # 0.1 did not say
+        ends = 0
+        for i, (n, (start, end)) in enumerate(sorted((int(n), r) for n, r in old["parts"].items())):
+            if (n, start) != (i + 1, ends):
+                return False
+            ends = end
+        return (f.version is not None and (old["version"], old["size"]) == (f.version, f.size)
+                and ends <= f.size and old.get("crc", crcs) == self.verify
+                and old.get("made_with", self.state.made_with) == self.state.made_with)
+
     def open_uploads(self, limit: int) -> None:
         """Start the largest waiting files while fewer than `limit` uploads are open."""
         while self.waiting and len(self.queues.open) < limit:
@@ -83,18 +102,27 @@ class Plan:
             self.queues.open[rel] = Large(f)
             self.queues.meta.append(Op(OpKind.START, f))
 
-    def abort_unclaimed(self) -> None:
-        """Uploads recorded by an earlier attempt whose files no longer need them."""
+    def finish_earlier(self, batch: int) -> None:
+        """Once everything is listed: what earlier attempts left undone that the listing did
+        not bring up again. Files this run's filters leave out wait for a run without them."""
+        for upload_id, rel in self.state.aborts.items():
+            self.queues.meta.append(Op(OpKind.ABORT, FileMeta(rel, 0), upload_id=upload_id))
         for rel, old in list(self.state.uploads.items()):
-            if rel not in self.queues.open:
+            if rel not in self.queues.open and self.covers(rel, old["size"]):
                 self._abort(FileMeta(rel, old["size"]), old["upload_id"])
+        spent = [FileMeta(rel, size, version=version) for rel, (version, size) in
+                 self.owed.items() if self.covers(rel, size)]
+        for i in range(0, len(spent), batch):
+            self.queues.meta.append(Op(OpKind.DELETE, spent=tuple(spent[i:i + batch]), check=True))
+        self.owed.clear()
 
     def flush_deletes(self, batch: int, final: bool) -> None:
         while len(self.deletes) >= batch or (final and self.deletes):
-            rels, self.deletes = self.deletes[:batch], self.deletes[batch:]
-            self.queues.meta.append(Op(OpKind.DELETE, rels=tuple(rels)))
+            spent, self.deletes = self.deletes[:batch], self.deletes[batch:]
+            self.queues.meta.append(Op(OpKind.DELETE, spent=tuple(spent)))
 
     def _abort(self, f: FileMeta, upload_id: str) -> None:
+        self.state.aborting(f.rel, upload_id)
         self.state.upload_closed(f.rel)
         self.queues.meta.append(Op(OpKind.ABORT, f, upload_id=upload_id))
 
@@ -108,7 +136,7 @@ class Plan:
         if op.kind is OpKind.DELETE:
             self._deleted(op, r)
         elif op.kind is OpKind.ABORT:
-            return
+            self._aborted(op, r)
         elif op.kind in _WHOLE:
             self._whole(op, r)
         else:
@@ -125,7 +153,7 @@ class Plan:
             self.ledger.moved(f.size)
             self.ledger.finished(f)
             if self.move and op.kind is not OpKind.RENAME:
-                self.deletes.append(f.rel)
+                self._spend(f)
         elif o is Outcome.CHANGED:
             self._refresh(f)
         elif o in (Outcome.RETRY, Outcome.FATAL, Outcome.LOST):
@@ -151,13 +179,13 @@ class Plan:
                     large.meta = r.meta
                     self.ledger.planned(r.meta)
                 self.state.upload_opened(f.rel, r.etag, large.meta.size, large.meta.version,
-                                         large.attrs)
+                                         large.attrs, self.verify)
                 self.queues.reheap(f.rel)
             elif kind is OpKind.FINALIZE:
                 self._close(large)
                 self.ledger.finished(f)
                 if self.move:
-                    self.deletes.append(f.rel)
+                    self._spend(f)
             else:
                 large.done[op.part] = (r.etag or "", r.crc32c)
                 self.state.part_done(f.rel, op.part, r.etag or "", r.crc32c)
@@ -200,9 +228,9 @@ class Plan:
 
     def _drop(self, large: Large, outcome: str, detail: str) -> None:
         """Abandon a large file's upload; outcome '' means it will be planned again."""
-        self._close(large)
         if large.upload_id:
-            self.queues.meta.append(Op(OpKind.ABORT, large.meta, upload_id=large.upload_id))
+            self._abort(large.meta, large.upload_id)
+        self._close(large)
         self.ledger.moved(-sum(e - s for n, (s, e) in large.parts.items() if n in large.done))
         if outcome:
             self.ledger.settled(large.meta, outcome, detail)
@@ -231,19 +259,43 @@ class Plan:
         self.ledger.planned(f, -1)
         self.add([fresh])
 
-    def _deleted(self, op: Op, r: OpResult) -> None:
-        if r.outcome is Outcome.DONE:
-            failed = set(r.failed_rels)
-            self.ledger.counts["deleted"] += len(op.rels) - len(failed)
-            for rel in failed:
-                self.ledger.record(rel, "delete-failed", r.detail)
-        elif r.outcome in (Outcome.RETRY, Outcome.LOST) and (
-                self.delete_tries.get(op.rels, 0) < MAX_TRIES):
-            self.delete_tries[op.rels] = self.delete_tries.get(op.rels, 0) + 1
+    def _spend(self, f: FileMeta) -> None:
+        """This version of the source has been copied, so a move may delete it."""
+        if f.version is None:
+            self.ledger.record(f.rel, "delete-failed", UNVERSIONED)
+        else:
+            self.deletes.append(f)
+            self.state.spent(f)
+
+    def _aborted(self, op: Op, r: OpResult) -> None:
+        assert op.file is not None and op.upload_id is not None
+        key = (op.upload_id, 0, r.outcome is Outcome.LOST)
+        self.tries[key] = self.tries.get(key, 0) + 1
+        if r.outcome in (Outcome.DONE, Outcome.VANISHED, Outcome.CHANGED):  # done, or not there
+            self.state.aborted(op.upload_id)
+        elif r.outcome in (Outcome.RETRY, Outcome.LOST) and self.tries[key] <= MAX_TRIES:
             self.queues.meta.append(op)
         else:
-            for rel in op.rels:
-                self.ledger.record(rel, "delete-failed", r.detail)
+            log.warning("could not abort an upload of %s; the next run will try again: %s",
+                        op.file.rel, r.detail)
+
+    def _deleted(self, op: Op, r: OpResult) -> None:
+        first = op.spent[0].rel
+        if r.outcome is Outcome.DONE:
+            self.ledger.counts["deleted"] += len(op.spent) - len(r.kept)
+            kept = dict(r.kept)
+            for rel, why in kept.items():
+                self.ledger.record(rel, "delete-failed", why)
+            for f in op.spent:  # a rerun tries the others again, unless it copies them first
+                if f.rel not in kept or kept[f.rel].startswith(CHANGED):
+                    self.state.settled(f.rel)
+        elif r.outcome in (Outcome.RETRY, Outcome.LOST) and (
+                self.delete_tries.get(first, 0) < MAX_TRIES):
+            self.delete_tries[first] = self.delete_tries.get(first, 0) + 1
+            self.queues.meta.append(op)
+        else:
+            for f in op.spent:
+                self.ledger.record(f.rel, "delete-failed", r.detail)
 
     def summary(self) -> dict[str, Any]:
         return {"open_uploads": len(self.queues.open), "waiting": len(self.waiting)}

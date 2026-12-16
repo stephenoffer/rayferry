@@ -135,13 +135,19 @@ class Ctx:
     meter: Meter
 
 
+def _read(src: Backend, meter: Meter, f: FileMeta, start: int = 0, end: int | None = None,
+          ) -> tuple[bytes, dict[str, str]]:
+    size = (f.size if end is None else end) - start
+    data, attrs = meter.timed(src, "r", f.type_key, size, src.read, f.rel, start, end, f.version)
+    if len(data) != size and (end is not None or f.version):  # without one, size is a guess
+        raise PhaseError("r", src.endpoint, Classified(Kind.PRECONDITION),
+                         ValueError(f"got {len(data)} bytes, not {size}"))
+    return data, attrs
+
+
 def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     tkey = f.type_key
-    data, attrs = (b"", {}) if f.size == 0 and f.version else x.meter.timed(
-        x.src, "r", tkey, f.size, x.src.read, f.rel, 0, None, f.version)
-    if f.version and len(data) != f.size:
-        raise PhaseError("r", x.src.endpoint, Classified(Kind.PRECONDITION),
-                         ValueError(f"size {len(data)} != {f.size}"))
+    data, attrs = (b"", {}) if f.size == 0 and f.version else _read(x.src, x.meter, f)
     crc = _crc(data, x.unit.verify)
     if crc is not None and f.crc32c is not None and f.version and crc != f.crc32c:
         raise PhaseError("r", x.src.endpoint, Classified(Kind.TRANSIENT),
@@ -152,8 +158,7 @@ def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 
 
 def _part(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
-    data, _ = x.meter.timed(x.src, "r", f.type_key, op.end - op.start, x.src.read, f.rel,
-                            op.start, op.end, f.version)
+    data, _ = _read(x.src, x.meter, f, op.start, op.end)
     crc = _crc(data, x.unit.verify)
     etag = x.meter.timed(x.dst, "w", f.type_key, len(data), x.dst.mpu_part, f.rel,
                          op.upload_id, op.part, op.start, data, crc)
@@ -213,8 +218,17 @@ HANDLERS: dict[OpKind, Callable[[int, Op, FileMeta, Ctx], OpResult]] = {
 def _execute(i: int, op: Op, x: Ctx, bucket: TokenBucket) -> OpResult:
     bucket.take()
     if op.kind is OpKind.DELETE:
-        failed = x.meter.timed(x.src, "m", "", 0, x.src.delete, op.rels)
-        return OpResult(i, Outcome.DONE, failed_rels=tuple(failed))
+        spent, kept = {f.rel: f for f in op.spent}, dict[str, str]()
+        if op.check:
+            with ThreadPoolExecutor(16) as pool:
+                heads = pool.map(lambda rel: x.meter.timed(
+                    x.dst, "m", "", 0, x.dst.head, rel), spent)
+                kept = {f.rel: "kept: its copy is not at the destination"
+                        for f, copy in zip(op.spent, heads, strict=True)
+                        if copy is None or copy.size != f.size}
+        kept |= x.meter.timed(x.src, "m", "", 0, x.src.delete,
+                              {rel: f.version for rel, f in spent.items() if rel not in kept})
+        return OpResult(i, Outcome.DONE, kept=tuple(kept.items()))
     assert op.file is not None
     return HANDLERS[op.kind](i, op, op.file, x)
 
@@ -225,9 +239,7 @@ def _stream(f: FileMeta, unit: Unit, src: Backend, dst: Backend, meter: Meter) -
     crc: int | None = 0 if unit.verify else None
     try:
         for off in range(0, f.size, STREAM_CHUNK):
-            end = min(off + STREAM_CHUNK, f.size)
-            data, _ = meter.timed(src, "r", f.type_key, end - off, src.read, f.rel, off, end,
-                                  f.version)
+            data, _ = _read(src, meter, f, off, min(off + STREAM_CHUNK, f.size))
             if crc is not None:
                 crc = google_crc32c.extend(crc, data)
             meter.timed(dst, "w", f.type_key, len(data), writer.write, data)

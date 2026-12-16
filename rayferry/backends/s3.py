@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
 from urllib.parse import urlparse
@@ -22,6 +24,7 @@ from botocore.exceptions import (
 from botocore.exceptions import ConnectionError as BotoConnectionError
 
 from rayferry.backends.base import (
+    CHANGED,
     Attrs,
     Caps,
     GiB,
@@ -32,6 +35,7 @@ from rayferry.backends.base import (
     b64crc,
     check_options,
     classify_os,
+    confirm_version,
     flag,
     http_class,
     join,
@@ -124,7 +128,8 @@ class S3:
                                      verify=option(spec, "ca_bundle") or None)
         # As resolved: an option and AWS_ENDPOINT_URL name one store, and AWS has one namespace.
         host = urlparse(self.client.meta.endpoint_url).netloc
-        host = "" if ".amazonaws.com" in host else host
+        self.aws = ".amazonaws.com" in host
+        host = "" if self.aws else host
         self.endpoint = f"s3://{host + '/' if host else ''}{self.bucket}"
         self.network = True
         self.read_kw: dict[str, Any] = {}
@@ -298,7 +303,33 @@ class S3:
         try:
             self.client.complete_multipart_upload(**kw)
         except ClientError as exc:
+            if self.classify(exc).kind in (Kind.NOT_FOUND, Kind.PRECONDITION) and (
+                    self._made(rel, parts, meta.size, crc)):
+                self.mpu_abort(rel, upload_id)  # if it is still there, it is not needed
+                return
             raise self._exists_error(exc, rel, no_clobber) from exc
+
+    def _made(self, rel: str, parts: Sequence[tuple[int, str, int, int | None]], size: int,
+              crc: int | None) -> bool:
+        """Whether the object there is what these parts make: a completion that went through
+        although its reply was lost looks like a missing upload, or a file in the way."""
+        try:
+            now = self.client.head_object(Bucket=self.bucket, Key=self.key(rel),
+                                          ChecksumMode="ENABLED", **self.read_kw, **self.sse_c)
+        except ClientError as exc:
+            if self.classify(exc).kind is Kind.NOT_FOUND:
+                return False
+            raise
+        if now["ContentLength"] != size:
+            return False
+        if crc is not None and now.get("ChecksumCRC32C") == b64crc(crc):
+            return True
+        try:
+            md5s = b"".join(bytes.fromhex(etag.strip('"')) for _, etag, _, _ in sorted(parts))
+        except ValueError:  # a compatible store with ETags of its own
+            return False
+        etag = hashlib.md5(md5s, usedforsecurity=False).hexdigest()
+        return now["ETag"].strip('"') == f"{etag}-{len(parts)}"
 
     def mpu_abort(self, rel: str, upload_id: str) -> None:
         try:
@@ -343,18 +374,29 @@ class S3:
             Bucket=self.bucket, Key=self.key(rel), UploadId=upload_id, PartNumber=number,
             CopySourceRange=f"bytes={start}-{end - 1}", **self._source(src, rel, version),
             **self.read_kw, **self.sse_c)
+        if not self.aws:
+            confirm_version(src, rel, version)  # compatible stores may ignore the condition
         return resp["CopyPartResult"]["ETag"]
 
     def rename_from(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
         raise NotImplementedError("S3 has no rename")
 
-    def delete(self, rels: Sequence[str]) -> list[str]:
-        failed: list[str] = []
+    def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        kept: dict[str, str] = {}
+        if not self.aws or not self.caps.conditional:
+            # Compatible stores may take an ETag here and ignore it, so look first as well.
+            asked = [rel for rel, version in old.items() if version]
+            with ThreadPoolExecutor(16) as pool:
+                for rel, now in zip(asked, pool.map(self.head, asked), strict=True):
+                    if now is not None and now.version != old[rel]:
+                        kept[rel] = CHANGED
+        rels = [rel for rel in old if rel not in kept]
         for i in range(0, len(rels), 1000):
-            batch = rels[i:i + 1000]
+            objects = [{"Key": self.key(rel), **(
+                {"ETag": old[rel]} if old[rel] and self.caps.conditional else {})}
+                for rel in rels[i:i + 1000]]
             resp = self.client.delete_objects(
-                Bucket=self.bucket, Delete={"Objects": [{"Key": self.key(r)} for r in batch],
-                                            "Quiet": True}, **self.read_kw)
+                Bucket=self.bucket, Delete={"Objects": objects, "Quiet": True}, **self.read_kw)
             root = self._base()
             for e in resp.get("Errors", []):
                 err = ClientError({"Error": {"Code": e.get("Code", ""),  # e.g. SlowDown
@@ -363,8 +405,9 @@ class S3:
                 if c.retryable:
                     raise err
                 if c.kind is not Kind.NOT_FOUND:
-                    failed.append(e["Key"][len(root):])
-        return failed
+                    kept[e["Key"][len(root):]] = CHANGED if c.kind is Kind.PRECONDITION else (
+                        f"{e.get('Code')}: {e.get('Message')}"[:300])
+        return kept
 
     def classify(self, exc: BaseException) -> Classified:
         if isinstance(exc, ClientError):

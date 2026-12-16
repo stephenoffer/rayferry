@@ -7,10 +7,11 @@ from typing import Any
 
 import pytest
 
-from rayferry import transfer
+from rayferry import TransferError, transfer
 from rayferry.backends.posixfs import Posix
 from rayferry.meta import FileMeta, Spec
-from rayferry.state import State
+from rayferry.plan import Plan
+from rayferry.state import State, hold
 
 
 def tree(root: Path) -> dict[str, bytes]:
@@ -173,3 +174,77 @@ def test_a_single_file_obeys_the_filters(dirs: tuple[Path, Path]) -> None:
     for kw in ({"exclude": ["*.log"]}, {"include": ["*.txt"]}, {"files_from": ["b.log"]}):
         assert run(src / "a.log", dst, move=True, **kw)["files"] == 0
     assert (src / "a.log").exists() and not tree(dst)
+
+
+def test_a_move_keeps_a_source_replaced_after_its_copy(dirs: tuple[Path, Path],
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deletes went by name alone, so the new file was deleted, and it was nowhere else."""
+    src, dst = dirs
+    for rel in ("a", "b", "c"):
+        (src / rel).write_text(rel)
+    flush = Plan.flush_deletes
+
+    def replace_first(self: Plan, batch: int, final: bool) -> None:
+        if final and self.deletes and not (src / "new").exists():
+            (src / "new").write_text("B2")
+            os.rename(src / "new", src / "b")
+            (src / "new").write_text("only here to run this once")
+        flush(self, batch, final)
+
+    monkeypatch.setattr(Plan, "flush_deletes", replace_first)
+    # local:// goes through fsspec: a second kind of store, so that this is not a rename
+    summary = transfer(str(src), f"local://{dst}", move=True, state_dir=str(src.parent / "state"))
+    assert tree(dst) == {"a": b"a", "b": b"b", "c": b"c"}
+    assert tree(src) == {"b": b"B2", "new": b"only here to run this once"}
+    assert summary["deleted"] == 2 and summary["failed"] == 1
+    assert "it has changed" in summary["first_problems"][0]
+
+
+def test_overwrite_always_replaces_a_file_written_a_moment_ago(dirs: tuple[Path, Path]) -> None:
+    src, dst = dirs
+    (src / "a").write_text("right")
+    (dst / "a").write_text("wrong")
+    for _ in range(2):  # and again after a finished run
+        assert run(src, dst, overwrite="always")["files"] == 1
+        assert (dst / "a").read_text() == "right"
+        (dst / "a").write_text("wrong")
+
+
+def test_two_runs_cannot_share_a_state_directory(dirs: tuple[Path, Path]) -> None:
+    src, dst = dirs
+    (src / "a").write_text("a")
+    lock = hold(Spec(str(src.parent / "state")))
+    assert lock is not None
+    with pytest.raises(TransferError, match="another run"):
+        run(src, dst)
+    assert run(src, dst, dry_run=True)["files_planned"] == 1  # it only reads
+    lock.close()
+    assert run(src, dst)["files"] == 1 and run(src, dst)["same"] == 1
+
+
+def test_a_move_stopped_before_its_deletes_finishes_them(dirs: tuple[Path, Path],
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+    """A rerun found the copies in place, called the files the same and left every source."""
+    src, dst = dirs
+    for rel in ("a", "b", "c", "d"):
+        (src / rel).write_text(rel)
+
+    def move() -> dict[str, Any]:
+        return transfer(str(src), f"local://{dst}", move=True,
+                        state_dir=str(src.parent / "state"))
+
+    def stop(self: Plan, batch: int, final: bool) -> None:
+        if final and len(self.deletes) == 4:
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(Plan, "flush_deletes", stop)
+        with pytest.raises(TransferError, match="interrupted"):
+            move()
+    assert len(tree(src)) == len(tree(dst)) == 4
+    (src / "b").write_text("B2 ")  # changed since: copied again, and then deleted
+    (dst / "c").unlink()  # its copy is gone: likewise
+    (src / "new").write_text("new")
+    summary = move()
+    assert tree(src) == {} and summary["deleted"] == 5 and summary["failed"] == 0
+    assert tree(dst) == {"a": b"a", "b": b"B2 ", "c": b"c", "d": b"d", "new": b"new"}

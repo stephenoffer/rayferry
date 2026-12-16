@@ -75,7 +75,8 @@ source was modified after the destination was written.
 
 `never` leaves every existing file alone. On S3, Google Cloud Storage, Azure and most filesystems
 the write itself is conditional, so a file that someone else creates during the run isn't replaced
-either. fsspec stores only get a check just before the write.
+either. fsspec stores only get a check just before the write, and so do files of 256 MiB or more on
+Google Cloud Storage, which has no conditional way to complete an upload.
 
 ## What `sync` deletes
 
@@ -114,7 +115,9 @@ for a mistake in the command.
 ## State directory
 
 Each pair of source and destination gets its own folder, so running the same command finds it
-again.
+again. One run at a time can use it. A second one on the same machine is refused, but when the state
+is in a bucket, or in a shared folder without file locks, nothing stops it: give each run its own
+`--state-dir`.
 
 | File | Contents |
 |---|---|
@@ -122,6 +125,7 @@ again.
 | `failures.parquet` | Every path with a problem, and why: not copied (failed, vanished, kept changing, or not a regular file), or copied but not deleted as `move` or `sync` should. Only present when there is something to list. |
 | `removed.parquet` | Every path `sync` deleted at the destination. After a dry run, or when `--max-delete` stopped it, what it would have deleted. |
 | `uploads.json` | Open multipart uploads and the parts that have arrived, for resume |
+| `pending.json` | Source files a move has still to delete, and uploads still to abort |
 | `profile.json` | Speeds learned so far, loaded at the next run |
 | `timeline.parquet` | One row per node per second: what it used and what it was estimated to handle |
 | `run.json` | When the run started, and which attempt it is |

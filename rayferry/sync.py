@@ -23,7 +23,7 @@ from ray.exceptions import RayError
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import Backend, join, unsafe
+from rayferry.backends.base import UNVERSIONED, Backend, join, unsafe
 from rayferry.listing import RELIST
 from rayferry.meta import FileMeta, Spec
 from rayferry.roots import RootLost, confirm, local_root, sample
@@ -79,8 +79,8 @@ def mirror(disp: Any, max_delete: int | None) -> None:
             for _, (gone, kept) in _everywhere(disp, _delete, tables, args):
                 ledger.counts["removed"] += len(gone)
                 ledger.removed += gone
-                for rel in kept:
-                    ledger.record(rel, "failed", "could not delete it at the destination")
+                for rel, why in kept.items():
+                    ledger.record(rel, "failed", f"at the destination: {why}")
             return
         for table in tables:  # not deleted, but said
             ledger.removed += [f.rel for f in from_table(ray.get(table))]
@@ -152,18 +152,20 @@ def _compare(src: Spec, dst: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Tabl
 
 @ray.remote
 def _delete(src: Spec, dst: Spec, cfg: ScanConfig, table: pa.Table,
-            ) -> tuple[list[str], list[str]]:
-    """Delete these files, batch by batch, after looking once more for each at the source;
-    return the ones that went, and the ones that would not."""
+            ) -> tuple[list[str], dict[str, str]]:
+    """Delete these files, batch by batch, after looking once more for each at the source, and
+    unless they have changed; return the ones that went, and why the others did not."""
     s, d = open_backend(src), open_backend(dst)
     files, size = from_table(table), d.caps.delete_batch
-    gone, kept = list[str](), list[str]()
-    for i in range(0, len(files), size):
-        rels, _ = lacking(s, [f.rel for f in files[i:i + size]], cfg)
+    gone, kept = list[str](), {f.rel: UNVERSIONED for f in files if f.version is None}
+    versions = {f.rel: f.version for f in files if f.version is not None}
+    names = list(versions)
+    for i in range(0, len(names), size):
+        rels, _ = lacking(s, names[i:i + size], cfg)
         still_there(s, d)
-        failed = set(patiently(d, d.delete, rels) if rels else [])
-        gone += [rel for rel in rels if rel not in failed]
-        kept += failed
+        stayed = patiently(d, d.delete, {rel: versions[rel] for rel in rels}) if rels else {}
+        gone += [rel for rel in rels if rel not in stayed]
+        kept |= stayed
     return gone, kept
 
 

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import os
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -40,6 +41,7 @@ from rayferry.backends.base import (
     Writer,
     check_options,
     classify_os,
+    confirm_version,
     delete_each,
     http_class,
     join,
@@ -151,8 +153,9 @@ class Azure:
         metadata = props.metadata or {}
         crc = metadata.get(_CRC_KEY)
         modified = props.last_modified.timestamp() if props.last_modified else 0.0
+        etag = f'"{props.etag.strip(chr(34))}"' if props.etag else None  # listings drop the quotes
         return FileMeta(
-            rel=rel, size=props.size or 0, mtime=modified, changed=modified, version=props.etag,
+            rel=rel, size=props.size or 0, mtime=modified, changed=modified, version=etag,
             type_key=type_key(rel, props.content_settings.content_type, storage_class,
                               "scope" if props.encryption_scope else ""),
             crc32c=int(crc) if crc and crc.isdigit() else None,
@@ -176,7 +179,11 @@ class Azure:
         dirs: list[str] = []
         for item in self.container.walk_blobs(name_starts_with=base or None, delimiter="/",
                                               include=["metadata"]):
-            if isinstance(item, BlobPrefix):
+            if isinstance(item, BlobPrefix) and item.name == f"{base}/":
+                # Names such as "a//b": no folder has an empty name, so take all of them now.
+                files += [self._meta(b.name[len(root):], b) for b in self.container.list_blobs(
+                    name_starts_with=item.name, include=["metadata"])]
+            elif isinstance(item, BlobPrefix):
                 dirs.append(item.name[len(root):].rstrip("/"))
             elif item.name != base:
                 files.append(self._meta(item.name[len(root):], item))
@@ -250,15 +257,19 @@ class Azure:
         attrs: Attrs, meta: FileMeta, crc: int | None, no_clobber: bool,
     ) -> None:
         kw: dict[str, Any] = {"standard_blob_tier": self.tier} if self.tier else {}
+        blob, blocks = self._client(rel), [etag for _, etag, _, _ in sorted(parts)]
         try:
-            self._client(rel).commit_block_list(
-                [BlobBlock(block_id=etag) for _, etag, _, _ in sorted(parts)],
+            blob.commit_block_list(
+                [BlobBlock(block_id=block) for block in blocks],
                 content_settings=_settings(attrs), metadata=_metadata(attrs, crc),
                 **self._exists(rel, no_clobber), **kw)
         except (ResourceExistsError, ResourceModifiedError) as exc:
-            if no_clobber:
-                raise FileExistsError(rel) from exc
-            raise
+            if not no_clobber:
+                raise
+            with contextlib.suppress(HttpResponseError):  # a blob of another kind has none
+                if [b.id for b in blob.get_block_list("committed")[0]] == blocks:
+                    return  # an earlier try went through; its reply was lost
+            raise FileExistsError(rel) from exc
 
     def mpu_abort(self, rel: str, upload_id: str) -> None:
         return None  # Azure discards uncommitted blocks after seven days
@@ -304,13 +315,22 @@ class Azure:
         block = _block_id(upload_id, number)
         self._client(rel).stage_block_from_url(block, url, source_offset=start,
                                                source_length=end - start, **auth)
+        confirm_version(src, rel, version)  # the SDK takes no condition on the source here
         return block
 
     def rename_from(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
         raise NotImplementedError("block blobs have no rename")
 
-    def delete(self, rels: Sequence[str]) -> list[str]:
-        return delete_each(self, rels, lambda rel: self._client(rel).delete_blob())
+    def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        return delete_each(self, old, self._remove)
+
+    def _remove(self, rel: str, version: str | None) -> None:
+        kw = {"etag": version, "match_condition": MatchConditions.IfNotModified} if version else {}
+        try:
+            self._client(rel).delete_blob(**kw)
+        except ResourceModifiedError:
+            if self.head(rel) is not None:  # Azure says this of a missing blob too
+                raise
 
     def classify(self, exc: BaseException) -> Classified:
         if isinstance(exc, ResourceExistsError):
@@ -325,6 +345,8 @@ class Azure:
             status = int(exc.status_code or 0)
             raw = getattr(exc.response, "headers", None)
             headers = dict(raw) if raw is not None else None
+            if getattr(exc, "error_code", None) == "InvalidBlockList":
+                return Classified(Kind.NOT_FOUND)  # parts not committed for a week are dropped
             if isinstance(exc, ClientAuthenticationError) and status == 401:
                 return Classified(Kind.TRANSIENT, Scope.NODE)
             return http_class(status, retry_after(headers)) if status else Classified(
