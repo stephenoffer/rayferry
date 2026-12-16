@@ -61,8 +61,8 @@ These work with `copy`, `move` and `sync`.
 | `--verify size\|checksum` | `size` | `checksum` computes a CRC32C of every byte Rayferry reads. [What each store does with it](stores.md#checksums). |
 | `--server-side auto\|never` | `auto` | `auto` copies inside the store when both ends allow it. `never` sends every byte through the cluster. |
 | `--dry-run` | | List both sides and report counts and the first ten problems. Nothing is written, except that `sync` [lists what it would delete](#what-sync-deletes). |
-| `--max-cpus N` | all free CPUs | The most Ray CPUs to hold across the cluster. |
-| `--max-gbps N` | no cap | Cap on total bandwidth into the destination, in Gbit/s. |
+| `--max-cpus N` | all free CPUs | The most Ray CPUs to hold across the cluster, listing included. At least 1. |
+| `--max-gbps N` | no cap | The most bandwidth into the destination, in Gbit/s. Copies made inside an object store aren't limited: they don't use your network. |
 | `--max-delete N` | no cap | `sync` only. If more than N files would be deleted, delete none. |
 | `--state-dir PATH_OR_URI` | `~/.rayferry/<hash>` | Where the run keeps its [state](#state-directory). |
 | `--profile FILE` | | Load what an earlier run learned about speeds from FILE, and save the update there. |

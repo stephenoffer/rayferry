@@ -16,15 +16,16 @@ of files your filters now leave out wait for a run that includes them.
 
 | Event | Response |
 |---|---|
-| Timeout, dropped connection, 5xx | Retries with random, growing waits: 8 attempts, over 10 minutes at most. |
-| Throttling (429, 503 SlowDown) | Waits as long as the store asks, and sends that store fewer requests. |
-| More than 20% of a node's requests failing | Pauses the node, then tries it with one piece of work before resuming. |
+| Timeout, dropped connection, 5xx | Retries with random, growing waits: 8 attempts, within 10 minutes. |
+| Throttling (429, 503 SlowDown) | Waits as long as the store asks, if that is within those 10 minutes, and sends that store fewer requests. |
+| More than 20% of a node's requests failing | Pauses the node, then gives it one piece of work at a time until one goes well. Throttling doesn't count: that is about the store. |
 | A worker or node is lost, or a node loses a mount | The work runs again elsewhere. Parts already uploaded are kept. |
-| Out of memory | Lowers that node's memory estimate and runs the work again. |
+| Out of memory | Lowers that node's memory estimate at once and runs the work again. |
+| A task runs ten times longer than expected, and at least 5 minutes | Logs a warning that names the node and the first file. A dead mount can hang a task for ever. |
 | A source file changes while it's copied | Reads are pinned to one version, so nothing is mixed. The file is listed again and copied afresh, up to 3 times. |
 | Access denied on one file, or a name too long for the destination | Records that file as failed and goes on. |
 | Missing bucket, full disk, bad credentials on every node | Stops and says why. |
-| Ctrl-C, or the command is killed | Stops. Rerun to resume. |
+| Ctrl-C, an error in Rayferry, or the command is killed | Stops all of its tasks. Rerun to resume. |
 
 Failed files are listed in `failures.parquet` in the [state directory](cli.md#state-directory), and
 the first ten are in the summary.
