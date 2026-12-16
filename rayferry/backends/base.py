@@ -239,7 +239,8 @@ def classify_os(exc: BaseException) -> Classified:
         return Classified(Kind.TRANSIENT)
     if isinstance(exc, FileExistsError):
         return Classified(Kind.EXISTS)
-    if isinstance(exc, FileNotFoundError):
+    if isinstance(exc, FileNotFoundError) or (  # smbprotocol's own error is not one
+            isinstance(exc, OSError) and exc.errno == errno.ENOENT):
         return Classified(Kind.NOT_FOUND)
     if isinstance(exc, PermissionError):
         return Classified(Kind.PERMANENT)
@@ -301,7 +302,7 @@ def delete_aside(rel: str, version: str, path: str, taken: str, look: Callable[[
         put_back(taken, path)
         raise
     if not put_back(taken, path):
-        raise FileNotFoundError(path)
+        look(path)  # not found: someone else deleted it
     raise SourceChanged(rel)
 
 

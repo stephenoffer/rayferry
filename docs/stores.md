@@ -90,6 +90,9 @@ file has been replaced since, it stays and is reported.
 
 If a store gives no size for a file, the file stays and is reported.
 
+HDFS and SMB haven't been tested against real servers. A copy to SMB or WebHDFS can't replace a file
+that already exists: it is reported as failed.
+
 Three gaps are left:
 
 - On a filesystem, a program that has the file open can still write to it after the check.
