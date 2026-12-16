@@ -14,7 +14,7 @@ from rayferry.backends.base import CHANGED, aside
 from rayferry.backends.fsspec_ import Fsspec
 from rayferry.backends.posixfs import Posix
 from rayferry.backends.s3 import S3
-from rayferry.meta import Spec
+from rayferry.meta import Kind, Spec
 
 
 @pytest.fixture
@@ -290,6 +290,62 @@ def test_fsspec_names_a_file_it_cannot_put_back_and_the_retry_does(
     assert left == f".rayferry-{aside('f')}.tmp" and left in str(err.value)
     assert store.classify(err.value).retryable
     assert store.delete({"f": version}) == {} and names(tmp_path) == []
+
+
+class SMBOSError(OSError):
+    """smbprotocol's: it has the number of a missing file, and is no FileNotFoundError."""
+
+
+def test_a_store_with_its_own_error_for_a_missing_file(
+        sftp: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """No delete on SMB worked, nor any new file with --overwrite never."""
+    store, version = sftp
+
+    def own(real: Any) -> Any:
+        def call(*args: Any, **kw: Any) -> Any:
+            try:
+                return real(*args, **kw)
+            except FileNotFoundError as exc:
+                raise SMBOSError(errno.ENOENT, "no such file") from exc
+        return call
+
+    for name in ("info", "ls", "mv", "rm"):
+        monkeypatch.setattr(store.fs, name, own(getattr(store.fs, name)))
+    assert store.head("none") is None and store.list_dir("none") == ([], [])
+    (tmp_path / "incoming").write_text("x")
+    store.place(str(tmp_path / "incoming"), str(tmp_path / "new"), True)
+    assert names(tmp_path) == ["f", "new"]
+    assert store.delete({"f": version, "none": version}) == {} and names(tmp_path) == ["new"]
+    assert store.classify(SMBOSError(errno.ENOENT, "no such file")).kind is Kind.NOT_FOUND
+
+
+def test_a_folder_that_changes_while_it_is_listed_is_not_empty(
+        sftp: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SMB looks at each entry: one that has just gone must not make a sync's source look bare."""
+    store, _ = sftp
+
+    def gone(path: str, **kw: Any) -> None:
+        raise SMBOSError(errno.ENOENT, "no such file")
+
+    monkeypatch.setattr(store.fs, "ls", gone)
+    with pytest.raises(OSError, match="changed while") as err:
+        store.list_dir("")
+    assert store.classify(err.value).retryable
+
+
+def test_a_rename_that_the_store_refuses_without_saying_so_is_an_error(
+        sftp: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """WebHDFS answers false, which fsspec drops: files it did not replace counted as copied."""
+    store, version = sftp
+    (tmp_path / "incoming").write_text("new")
+    monkeypatch.setattr(store.fs, "mv", lambda old, new: None)
+    assert store.delete({"f": version}) == {"f": CHANGED}  # at the least, not deleted
+    monkeypatch.setattr("rayferry.backends.fsspec_._SILENT", {"local"})
+    with pytest.raises(OSError, match="refused") as err:
+        store.place(str(tmp_path / "incoming"), str(tmp_path / "f"), False)
+    assert store.classify(err.value).kind is Kind.PERMANENT
+    assert "refused" in store.delete({"f": version})["f"]
+    assert names(tmp_path) == ["f", "incoming"] and (tmp_path / "f").read_text() == "old"
 
 
 def test_fsspec_does_not_take_an_error_for_a_free_name(

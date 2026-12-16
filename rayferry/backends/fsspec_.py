@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import errno
 import posixpath
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime
 from typing import Any
 
@@ -27,6 +29,7 @@ from rayferry.meta import Classified, FileMeta, Kind, Spec, type_key
 
 _NOT_FORWARDED = {"symlinks"}
 _RENAMES = {"sftp", "ssh", "hdfs", "webhdfs", "smb"}  # whose mv is one step, not copy and delete
+_SILENT = {"webhdfs"}  # whose mv does not say that the server refused
 
 
 def _mtime(info: dict[str, Any]) -> float:
@@ -48,6 +51,17 @@ def _version(info: dict[str, Any]) -> str | None:
     """All that stores of every kind say about a file. None if they do not know its size."""
     size = info.get("size")
     return None if size is None else f"{size}:{_mtime(info)}"
+
+
+@contextlib.contextmanager
+def _not_found() -> Iterator[None]:
+    """smbprotocol has an error of its own for a missing file."""
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno == errno.ENOENT and not isinstance(exc, FileNotFoundError):
+            raise FileNotFoundError(errno.ENOENT, str(exc)) from exc
+        raise
 
 
 class _Writer:
@@ -109,7 +123,13 @@ class Fsspec:
         if no_clobber and self._there(final):  # best effort: fsspec has no conditional write
             self.fs.rm(tmp)
             raise FileExistsError(final)
-        self.fs.mv(tmp, final)
+        self._mv(tmp, final)
+
+    def _mv(self, old: str, new: str) -> None:
+        with _not_found():
+            self.fs.mv(old, new)
+        if split_uri(self.spec.uri)[0] in _SILENT and self._there(old):
+            raise OSError(f"the store refused to rename {old} to {new}")
 
     def _meta(self, rel: str, info: dict[str, Any]) -> FileMeta:
         modified = _mtime(info)
@@ -124,10 +144,14 @@ class Fsspec:
         return "dir" if self.fs.isdir(self.root) else "missing"
 
     def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
-        self.fs.invalidate_cache(self.path(rel_dir))  # a sync deletes by what is there now
+        path = self.path(rel_dir)
+        self.fs.invalidate_cache(path)  # a sync deletes by what is there now
         try:
-            entries = self.fs.ls(self.path(rel_dir), detail=True)
-        except FileNotFoundError:
+            with _not_found():
+                entries = self.fs.ls(path, detail=True)
+        except FileNotFoundError as exc:  # or a file in it went while SMB looked at each
+            if self._there(path):
+                raise OSError(errno.EAGAIN, f"{path} changed while it was listed") from exc
             return [], []
         files: list[FileMeta] = []
         dirs: list[str] = []
@@ -152,7 +176,8 @@ class Fsspec:
 
     def _info(self, path: str) -> dict[str, Any]:
         self.fs.invalidate_cache(posixpath.dirname(path))
-        return self.fs.info(path)
+        with _not_found():
+            return self.fs.info(path)
 
     def read(
         self, rel: str, start: int, end: int | None, version: str | None,
@@ -223,7 +248,7 @@ class Fsspec:
         path = self.path(rel)
         if version is not None and split_uri(self.spec.uri)[0] in _RENAMES:
             delete_aside(rel, version, path, self.tmp(path, aside(path)),
-                         lambda p: _version(self._info(p)), self.fs.mv, self.fs.rm,
+                         lambda p: _version(self._info(p)), self._mv, self.fs.rm,
                          self._put_back)
             return
         if version is not None and _version(self._info(path)) != version:
@@ -237,7 +262,7 @@ class Fsspec:
                 return False
             if self._there(path):  # another took its place: keep both
                 raise SourceChanged(f"a version of it is now named {posixpath.basename(taken)}")
-            self.fs.mv(taken, path)
+            self._mv(taken, path)
         except SourceChanged:
             raise
         except Exception as exc:
