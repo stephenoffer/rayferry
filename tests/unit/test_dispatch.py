@@ -132,8 +132,7 @@ def test_a_node_whose_credentials_expired_gets_no_more_work(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """Each of 200 files went through all of its retries first: 586 s and 5,780 requests."""
     d, node = learner()
-    d.nodes, d.rejected, d.given_up, d.stopping = {"n": node}, {}, 0, ""
-    d.worked, d.dropped = time.monotonic(), ""
+    d.nodes, d.rejected, d.given_up, d.stopping, d.dropped = {"n": node}, {}, 0, "", ""
     monkeypatch.setattr(dispatch.ray, "kill", lambda probe: None)
     judge(d, node, Outcome.LOST, Outcome.DONE)  # renewed in the middle of the unit
     assert "n" in d.nodes
@@ -146,21 +145,22 @@ def test_a_run_in_which_nothing_works_stops(monkeypatch: pytest.MonkeyPatch) -> 
     """A store that answered every request with an error was asked 6,400 times over ten minutes,
     and the run then ended as if it had finished."""
     d, node = learner()
-    d.nodes, d.given_up, d.stopping, d.worked = {"n": node}, 0, "", time.monotonic()
+    d.nodes, d.given_up, d.failing, d.stopping = {"n": node}, 0, 0.0, ""
+    clock = SimpleNamespace(now=5000.0)  # a long listing came first, and says nothing
+    monkeypatch.setattr(dispatch.time, "monotonic", lambda: clock.now)
     judge(d, node, *[Outcome.RETRY] * dispatch.GIVEN_UP)
+    clock.now += dispatch.HOPELESS - 1
+    judge(d, node, Outcome.RETRY)
     assert not d.stopping  # it may be a short outage
-    d.worked -= dispatch.HOPELESS + 1
     judge(d, node, Outcome.DONE, Outcome.RETRY)
+    for _ in range(2):  # files closed to us say nothing about the others
+        judge(d, node, *[Outcome.FAILED] * 100)
+        clock.now += dispatch.HOPELESS + 1
     judge(d, node, *[Outcome.RETRY] * dispatch.GIVEN_UP)
-    assert not d.stopping  # something worked a moment ago
-    d.worked -= dispatch.HOPELESS + 1
-    judge(d, node, *[Outcome.FAILED] * 100)
-    assert d.given_up == dispatch.GIVEN_UP  # files closed to us say nothing about the others
-    d.given_up = 0
-    judge(d, node, *[Outcome.FAILED] * 100)
     assert not d.stopping
-    judge(d, node, *[Outcome.RETRY] * dispatch.GIVEN_UP)
-    assert "nothing has worked for 5 minutes" in d.stopping and "why" in d.stopping
+    clock.now += dispatch.HOPELESS + 1
+    judge(d, node, Outcome.RETRY)
+    assert "nothing has worked for 5 minutes" in d.stopping and "why0" in d.stopping
 
 
 def test_max_cpus_caps_each_nodes_share(monkeypatch: pytest.MonkeyPatch) -> None:

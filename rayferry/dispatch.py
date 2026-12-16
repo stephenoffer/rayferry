@@ -69,8 +69,9 @@ OPS_PRIORS = {"s3": (2750.0, 1750.0), "gs": (2500.0, 500.0), "az": (10_000.0, 10
 NO_NODES_GRACE = 300.0
 RECHECK = 300.0  # a node that failed preflight is checked again after this long
 OVERDUE = 300.0  # seconds a unit runs before it may be reported as stuck
-HOPELESS = 300.0  # seconds in which nothing has worked although this many ops were tried to the
-GIVEN_UP = 20  # last of their retries: the rest would fare no better
+# A run stops when this many ops have been tried to the last of their retries, over this many
+# seconds in which nothing worked: the rest would fare no better.
+GIVEN_UP, HOPELESS = 20, 300.0
 # Benchmark baselines only: "adapt" fixes num_cpus at 1 and every estimate at its prior;
 # "pack" drains the queues in size order instead of mixing them.
 ABLATE = frozenset(filter(None, os.environ.get("RAYFERRY_ABLATE", "").split(",")))
@@ -113,8 +114,8 @@ class Dispatcher:
         self.joining: dict[Any, tuple[cluster.NodeInfo, Any, float]] = {}  # and since when
         self.rejected: dict[str, float] = {}  # node id -> when to check it again
         self.uid = self.rotation = 0
-        self.started = self.ticked = self.worked = time.monotonic()
-        self.given_up = 0  # ops, since one last worked
+        self.started = self.ticked = time.monotonic()
+        self.given_up, self.failing = 0, 0.0  # ops, since one last worked, and since when
         self.dropped = ""  # why the last node was given no more work
         self.explore_until = self.next_discover = self.next_report = 0.0
         self.idle_since = 0.0
@@ -419,12 +420,14 @@ class Dispatcher:
         when nothing has for a while: each file would only fail after all of its retries."""
         ends = [r.outcome for r in result.results]
         if any(o is Outcome.DONE for o in ends):
-            self.given_up, self.worked = 0, time.monotonic()
+            self.given_up = 0
             return
         if ends and all(o is Outcome.LOST for o in ends):
             self._drop(node, f"has no valid credentials any more ({result.results[0].detail})")
+        if not self.given_up:
+            self.failing = time.monotonic()
         self.given_up += ends.count(Outcome.RETRY)
-        if self.given_up >= GIVEN_UP and time.monotonic() - self.worked > HOPELESS:
+        if self.given_up >= GIVEN_UP and time.monotonic() - self.failing > HOPELESS:
             self.stopping = self.stopping or (
                 f"nothing has worked for {HOPELESS / 60:.0f} minutes, lastly: "
                 f"{result.results[-1].detail}")

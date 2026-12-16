@@ -9,9 +9,9 @@ Ray 2.61.
 pip install "rayferry[all] @ git+https://github.com/stephenoffer/rayferry"
 ```
 
-`all` brings in the client libraries for S3, Google Cloud Storage and Azure. If you only use one,
-name it instead: `rayferry[s3]`, `rayferry[gcs]` or `rayferry[azure]`. Local paths need no extra.
-Other stores go through fsspec, and some need their own package, such as `paramiko` for `sftp://`.
+`all` brings in the client libraries for S3, Google Cloud Storage, Azure and SFTP. If you only use one,
+name it instead: `rayferry[s3]`, `rayferry[gcs]`, `rayferry[azure]` or `rayferry[sftp]`. Local paths
+need no extra. Other stores go through fsspec, and some need a package of their own.
 
 ## Make your first copy
 

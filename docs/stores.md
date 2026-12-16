@@ -6,11 +6,16 @@
 | Amazon S3, and stores that speak its API | `s3://bucket/prefix` |
 | A public S3 bucket | `s3://anonymous@bucket/prefix` |
 | Google Cloud Storage | `gs://bucket/prefix` |
+| An S3 access point | `s3://arn:aws:s3:REGION:ACCOUNT:accesspoint/NAME/prefix` |
 | Azure Blob Storage | `az://container/prefix`, `https://ACCOUNT.blob.core.windows.net/container/prefix` or `abfss://container@ACCOUNT.dfs.core.windows.net/prefix` |
+| Azure Government and Azure in China | The last two, with that cloud's host, such as `ACCOUNT.dfs.core.usgovcloudapi.net` |
 | Anything else fsspec opens | for example `sftp://host/path` |
 
 Set options with `--src-opt KEY=VALUE` and `--dst-opt KEY=VALUE`, or `src_options` and
 `dst_options` in Python. An option the store doesn't have stops the run before anything is copied.
+
+[Security and private networks](security.md) lists the permissions each store needs, and how to reach
+one through a private address or with your own certificates.
 
 ## Credentials and secrets
 
@@ -32,6 +37,8 @@ rayferry copy /mnt/data az://container/data \
 | Option | Meaning |
 |---|---|
 | `profile`, `region` | Named AWS profile, and region |
+| `role_arn`, `external_id` | Act as this role, taken with the credentials the node has |
+| `bucket_owner` | Account the bucket must belong to. Any other is refused. |
 | `endpoint_url` | Address of an S3-compatible store |
 | `anonymous` | `true` sends unsigned requests |
 | `addressing_style` | `auto`, `path` or `virtual` |
@@ -39,10 +46,12 @@ rayferry copy /mnt/data az://container/data \
 | `fips`, `dualstack` | `true` uses those AWS endpoints |
 | `requester_pays` | `true` accepts the charges on a requester-pays bucket |
 | `storage_class`, `acl` | Set on each object written |
+| `tags` | `true` at the source keeps object tags when files pass through the cluster, for one more request per tagged file. Copies made inside S3 keep them anyway, except for files over 1 GiB. |
 | `sse`, `kms_key_id` | Server-side encryption, and the KMS key for it |
+| `bucket_key` | `true` uses an S3 Bucket Key, which saves KMS requests |
 | `sse_c_key_env` | Variable holding a customer-provided encryption key |
 | `conditional` | `false` for stores without conditional writes |
-| `checksums` | `false` for stores that reject CRC32C checksums |
+| `checksums` | `false` for stores that reject CRC32C checksums. `true` sends one with every write to a store other than AWS, which AWS gets anyway. |
 | `max_object` | Largest object the store accepts, in bytes |
 | `max_pool`, `read_timeout` | Connections per worker process (128), and seconds to wait for data (120) |
 
@@ -52,7 +61,10 @@ rayferry copy /mnt/data az://container/data \
 |---|---|
 | `project` | Project to act in |
 | `user_project` | Project to bill on a requester-pays bucket |
-| `endpoint` | Another API address, such as an emulator |
+| `endpoint` | Another API address, such as a private one. It must be `https`, unless `anonymous` is set. |
+| `anonymous` | `true` sends no credentials, for public buckets and emulators |
+| `impersonate` | Service account to act as |
+| `ca_bundle` | Path to a certificate bundle |
 | `kms_key_name`, `storage_class` | Set on each object written |
 
 ## Azure Blob Storage
@@ -60,7 +72,8 @@ rayferry copy /mnt/data az://container/data \
 | Option | Meaning |
 |---|---|
 | `account` | Storage account for `az://` addresses. `AZURE_STORAGE_ACCOUNT` works too. |
-| `account_url` | Full address of the account, such as an emulator |
+| `account_url` | Full address of the account, such as a private one or an emulator |
+| `ca_bundle` | Path to a certificate bundle |
 | `tier` | Access tier for each blob written |
 | `account_key_env`, `sas_token_env`, `connection_string_env` | Variables holding a key, a SAS token or a connection string |
 
@@ -74,6 +87,9 @@ variable `VAR` as `NAME`, which is the way to supply a password:
 ```bash
 rayferry copy sftp://host/data /mnt/data --src-opt username=me --src-opt password_env=SFTP_PASSWORD
 ```
+
+An SFTP server's key has to be in `known_hosts` on every node.
+[Why, and what to do if it isn't](security.md#servers-that-are-who-they-say).
 
 ## Deleting
 
@@ -107,9 +123,9 @@ Three gaps are left:
 With `--server-side auto`, the default, the store does the copying when it can and the bytes never
 reach your machines. That happens when:
 
-- from S3 to S3 with the same endpoint, profile and customer encryption key, unless the source is
-  anonymous
-- from one Google Cloud Storage bucket to another
+- from S3 to S3 with the same endpoint, profile, role and customer encryption key, unless the source
+  is anonymous
+- from one Google Cloud Storage bucket to another, as the same account
 - within one Azure account
 - between filesystems, where Linux copies inside the kernel
 
@@ -117,8 +133,11 @@ A `move` within one filesystem is a rename. Everything else streams through the 
 
 ## Checksums
 
-`--verify checksum` computes a CRC32C of every byte Rayferry reads. What happens next depends on
-the destination.
+On AWS and Google Cloud Storage, every write carries a CRC32C that the store compares with what
+arrived. S3 Express buckets and other stores with S3's API get one if you ask.
+
+`--verify checksum` asks for the strictest check each destination has. It also compares what was
+read with the source's own CRC32C, where the source lists one.
 
 | Destination | Check |
 |---|---|

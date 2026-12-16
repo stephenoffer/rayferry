@@ -28,16 +28,19 @@ All are keyword-only. Those with a command-line twin behave [the same way](cli.m
 | `files_from` | `None` | An iterable of paths relative to `src`. |
 | `symlinks` | `"follow"` | Or `"skip"`. |
 | `max_cpus` | `None` | The most Ray CPUs to hold across the cluster, at least 1. |
+| `max_connections` | `None` | The most connections to copy with, across the cluster. |
 | `max_gbps` | `None` | The most Gbit/s into the destination, except for copies made inside an object store. |
 | `src_options`, `dst_options` | `None` | Dicts of [store options](stores.md), with string values. |
 | `state_dir`, `profile` | `None` | As on the command line. |
-| `dry_run`, `abort_incomplete` | `False` | As on the command line. |
+| `dry_run`, `abort_incomplete`, `manifest` | `False` | As on the command line. |
 | `progress` | `None` | A function called about once a second with a dict. |
 
 ## The summary
 
 | Key | Meaning |
 |---|---|
+| `status` | `complete`, or `partial` if a file failed or one that holds data was left out. `stopped` in the `summary.json` of a run that ended early. |
+| `stopped` | Why it ended early, or an empty string |
 | `files`, `bytes` | Copied in this run |
 | `bytes_resumed` | Parts of large files that an earlier run had already sent |
 | `seconds`, `bytes_per_s` | How long it took, and the average rate |
@@ -63,7 +66,8 @@ the source is still being listed.
 
 ## Errors
 
-`transfer` returns normally when some files fail, so check `summary["failed"]`. It raises:
+`transfer` returns normally when some files fail, so check that `summary["status"]` is `complete`. It
+raises:
 
 - `rayferry.TransferError` if the run can't start (the source is missing, or no node can reach both
   ends) or stops early. Running the same call again resumes.

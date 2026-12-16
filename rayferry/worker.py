@@ -360,21 +360,24 @@ def _results(ops: Sequence[Op], x: Ctx, run: Callable[[int, Op], OpResult]) -> l
     futures: dict[Future[OpResult], int] = {
         pool.submit(one, i, op): i for i, op in enumerate(ops)}
     stuck = 0
-    while futures:
-        for future in wait(futures, timeout=LOOK).done:
-            results[futures.pop(future)] = future.result()
-        for future, i in list(futures.items()):
-            me = threads.get(i, 0)
-            if x.due.get(me, math.inf) < time.monotonic() and x.due.pop(me, None) is not None:
-                del futures[future]
-                stuck += 1
-                results[i] = OpResult(i, Outcome.RETRY, "gave up on a read that had taken over "
-                                      f"{PATIENCE / 60:.0f} minutes, at under {CRAWL} bytes/s")
-        if stuck == x.unit.threads:  # none is left to run the rest
-            for i in futures.values():
-                results[i] = OpResult(i, Outcome.LOST, "every thread of its unit was stuck")
-            break
-    pool.shutdown(wait=not stuck, cancel_futures=True)
+    try:
+        while futures:
+            for future in wait(futures, timeout=LOOK).done:
+                results[futures.pop(future)] = future.result()
+            for future, i in list(futures.items()):
+                me = threads.get(i, 0)
+                if x.due.get(me, math.inf) < time.monotonic() and x.due.pop(me, None) is not None:
+                    del futures[future]
+                    stuck += 1
+                    results[i] = OpResult(i, Outcome.RETRY, "gave up on a read that had taken "
+                                          f"over {PATIENCE / 60:.0f} minutes, at under "
+                                          f"{CRAWL:,} bytes/s")
+            if stuck == x.unit.threads:  # none is left to run the rest
+                for i in futures.values():
+                    results[i] = OpResult(i, Outcome.LOST, "every thread of its unit was stuck")
+                break
+    finally:  # cancelled, too, as the twin that comes second is: it stops between ops
+        pool.shutdown(wait=not stuck, cancel_futures=True)
     return [results[i] for i in range(len(ops))]
 
 

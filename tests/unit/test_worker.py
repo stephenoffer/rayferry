@@ -169,6 +169,29 @@ def test_a_read_that_crawls_is_given_up_and_writes_nothing(
     assert sorted(written) == ["a", "b"]
 
 
+def test_a_cancelled_unit_stops_between_its_ops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its other files would be copied behind the back of a run that had moved on."""
+    started, let_go = threading.Event(), threading.Event()
+    ran: list[int] = []
+
+    def op(i: int, _: Op) -> Any:
+        ran.append(i)
+        started.set()
+        let_go.wait(30)
+
+    def cancelled(futures: Any, timeout: float) -> Any:
+        started.wait(30)
+        threading.Timer(0.1, let_go.set).start()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(worker, "wait", cancelled)
+    x = failing(Kind.TRANSIENT)
+    cast(Any, x.unit).threads = 1
+    with pytest.raises(KeyboardInterrupt):
+        worker._results([Op(OpKind.FILE, FileMeta(str(i), 5)) for i in range(50)], x, op)
+    assert ran == [0]
+
+
 @pytest.mark.parametrize("asked", [599.0, 3600.0])
 def test_no_wait_outlasts_the_retry_window(monkeypatch: pytest.MonkeyPatch,
                                            asked: float) -> None:

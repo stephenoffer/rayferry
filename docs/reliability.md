@@ -22,10 +22,14 @@ of files your filters now leave out wait for a run that includes them.
 | A worker or node is lost, or a node loses a mount | The work runs again elsewhere. Parts already uploaded are kept. |
 | Out of memory | Lowers that node's memory estimate at once and runs the work again. |
 | A task runs ten times longer than expected, and at least 5 minutes | Logs a warning that names the node and the first file. A dead mount can hang a task for ever. |
+| A read crawls: over 5 minutes, at less than 10 KB/s | Gives it up and reads that file or part again. |
+| A node's credentials stop working | Gives that node no more work, and checks it again after 5 minutes. If it was the last one, stops and says why. |
+| Nothing has worked for 5 minutes | Stops and gives the last error, if at least 20 files or parts have used up their attempts. |
 | A source file changes while it's copied | Reads are pinned to one version, so nothing is mixed. The file is listed again and copied afresh, up to 3 times. |
 | Access denied on one file, or a name too long for the destination | Records that file as failed and goes on. |
-| Missing bucket, full disk, bad credentials on every node | Stops and says why. |
-| Ctrl-C, an error in Rayferry, or the command is killed | Stops all of its tasks. Rerun to resume. |
+| Missing bucket, full disk or store, bad credentials on every node | Stops and says why. |
+| Ctrl-C or SIGTERM | Stops all of its tasks, then writes the summary and the list of failures. Rerun to resume. |
+| An error in Rayferry, or the command is killed | Stops all of its tasks. Rerun to resume. |
 
 Failed files are listed in `failures.parquet` in the [state directory](cli.md#state-directory), and
 the first ten are in the summary.
@@ -81,8 +85,9 @@ file inside the source is reported and left where it is, because that file is mo
   destination, files that would land in it are reported and not copied.
 - The run's state directory and profile are never copied or overwritten.
 
-Content type, encoding and user metadata are kept between object stores. Filesystems keep
-modification time and permission bits.
+Content type, encoding and user metadata are kept between object stores, and S3 object tags [if you
+ask](stores.md#s3). Filesystems keep modification time and permission bits, without setuid and
+setgid.
 
 ## Limits
 

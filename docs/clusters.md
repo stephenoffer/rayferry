@@ -21,8 +21,8 @@ add `--seed`.
 
 ## Each node is checked first
 
-Before a node gets work, it has to list the source, then write and delete a small object at the
-destination. If large files will be split, it opens and aborts a multipart upload as well. For a
+Before a node gets work, it has to list the source and read a byte of one of its files, then write
+and delete a small object at the destination. If large files will be split, it opens and aborts a multipart upload as well. For a
 local destination it writes 64 MiB, deletes it, and uses the speed as a starting estimate. A dry run
 only reads.
 
@@ -54,6 +54,9 @@ rayferry copy s3://lake/events s3://lake/archive --max-cpus 128
 
 The cap is for the whole cluster and covers listing, copying and deleting. The small process that
 checks each node isn't counted: it reserves no CPU.
+
+`--max-connections` limits how many connections the copying uses in the whole cluster, for a store,
+a firewall or a NAT gateway that can't take thousands.
 
 `--max-gbps` limits bandwidth into the destination instead. It slows the copying itself, so a few
 large files keep to it as well as many small ones. A copy made inside an object store isn't limited,
