@@ -124,14 +124,14 @@ def op_cost(op: Op, route: Route, model: Model) -> tuple[float, float, int, int,
 
 
 def threads_for(cost: tuple[float, float, int, int, int, int], n_ops: int, mem_budget: float,
-                proc_cap: float) -> int:
+                proc_cap: float, most: int = COPY_THREADS) -> int:
     """Threads that keep ~0.7 of a core busy on ops of this cost, within the memory and
-    per-process ceilings."""
+    per-process ceilings, and `most`."""
     seconds, cpu, nbytes, held, _, _ = cost
     k = min(0.7 * seconds / max(cpu, 1e-6), threads_in(mem_budget, held))
     if nbytes:
         k = min(k, proc_cap * seconds / nbytes)
-    return int(max(1, min(k, MAX_THREADS if nbytes else COPY_THREADS, n_ops)))
+    return int(max(1, min(k, MAX_THREADS if nbytes else COPY_THREADS, n_ops, most)))
 
 
 @dataclass
@@ -320,13 +320,13 @@ class Queues:
 
 
 def files_candidate(queues: Queues, q: int, route: Route, model: Model, target: float,
-                    mem_budget: float, proc_cap: float) -> Candidate:
+                    mem_budget: float, proc_cap: float, most: int = COPY_THREADS) -> Candidate:
     """A whole-file unit from queue q, costed from the queue's average file: O(1)."""
     count, head = queues.count[q], queues.files[q][0]
     meta = head.file
     sample = Op(head.kind, replace(meta, size=queues.bytes[q] // count) if meta else None)
     one = op_cost(sample, route, model)
-    k = threads_for(one, count, mem_budget, proc_cap)
+    k = threads_for(one, count, mem_budget, proc_cap, most)
     seconds = one[0] * model.unit_scale(q)
     # Whole waves only: a unit lasts as long as its slowest thread, so a ragged last wave
     # leaves the other threads idle. Ops slower than the target run one wave.
@@ -357,9 +357,10 @@ def take_files(queues: Queues, cand: Candidate, route: Route, model: Model,
     return real
 
 
-def meta_candidate(queues: Queues, route: Route, model: Model) -> Candidate:
+def meta_candidate(queues: Queues, route: Route, model: Model,
+                   most: int = COPY_THREADS) -> Candidate:
     ops = list(islice(queues.meta, MAX_META))
-    cand = candidate(META, cost_of(ops, route, model), 16, route, model)
+    cand = candidate(META, cost_of(ops, route, model), min(16, most), route, model)
     cand.ops = ops
     return cand
 
@@ -371,7 +372,8 @@ def take_meta(queues: Queues, cand: Candidate) -> Candidate:
 
 
 def range_candidate(queues: Queues, kind: OpKind, route: Route, model: Model, target: float,
-                    mem_budget: float, proc_cap: float) -> Candidate | None:
+                    mem_budget: float, proc_cap: float, most: int = COPY_THREADS,
+                    ) -> Candidate | None:
     """k parts from the open uploads with the most bytes left, sized to take about target."""
     large = queues.largest()
     if large is None:
@@ -387,7 +389,7 @@ def range_candidate(queues: Queues, kind: OpKind, route: Route, model: Model, ta
     one = op_cost(Op(kind, large.meta, 0, size), route, model)
     available = sum(-(-lg.remaining // size) for lg in queues.open.values()
                     if lg.upload_id and not lg.finalizing)
-    k = threads_for(one, available, mem_budget, proc_cap)
+    k = threads_for(one, available, mem_budget, proc_cap, most)
     cost = Cost()
     cost.add(one, k)
     cand = candidate(RANGE, cost, k, route, model)

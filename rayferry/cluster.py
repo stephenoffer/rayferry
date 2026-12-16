@@ -6,6 +6,7 @@ import contextlib
 import logging
 import os
 import uuid
+from collections import deque
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -22,6 +23,7 @@ from rayferry.roots import local_root, sample
 
 RATES = ("rx", "tx", "disk_r", "disk_w")
 UNIT_SHARE = 8  # at its estimates a node runs at least this many units: fine grain to pack
+LOSSY = 0.02  # more retransmits than this above a path's usual share mean congestion
 
 log = logging.getLogger("rayferry")
 PREFLIGHT_TIMEOUT = 120.0
@@ -130,6 +132,10 @@ class Node:
     last: Counters | None = None
     pending: Any = None
     rates: dict[str, float] = field(default_factory=dict)
+    losses: deque[float] = field(default_factory=lambda: deque(maxlen=60))  # retransmitted, by s
+    carried: dict[str, float] = field(default_factory=dict)  # bytes its units report, this tick
+    recent: dict[str, deque[tuple[float, float]]] = field(default_factory=dict)  # per second, in
+    # the last ten ticks, by the counters and by the units
     ops: float = 0.0
     errors: float = 0.0
     peak_unit: float = 0.0
@@ -167,7 +173,28 @@ class Node:
             self.rates["cpu"] = (c.cpu - p.cpu) / dt
             self.rates["mem"] = float(c.mem)
             self.rates["retrans"] = (c.retrans - p.retrans) / sent if sent > 1000 else 0.0
+            if sent > 1000:
+                self.losses.append(self.rates["retrans"])
         self.last = c
+
+    @property
+    def losing(self) -> bool:
+        """Whether more is retransmitted than this path always loses. Long and policed links
+        lose some packets at any speed: slowing down for those only ever slows down."""
+        return self.rates.get("retrans", 0.0) > min(self.losses, default=0.0) + LOSSY
+
+    def measured(self, dt: float) -> dict[str, float]:
+        """Bytes per second on each resource in the last dt seconds: as the kernel counts them
+        or, where it misses most of what the units moved, as they do. It does not see RDMA,
+        nor a filesystem that the host mounted for this container."""
+        out = dict(self.rates)
+        for dim in RATES:
+            seen = self.recent.setdefault(dim, deque(maxlen=10))
+            seen.append((self.rates.get(dim, 0.0), self.carried.pop(dim, 0.0) / max(dt, 1e-3)))
+            kernel, units = (sum(x) / len(seen) for x in zip(*seen, strict=True))
+            if units > 2 * kernel:
+                out[dim] = units
+        return out
 
     def mem_budget(self) -> float:
         """Memory one unit may be sized for."""

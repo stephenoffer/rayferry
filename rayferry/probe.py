@@ -7,22 +7,26 @@ report their own limits), then /proc, then psutil. The driver differences succes
 from __future__ import annotations
 
 import contextlib
+import glob
 import os
 import shutil
 import time
 import uuid
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field, replace
 
+import google_crc32c
 import psutil
 import ray
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import MiB
-from rayferry.meta import FileMeta, Spec
+from rayferry.backends.base import Backend, MiB
+from rayferry.meta import FileMeta, Kind, Spec
 from rayferry.roots import local_root, sees
 from rayferry.worker import patiently
 
 CGROUP = "/sys/fs/cgroup"
+SYS_NET = "/sys/class/net"
 
 
 def _read(path: str) -> str | None:
@@ -76,6 +80,17 @@ def _memory() -> tuple[int, int]:
             return int(used), min(cap, total)
     vm = psutil.virtual_memory()
     return vm.total - vm.available, vm.total
+
+
+def counted(names: Iterable[str]) -> set[str]:
+    """The interfaces that between them see each byte once. A bond, a bridge or a VLAN passes on
+    what the cards below it also count: adding them all up made 524 MB look like 1,575."""
+    found = {n for n in names if n != "lo"}
+    cards = {n for n in found if os.path.exists(f"{SYS_NET}/{n}/device")}
+    if cards:  # but not one that is itself the fast path of another, as on Azure
+        return {n for n in cards
+                if os.path.basename(os.path.realpath(f"{SYS_NET}/{n}/master")) not in cards}
+    return {n for n in found if not glob.glob(f"{SYS_NET}/{glob.escape(n)}/lower_*")}
 
 
 def _retransmits() -> tuple[int, int]:
@@ -134,6 +149,21 @@ def write_speed(root: str) -> float:
     return 64 * MiB / max(time.monotonic() - started, 1e-3)
 
 
+def readable(s: Backend, samples: Sequence[FileMeta]) -> None:
+    """Raise if not one of these files can be read. Listing a bucket takes another permission
+    than reading from it, and decrypting a third: without them every file would fail by itself."""
+    for i, f in enumerate(samples):
+        try:
+            patiently(s, s.read, f.rel, 0, 1, None)
+            return
+        except Exception as exc:
+            if s.classify(exc).kind is Kind.NOT_FOUND:  # deleted since: that says nothing
+                return
+            if i + 1 == len(samples):
+                raise PermissionError(f"can be listed but not read, as with {f.rel}: "
+                                      f"{type(exc).__name__}: {exc}") from exc
+
+
 def folds_case(root: str | None) -> bool:
     """Whether the filesystem holding a directory, or that will hold it, ignores case: whether
     the nearest name that exists and has letters is also found with its case swapped."""
@@ -149,8 +179,8 @@ def folds_case(root: str | None) -> bool:
 class NodeProbe:
     def counters(self) -> Counters:
         net = psutil.net_io_counters(pernic=True)
-        rx = sum(c.bytes_recv for name, c in net.items() if name != "lo")
-        tx = sum(c.bytes_sent for name, c in net.items() if name != "lo")
+        cards = [net[name] for name in counted(net)]
+        rx, tx = sum(c.bytes_recv for c in cards), sum(c.bytes_sent for c in cards)
         disk = psutil.disk_io_counters()
         cpu, throttled = _cpu_seconds()
         mem, mem_limit = _memory()
@@ -159,8 +189,10 @@ class NodeProbe:
                         disk.write_bytes if disk else 0, cpu, throttled, mem, mem_limit,
                         retrans, segments)
 
-    def preflight(self, src: Spec, dst: Spec, write: bool) -> Preflight:
-        """Check this node against both stores; write=False (a dry run) changes neither."""
+    def preflight(self, src: Spec, dst: Spec, write: bool,
+                  samples: Sequence[FileMeta] = ()) -> Preflight:
+        """Check this node against both stores; write=False (a dry run) changes neither. samples:
+        files of the source to try to read."""
         out = Preflight(ok=True, cpu_limit=_cpu_limit(), mem_limit=_memory()[1])
         speeds = [s.speed for name, s in psutil.net_if_stats().items() if s.isup and
                   name != "lo" and s.speed > 0]
@@ -172,7 +204,8 @@ class NodeProbe:
             if kind == "missing":
                 out.errors.append(f"source not found: {src.uri}")
             elif kind == "dir":
-                patiently(s, s.list_dir, "")
+                patiently(s, s.peek)
+                readable(s, samples)
             if not sees(src):
                 out.errors.append("source directory is not shared with this node")
         except Exception as exc:
@@ -187,12 +220,13 @@ class NodeProbe:
                 out.case_insensitive = folds_case(local_root(dst))
                 return replace(out, ok=not out.errors)
             patiently(d, d.mkdir, "")
-            meta = FileMeta(rel=probe, size=1)
-            patiently(d, d.write, probe, b"x", {}, meta, False, None)
+            meta, crc = FileMeta(rel=probe, size=1), d.caps.always_crc
+            patiently(d, d.write, probe, b"x", {}, meta, False,
+                      google_crc32c.value(b"x") if crc else None)
             upper = probe.upper().replace("PROBE", "Probe")
             out.case_insensitive = upper != probe and patiently(d, d.head, upper) is not None
             if d.caps.multipart:
-                upload = patiently(d, d.mpu_start, probe, {}, meta, False)
+                upload = patiently(d, d.mpu_start, probe, {}, meta, crc)
                 patiently(d, d.mpu_abort, probe, upload)
             if patiently(d, d.delete, {probe: None}):  # allowed to write but not to delete
                 out.notes.append(f"could not delete the preflight object {probe} on the "

@@ -161,7 +161,7 @@ class Plan:
         o = r.outcome
         if o is Outcome.DONE:
             self.ledger.moved(f.size)
-            self.ledger.finished(f)
+            self.ledger.finished(f, r.crc32c)
             if self.move and op.kind is not OpKind.RENAME:
                 self._spend(f)
         elif o is Outcome.CHANGED:
@@ -193,7 +193,7 @@ class Plan:
                 self.queues.reheap(f.rel)
             elif kind is OpKind.FINALIZE:
                 self._close(large)
-                self.ledger.finished(f)
+                self.ledger.finished(f, op.crc32c)
                 if self.move:
                     self._spend(f)
             else:

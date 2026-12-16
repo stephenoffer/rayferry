@@ -93,6 +93,8 @@ def transfer(
     max_cpus: float | None = None,
     mirror: bool = False,
     max_delete: int | None = None,
+    max_connections: int | None = None,
+    manifest: bool = False,
 ) -> dict[str, Any]:
     """Copy (or move) everything under src to dst and return the run summary.
 
@@ -102,12 +104,16 @@ def transfer(
 
     Only files of min_size to max_size bytes, last modified between max_age and min_age
     seconds ago, and (with files_from) at the paths listed relative to src are copied.
-    max_cpus caps the Ray CPUs held across the cluster, to leave the rest to other work.
+    max_cpus caps the Ray CPUs held across the cluster, to leave the rest to other work, and
+    max_connections the threads that copy, each with a connection to a store.
+    manifest writes every file copied to copied-*.parquet in the state directory.
+    The summary's status is complete, or partial if files failed or could not be copied.
     Re-running the same command resumes: the paired listing skips finished files and open
     multipart uploads continue from their recorded parts.
     """
     from rayferry import cluster, sync
     from rayferry.backends import open_backend
+    from rayferry.backends.base import redact
     from rayferry.dispatch import Dispatcher
     from rayferry.meta import Spec
     from rayferry.model import Model
@@ -116,14 +122,14 @@ def transfer(
     from rayferry.scan import ScanConfig, Work, scan_task
     from rayferry.state import State, default_dir, hold
 
-    _check(overwrite, verify, move, mirror, max_cpus)
+    _check(overwrite, verify, move, mirror, max_cpus, max_connections)
     filters = _filters(include, exclude, min_size, max_size, min_age, max_age, files_from)
     src, dst = _normalize(src), _normalize(dst)
     src_opts = tuple(sorted({**(src_options or {}), "symlinks": symlinks}.items()))
     mode = cluster.connect()
     kind = open_backend(Spec(src, src_opts)).stat_root()
     if kind == "missing":
-        raise TransferError(f"source not found: {src}")
+        raise TransferError(f"source not found: {redact(src)}")
     roots = _roots(src, dst, kind)
     if mirror and roots.single:
         raise ValueError("mirror needs a source directory, not a single file")
@@ -138,8 +144,9 @@ def transfer(
     if not dry_run:
         target.mkdir("")
     held, markers = None if dry_run else hold(where), cluster.Markers(write=not dry_run)
+    leaving: SystemExit | None = None
     try:
-        state = State(where, roots.src, roots.dst,
+        state = State(where, redact(roots.src), redact(roots.dst),
                       {"overwrite": overwrite, "verify": verify, "move": move}, dry_run,
                       (source.endpoint, target.endpoint), dst_spec.options)
         model = Model()
@@ -166,12 +173,16 @@ def transfer(
         # Between object stores nothing in the listing waits on preflight: list meanwhile.
         early: list[Any] = [scan_task.remote(src_spec, dst_spec, w, cfg) for w in work] if (
             source.caps.seekable and not dst_posix) else []
-        found = _preflight(src_spec, dst_spec, not dry_run)
+        samples = () if dry_run or not source.network else _samples(source, cfg)
+        found = _preflight(src_spec, dst_spec, not dry_run, samples)
         if dst_posix:
             cfg = replace(cfg, case_insensitive=any(
                 pf.case_insensitive for _, _, pf in found.values()))
-        disp = Dispatcher(source, target, route, cfg, state, model, verify == "checksum", move,
-                          max_gbps * 1.25e8 if max_gbps else None, progress, max_cpus)
+        # Where the store checks what it is sent, send what it needs to: that costs little.
+        crc = verify == "checksum" or (target.caps.always_crc and not route.copy)
+        disp = Dispatcher(source, target, route, cfg, state, model, crc, move,
+                          max_gbps * 1.25e8 if max_gbps else None, progress, max_cpus,
+                          max_connections, samples, manifest)
         if early:
             disp.listing.adopt(zip(work, early, strict=True))
         try:
@@ -186,6 +197,8 @@ def transfer(
                 sync.mirror(disp, max_delete)
         except KeyboardInterrupt:
             disp.stopping = "interrupted"
+        except SystemExit as exc:  # what Ray makes of SIGTERM: record the run, then go
+            disp.stopping, leaving = "terminated", exc
         finally:
             disp.close()
         summary = _finish(disp, state, model, target, profile, abort_incomplete, dry_run,
@@ -195,13 +208,17 @@ def transfer(
         if held is not None:
             held.close()
     if disp.stopping:
-        raise TransferError(f"stopped: {disp.stopping}. Re-run the same command to resume. "
-                            f"Summary: {json.dumps(summary)}")
+        error = TransferError(f"stopped: {disp.stopping}. Re-run the same command to resume. "
+                              f"Summary: {json.dumps(summary)}")
+        if leaving is None:
+            raise error
+        log.warning("%s", error)
+        raise leaving
     return summary
 
 
-def _check(overwrite: str, verify: str, move: bool, mirror: bool,
-           max_cpus: float | None) -> None:
+def _check(overwrite: str, verify: str, move: bool, mirror: bool, max_cpus: float | None,
+           max_connections: int | None) -> None:
     if overwrite not in ("never", "if-different", "always"):
         raise ValueError(f"overwrite must be never, if-different or always, not {overwrite!r}")
     if verify not in ("size", "checksum"):
@@ -210,6 +227,8 @@ def _check(overwrite: str, verify: str, move: bool, mirror: bool,
         raise ValueError("mirror applies to a copy: a move leaves no source to mirror")
     if max_cpus is not None and max_cpus < 1:
         raise ValueError(f"max_cpus must be at least 1, not {max_cpus:g}: a listing takes one")
+    if max_connections is not None and max_connections < 1:
+        raise ValueError(f"max_connections must be at least 1, not {max_connections}")
 
 
 def _filters(include: Sequence[str], exclude: Sequence[str], min_size: int,
@@ -226,7 +245,20 @@ def _filters(include: Sequence[str], exclude: Sequence[str], min_size: int,
     }
 
 
-def _preflight(src: Any, dst: Any, write: bool) -> dict[str, Any]:
+def _samples(source: Any, cfg: Any) -> tuple[Any, ...]:
+    """A few of the files to copy, for each node to try to read before it gets any work."""
+    from rayferry.scan import fits, wanted
+    from rayferry.worker import patiently
+
+    if cfg.single:
+        found = [patiently(source, source.head, cfg.single)]
+    else:
+        found = patiently(source, source.peek)
+    return tuple(f for f in found if f and f.size and not f.special and not f.rel.endswith("/")
+                 and wanted(f.rel, cfg) and fits(f, cfg))[:3]
+
+
+def _preflight(src: Any, dst: Any, write: bool, samples: tuple[Any, ...] = ()) -> dict[str, Any]:
     """Check every node in parallel; nodes that do not answer in time are left out."""
     import ray
 
@@ -234,7 +266,7 @@ def _preflight(src: Any, dst: Any, write: bool) -> dict[str, Any]:
 
     nodes = cluster.alive_nodes()
     probes = {i: cluster.start_probe(i) for i in nodes}
-    refs = {i: p.preflight.remote(src, dst, write) for i, p in probes.items()}
+    refs = {i: p.preflight.remote(src, dst, write, samples) for i, p in probes.items()}
     ready = set(ray.wait(list(refs.values()), num_returns=len(refs),
                          timeout=cluster.PREFLIGHT_TIMEOUT)[0]) if refs else set()
     found = {i: cluster.checked(nodes[i], probes[i], r if r in ready else None)
@@ -244,6 +276,8 @@ def _preflight(src: Any, dst: Any, write: bool) -> dict[str, Any]:
 
 def _finish(disp: Any, state: Any, model: Any, target: Any, profile: str | None,
             abort_incomplete: bool, dry_run: bool, **extra: Any) -> dict[str, Any]:
+    from rayferry.backends.base import redact
+
     complete = not disp.stopping and disp.plan.empty()
     if abort_incomplete and not complete and not dry_run:
         for rel, upload in list(state.uploads.items()):
@@ -256,7 +290,7 @@ def _finish(disp: Any, state: Any, model: Any, target: Any, profile: str | None,
             except Exception as exc:
                 log.warning("could not abort the upload of %s: %s", rel, exc)
     summary = disp.summary(dry_run=dry_run, attempt=state.run["attempt"],
-                           state_dir=state.store.spec.uri, **extra)
+                           state_dir=redact(state.store.spec.uri), **extra)
     disp.ledger.save()
     state.write_json("profile.json", model.to_json())
     if profile and not dry_run:

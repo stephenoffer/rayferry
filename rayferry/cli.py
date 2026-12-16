@@ -68,6 +68,10 @@ def _parser() -> argparse.ArgumentParser:
                        metavar="KEY=VALUE", help="an option for the destination store")
         c.add_argument("--max-cpus", type=float,
                        help="most Ray CPUs to hold across the cluster (default: all free)")
+        c.add_argument("--max-connections", type=int, metavar="N",
+                       help="most connections to copy with across the cluster")
+        c.add_argument("--manifest", action="store_true",
+                       help="list every file copied in copied-*.parquet in the state directory")
         if name == "sync":
             c.add_argument("--max-delete", type=int, metavar="N",
                            help="delete nothing if the mirror would delete more than N files")
@@ -164,6 +168,7 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
                 dst_options=dict(args.dst_opt), state_dir=args.state_dir,
                 profile=args.profile, dry_run=args.dry_run,
                 abort_incomplete=args.abort_incomplete, max_cpus=args.max_cpus,
+                max_connections=args.max_connections, manifest=args.manifest,
                 mirror=args.command == "sync", max_delete=getattr(args, "max_delete", None),
                 **common)
     except (TransferError, ValueError) as exc:  # ValueError: options that make no sense
@@ -172,7 +177,7 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
     if not args.quiet:
         print(describe(summary), file=sys.stderr)
     print(json.dumps(summary, indent=1), file=out, flush=True)
-    return 1 if summary.get("failed") else 0
+    return 0 if summary["status"] == "complete" else 1
 
 
 def describe(s: dict[str, Any]) -> str:
@@ -181,9 +186,11 @@ def describe(s: dict[str, Any]) -> str:
     planned = f"{s['files_planned']:,} files, {s['bytes_planned'] / GB:,.1f} GB"
     done = (f"{s['files']:,} files, {s['bytes'] / GB:,.1f} GB in {s['seconds']:,.0f} s "
             f"({s['bytes_per_s'] * 8 / GB:.2f} Gbit/s)")
-    rest = ", ".join(f"{s[k]:,} {k}" for k in ("same", "skipped", "failed", "deleted", "removed")
-                     if s.get(k))
-    see = s["state_dir"] if s.get("failed") and not s.get("dry_run") else (
+    names = {"same": "same", "skipped": "skipped", "failed": "failed", "special": "left out",
+             "deleted": "deleted", "removed": "removed"}
+    rest = ", ".join(f"{s[k]:,} {name}" for k, name in names.items() if s.get(k))
+    see = f"{s['state_dir']}/failures.parquet" if (
+        s.get("failed") or s.get("special")) and not s.get("dry_run") else (
         f"{s['state_dir']}/removed.parquet" if s.get("removed") else "")
     return f"rayferry: {verb} {planned if s.get('dry_run') else done}" + (
         f"; {rest}" if rest else "") + (f"; see {see}" if see else "")
