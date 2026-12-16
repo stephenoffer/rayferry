@@ -27,7 +27,7 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from rayferry import cluster
 from rayferry.backends.base import Backend
-from rayferry.control import Resource, Signal, step
+from rayferry.control import SHORT, Resource, Signal, step
 from rayferry.ledger import Ledger
 from rayferry.listing import Listing
 from rayferry.meta import OpKind, Outcome, StatKey, Unit, UnitResult
@@ -404,7 +404,8 @@ class Dispatcher:
                 hard = 0.7 if kind == "ops" and (ep, side) in self.throttled else None
                 if step(key, self.ep_res[key], self.ep_used.get(key, 0.0), sig, hard=hard,
                         remote=not binding, units=self.ep_users.get(key, 0),
-                        blocked=key in self.blocked):
+                        blocked=key in self.blocked,
+                        measured=self._served(ep, side) if kind == "ops" else None):
                     self.cut_at[key] = now
         self.throttled.clear()
         self.blocked.clear()
@@ -451,6 +452,12 @@ class Dispatcher:
             self.lost_since = self.lost_since or time.monotonic()
             if time.monotonic() - self.lost_since > NO_NODES_GRACE:
                 self.stopping = "no live nodes for five minutes"
+
+    def _served(self, ep: str, side: str) -> float:
+        """Requests a second the endpoint has finished, over ~5 s. A copy inside the store is a
+        request to both ends, but only the destination's is timed."""
+        return SHORT * self.ep_sig[(self.route.dst_ep, "w") if self.route.copy else (
+            ep, side)].recent
 
     def _read_counters(self) -> None:
         refs = {n.pending: n for n in self.nodes.values() if n.pending is not None}

@@ -86,7 +86,9 @@ class Resource:
         """One control step from this second's admitted demand and its congestion signal.
 
         `admitted` is what the dispatcher let run against this estimate; `measured`, where a
-        counter exists, is what the hardware actually did. An estimate is binding when it is
+        counter exists, is what the hardware actually did, or the requests a store finished: a
+        store's answers lag by as long as its requests take, and growing meanwhile overshoots.
+        An estimate is binding when it is
         85% used or `blocked`, the reason a waiting unit was not sent: units are coarse, and
         CPU shares rounded up the ladder fill a node at ~80% of its estimates. Grow a binding
         estimate while the hardware keeps up with what was admitted (85% of it, judged on the
