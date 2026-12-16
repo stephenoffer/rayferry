@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import errno
+import hashlib
 import os
 import socket
 from collections.abc import Callable, Mapping, Sequence
@@ -233,6 +235,48 @@ def confirm_version(src: Backend, rel: str, version: str | None) -> None:
         now = src.head(rel)
         if now is None or now.version != version:
             raise SourceChanged(rel)
+
+
+def aside(path: str) -> str:
+    """Tag of the temporary name that a delete gives a file. It follows from the file's name, so
+    that a retry finds what an earlier try left there."""
+    name = path.rpartition("/")[2].encode("utf-8", "surrogateescape")
+    return f"old-{hashlib.sha256(name).hexdigest()[:16]}"
+
+
+def hidden(exc: Exception, taken: str) -> OSError:
+    """A file taken aside could not go back: say where it is. Never "not found", which would
+    count it as deleted."""
+    code = getattr(exc, "errno", None)
+    return OSError(errno.EIO if code in (None, errno.ENOENT) else code,
+                   f"the file may now be named {taken.rpartition('/')[2]}: {exc}")
+
+
+def delete_aside(rel: str, version: str, path: str, taken: str, look: Callable[[str], str | None],
+                 rename: Callable[[str, str], object], remove: Callable[[str], object],
+                 put_back: Callable[[str, str], bool]) -> None:
+    """Delete a file if it is still this version, where no request can say so: take it out of
+    reach first, then look at what was taken. A file put in its place in between is seen, and
+    goes back; so does any file that an error leaves there, or a retry would find nothing at
+    path and count it as deleted."""
+    put_back(taken, path)  # from an earlier try that was cut short
+    if look(path) != version:
+        raise SourceChanged(rel)
+    same = False
+    try:
+        with contextlib.suppress(FileNotFoundError):  # NFS can say this of one that worked
+            rename(path, taken)
+        with contextlib.suppress(FileNotFoundError):  # gone, or a link to nothing: not our file
+            same = look(taken) == version
+        if same:
+            remove(taken)
+            return
+    except BaseException:
+        put_back(taken, path)
+        raise
+    if not put_back(taken, path):
+        raise FileNotFoundError(path)
+    raise SourceChanged(rel)
 
 
 def delete_each(b: Backend, old: Mapping[str, str | None],

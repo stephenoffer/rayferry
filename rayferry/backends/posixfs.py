@@ -18,10 +18,13 @@ from rayferry.backends.base import (
     ChecksumMismatch,
     SourceChanged,
     Writer,
+    aside,
     check_options,
     checked,
     classify_os,
+    delete_aside,
     delete_each,
+    hidden,
     join,
     option,
     split_uri,
@@ -62,6 +65,15 @@ def fstype(path: str) -> str:
 
 def _version(st: os.stat_result) -> str:
     return f"{st.st_ino}:{st.st_mtime_ns}:{st.st_size}"
+
+
+def _there(path: str) -> bool:
+    """os.path.lexists, which takes any error for a no."""
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def _write_all(fd: int, data: bytes | memoryview, offset: int) -> None:
@@ -258,7 +270,7 @@ class Posix:
         except OSError as exc:
             if exc.errno not in _NO_LINK:
                 raise
-            if os.path.lexists(final):
+            if _there(final):
                 raise FileExistsError(final) from exc
             os.replace(path, final)
         else:
@@ -418,7 +430,13 @@ class Posix:
     def rename_from(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
         assert isinstance(src, Posix)
         source, final = src.path(rel), self.path(rel)
-        if meta.version and _version(os.lstat(source)) != meta.version:
+        try:
+            now = os.lstat(source)
+        except FileNotFoundError:  # unless an earlier try was cut short deleting it
+            if not src._put_back(src._tmp(source, aside(source)), source):
+                raise
+            now = os.lstat(source)
+        if meta.version and _version(now) != meta.version:
             raise SourceChanged(rel)  # or is a link now, which must not be what moves
         try:
             self._publish(source, final, no_clobber, lambda: src._unlink(rel, meta.version))
@@ -433,26 +451,30 @@ class Posix:
         return delete_each(self, old, self._unlink)
 
     def _unlink(self, rel: str, version: str | None) -> None:
-        """Delete a file if it is still this version. POSIX has no conditional unlink, so take
-        the file out of reach first, then look at what was taken: a file put in its place in
-        between is seen, and goes back. (Someone who holds it open can still write to it.)"""
+        """Delete a file if it is still this version. (Someone who holds it open can still write
+        to it after the check.)"""
         path = self.path(rel)
         if version is None:
             os.unlink(path)
             return
-        if _version(os.stat(path)) != version:
-            raise SourceChanged(rel)
-        taken = self._tmp(path, uuid.uuid4().hex[:12])
-        os.rename(path, taken)
-        with contextlib.suppress(FileNotFoundError):  # a link to nothing, so not our file
-            if _version(os.stat(taken)) == version:
-                os.unlink(taken)
-                return
+        delete_aside(rel, version, path, self._tmp(path, aside(path)),
+                     lambda p: _version(os.stat(p)), os.rename, os.unlink, self._put_back)
+
+    def _put_back(self, taken: str, path: str) -> bool:
+        """Give a file that a delete took aside its name back. False if there is none."""
         try:
+            os.lstat(taken)
             self._publish(taken, path, no_clobber=True)
-        except FileExistsError:  # and yet another took its place: keep both
-            raise SourceChanged(f"a version of it is now {taken}") from None
-        raise SourceChanged(rel)
+        except FileNotFoundError:
+            return False
+        except FileExistsError:  # another took its place: keep both
+            if not os.path.samestat(os.lstat(taken), os.lstat(path)):
+                raise SourceChanged(
+                    f"a version of it is now named {os.path.basename(taken)}") from None
+            os.unlink(taken)  # one file with both names: an earlier try got halfway
+        except OSError as exc:
+            raise hidden(exc, taken) from exc
+        return True
 
     def classify(self, exc: BaseException) -> Classified:
         return classify_os(exc)

@@ -14,9 +14,12 @@ from rayferry.backends.base import (
     Attrs,
     Caps,
     SourceChanged,
+    aside,
     checked,
     classify_os,
+    delete_aside,
     delete_each,
+    hidden,
     secret,
     split_uri,
 )
@@ -91,11 +94,19 @@ class Fsspec:
     def path(self, rel: str) -> str:
         return f"{self.root}/{checked(rel)}" if rel else self.root
 
-    def tmp(self, final: str) -> str:
-        return f"{posixpath.dirname(final)}/.rayferry-{uuid.uuid4().hex[:12]}.tmp"
+    def tmp(self, final: str, tag: str = "") -> str:
+        return f"{posixpath.dirname(final)}/.rayferry-{tag or uuid.uuid4().hex[:12]}.tmp"
+
+    def _there(self, path: str) -> bool:
+        """fs.exists, which takes any error for a no."""
+        try:
+            self._info(path)
+        except FileNotFoundError:
+            return False
+        return True
 
     def place(self, tmp: str, final: str, no_clobber: bool) -> None:
-        if no_clobber and self.fs.exists(final):  # best effort: fsspec has no conditional write
+        if no_clobber and self._there(final):  # best effort: fsspec has no conditional write
             self.fs.rm(tmp)
             raise FileExistsError(final)
         self.fs.mv(tmp, final)
@@ -210,19 +221,28 @@ class Fsspec:
         """Delete a file if it is still this version. Where a rename is one step, take it out
         of reach first and look at what was taken, as on POSIX; elsewhere only look first."""
         path = self.path(rel)
-        if version is not None:
-            if _version(self._info(path)) != version:
-                raise SourceChanged(rel)
-            if split_uri(self.spec.uri)[0] in _RENAMES:
-                taken = self.tmp(path)
-                self.fs.mv(path, taken)
-                if _version(self._info(taken)) != version:
-                    if self.fs.exists(path):
-                        raise SourceChanged(f"a version of it is now {taken}")
-                    self.fs.mv(taken, path)
-                    raise SourceChanged(rel)
-                path = taken
+        if version is not None and split_uri(self.spec.uri)[0] in _RENAMES:
+            delete_aside(rel, version, path, self.tmp(path, aside(path)),
+                         lambda p: _version(self._info(p)), self.fs.mv, self.fs.rm,
+                         self._put_back)
+            return
+        if version is not None and _version(self._info(path)) != version:
+            raise SourceChanged(rel)
         self.fs.rm(path)
+
+    def _put_back(self, taken: str, path: str) -> bool:
+        """Give a file that a delete took aside its name back. False if there is none."""
+        try:
+            if not self._there(taken):
+                return False
+            if self._there(path):  # another took its place: keep both
+                raise SourceChanged(f"a version of it is now named {posixpath.basename(taken)}")
+            self.fs.mv(taken, path)
+        except SourceChanged:
+            raise
+        except Exception as exc:
+            raise hidden(exc, taken) from exc
+        return True
 
     def classify(self, exc: BaseException) -> Classified:
         name = type(exc).__name__
