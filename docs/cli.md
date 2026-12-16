@@ -109,8 +109,10 @@ directory](#state-directory).
 Progress and logs go to stderr. Stdout carries only JSON. Its fields are described in the
 [Python API](python-api.md#the-summary).
 
-The exit code is 0 if everything was copied, 1 if any file failed or the run stopped early, and 2
-for a mistake in the command.
+The exit code is 0 if everything was copied, 1 if not, and 2 for a mistake in the command. It is 1
+when a file failed, when the run stopped early, and when a file that holds data was left out: an
+archived object, a folder that can't be read, a name the destination can't take. Links you skip and
+links to nothing, FIFOs, sockets and devices don't count. All of them are in `failures.parquet`.
 
 ## State directory
 

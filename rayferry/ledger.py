@@ -11,11 +11,13 @@ from rayferry.scan import ScanInfo
 from rayferry.state import State
 
 OP_BYTES = 256 * 1024  # a file's fixed cost, in bytes, when weighing work left
+NO_DATA = {"symlink", "dir-symlink", "broken-symlink", "fifo", "socket", "device"}  # left out
 
 
 class Ledger:
     def __init__(self, state: State) -> None:
         self.state = state
+        self.left_out = 0  # files that hold data and cannot be copied
         self.planned_files = self.planned_bytes = 0
         self.done_files = self.done_bytes = 0
         self.selected = 0  # files found that the filters select, copied or not
@@ -39,6 +41,7 @@ class Ledger:
         self.counts["listed"] += info.listed
         self.counts["same"] += info.same
         for rel, why in info.special:
+            self.left_out += why not in NO_DATA
             self.record(rel, "special", why)
 
     def unit_done(self, queue: str, predicted: float, task: float, wall: float) -> None:
@@ -93,8 +96,11 @@ class Ledger:
                 "bytes": self.done_bytes, "bytes_planned": self.planned_bytes,
                 "bytes_per_s": rate, **self.counts}
 
-    def summary(self, t: float, **extra: Any) -> dict[str, Any]:
-        return {"seconds": round(t, 2), "files": self.done_files, "bytes": self.done_bytes,
+    def summary(self, t: float, stopped: str = "", **extra: Any) -> dict[str, Any]:
+        status = "stopped" if stopped else (
+            "partial" if self.counts["failed"] or self.left_out else "complete")
+        return {"status": status, "stopped": stopped, "seconds": round(t, 2),
+                "files": self.done_files, "bytes": self.done_bytes,
                 "bytes_per_s": self.done_bytes / t if t > 0 else 0.0,
                 "files_planned": self.planned_files, "bytes_planned": self.planned_bytes,
                 **self.counts, **extra,
