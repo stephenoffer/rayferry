@@ -176,28 +176,29 @@ def overlap(src: Backend, dst: Backend, name: str) -> tuple[bool, str]:
     names leave it open."""
     if within(src, dst) is not None or within(dst, src) is not None:
         return False, ""  # the driver saw that by their names
-    look = [src.prefix.strip("/")]  # dst may be src's root, or any directory above it
-    while look[-1]:
-        look.append(posixpath.dirname(look[-1]))
-    if local_root(src.spec) is not None:
-        return any(os.path.lexists("/" + join(path, name)) for path in look), ""
-    if src.endpoint.partition(":")[0] == dst.endpoint.partition(":")[0]:  # same paths in both
-        look = [dst.prefix.strip("/")] if paths_overlap(src, dst) else []
-    whole, unsure, doubt = copy(src), may_be_one(src, dst), ""
-    for root in {"prefix", "root"} & vars(whole).keys():
-        setattr(whole, root, "")
+    kind, other = (b.endpoint.partition(":")[0] for b in (src, dst))
+    local = local_root(src.spec)
+    root = src.prefix if local is None else os.path.realpath(local)
+    if kind == other and kind in ("s3", "gs", "az"):  # both write a path the same way
+        look = [dst.prefix] if paths_overlap(src, dst) else []
+    else:  # dst may be src's root, a directory above it, or one below by some part of its path
+        look, parts = [root], [part for part in dst.prefix.split("/") if part]
+        while (up := posixpath.dirname(look[-1])) != look[-1] and not up.endswith(":"):
+            look.append(up)
+        look += [join(root, "/".join(parts[i:])) for i in range(len(parts))]
+    at, unsure, doubt = copy(src), may_be_one(src, dst), ""
     for path in look:
+        for attr in {"prefix", "root"} & vars(at).keys():
+            setattr(at, attr, path.rstrip("/") or ("" if local is None else "/"))
         try:
-            there = patiently(whole, whole.head, join(path, name)) if unsure else (
-                whole.head(join(path, name)))
-        except Exception as exc:  # not a no
-            doubt = f"{type(exc).__name__}: {exc}"[:200]
-            continue
-        if there is not None:
-            return True, ""
-    if any(e.endswith(".mrap") for e in (src.endpoint, dst.endpoint)):
+            if patiently(at, at.head, name) is not None:
+                return True, ""
+        except Exception as exc:  # not a no, though one to be expected above the source
+            if unsure or at.classify(exc).retryable:
+                doubt = f"{type(exc).__name__}: {exc}"[:200]
+    if unsure and any(e.endswith(".mrap") for e in (src.endpoint, dst.endpoint)):
         doubt = doubt or "a multi-region access point may answer from a copy that lags"
-    return False, doubt if unsure else ""
+    return False, doubt
 
 
 def folds_case(root: str | None) -> bool:
@@ -264,7 +265,7 @@ class NodeProbe:
                 out.overlaps, doubt = overlap(s, d, probe)
                 if doubt:
                     out.errors.append(
-                        "source and destination may be one bucket under two names, and this "
+                        "source and destination may be one place under two names, and this "
                         f"cannot be checked ({doubt}). Use one name for both, or allow this run "
                         "to list the source's whole bucket")
             upper = probe.upper().replace("PROBE", "Probe")

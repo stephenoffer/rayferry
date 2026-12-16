@@ -130,6 +130,18 @@ def compare(args: tuple[Spec, Spec, ScanConfig]) -> Any:
     return cast(Any, sync._compare)._function(*args, Work(dirs=("",)))
 
 
+def test_a_sync_stops_if_its_source_turns_up_at_the_destination(
+        roots: tuple[Path, Path, tuple[Spec, Spec, ScanConfig]]) -> None:
+    """A mount that remembers what it listed can hide the object that preflight looks for. The
+    driver's marker is in the source, so the destination must not have it below its root."""
+    _, dst, args = roots
+    assert args[0].seen
+    compare(args)  # at its root it has its own, of the same name
+    (dst / "gone" / args[0].seen.mark).write_text("")
+    with pytest.raises(RootLost, match="inside the destination"):
+        compare(args)
+
+
 def delete(args: tuple[Spec, Spec, ScanConfig], table: Any) -> Any:
     return cast(Any, sync._delete)._function(*args, table)
 

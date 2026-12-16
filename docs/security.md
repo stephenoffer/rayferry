@@ -92,8 +92,9 @@ looks for it in the source's store. If it's there, the run stops.
 - For an access point or a second host name, the run also stops if it isn't allowed to look. That
   takes the right to list the source's whole bucket (`s3:ListBucket`).
 - A dry run writes nothing, so it can't check. It warns if the names leave doubt.
-- It can't see everything: a mount that shows only part of a bucket, for example, or two sites that
-  copy to each other with a delay. It doesn't check the state directory either.
+- It can't see everything: a mount that shows only part of a bucket or remembers what it listed, for
+  example, or two sites that copy to each other with a delay. It doesn't check the state directory
+  either.
 
 A cluster with no way out to the internet needs Rayferry and its libraries on the nodes beforehand:
 in the machine image, or from a package index of your own. Rayferry sends its own code to the workers

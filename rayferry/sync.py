@@ -140,7 +140,11 @@ def _compare(src: Spec, dst: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Tabl
     found, extra = Found(), list[FileMeta]()
     # Seen from the destination, what to leave out is what lies inside it.
     here = replace(cfg, skip=cfg.reserved)
+    # The driver's marker at a local source, and at a local destination under the same name.
+    mark, own = src.seen.mark if src.seen else "", dst.seen.mark if dst.seen else ""
     for page in pages(d, work, here, found.work):
+        if mark and any(f.rel.rpartition("/")[2] == mark and f.rel != own for f in page.files):
+            raise RootLost("the source is inside the destination, under another name")
         have = {f.rel: f for f in page.files if not f.special and not f.rel.endswith("/")
                 and wanted(f.rel, here) and fits(f, cfg)}  # folder markers stay
         gone, unsure = lacking(s, sorted(have), cfg)

@@ -1,13 +1,15 @@
 """What a node measures, and what it checks before it gets any work."""
 
+from copy import copy
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
 
-from rayferry import _samples, probe
+from rayferry import _samples, probe, worker
 from rayferry.backends import open_backend
+from rayferry.backends.fsspec_ import Fsspec
 from rayferry.backends.s3 import S3
 from rayferry.cluster import Node
 from rayferry.meta import Classified, FileMeta, Kind, Spec
@@ -163,6 +165,57 @@ def test_a_directory_can_be_a_bucket_that_is_mounted_there(tmp_path: Path) -> No
     assert overlap(src, dst, "new") == (False, "")
     (tmp_path / "bucket" / "new").write_text("x")
     assert overlap(src, dst, "new") == (True, "")
+    (tmp_path / "data").symlink_to(tmp_path / "bucket" / "a")  # above the link, nothing is there
+    assert overlap(open_backend(Spec(str(tmp_path / "data"))), dst, "new") == (True, "")
+
+
+def test_a_destination_below_the_source_is_found_by_the_end_of_its_path(tmp_path: Path) -> None:
+    """sync /mnt/bucket s3://bucket/to/backup: only the directories above the source were
+    searched."""
+    below = tmp_path / "bucket" / "to" / "backup"
+    below.mkdir(parents=True)
+    src = open_backend(Spec(str(tmp_path / "bucket")))
+    dst = open_backend(Spec("s3://bucket/to/backup", (("region", "us-east-1"),)))
+    assert overlap(src, dst, "new") == (False, "")
+    (below / "new").write_text("x")
+    assert overlap(src, dst, "new") == (True, "")
+
+
+@pytest.mark.parametrize(("errors", "seen"), [(1, True), (99, False)])
+def test_one_passing_error_is_not_a_no(errors: int, seen: bool,
+                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """The store was asked once, and anything it answered but the object let the sync go on."""
+    left = [errors]
+
+    def head(self: S3, rel: str) -> FileMeta | None:
+        left[0] -= 1
+        if left[0] >= 0:
+            raise ConnectionError("reset")
+        return FileMeta(rel, 1)
+
+    monkeypatch.setattr(S3, "head", head)
+    monkeypatch.setattr(worker.time, "sleep", lambda _: None)
+    region = (("region", "us-east-1"),)
+    found, why = overlap(open_backend(Spec("s3://b/a", region)),
+                         open_backend(Spec("s3://other", region)), "new")
+    assert found is seen and ("reset" in why) is not seen
+
+
+@pytest.mark.parametrize(("root", "asked"), [
+    ("/up/a", ["/up/a/new", "/up/new", "/new"]),
+    ("https://h/up/a", ["https://h/up/a/new", "https://h/up/new", "https://h/new"]),
+    ("bucket/a", ["bucket/a/new", "bucket/new", "/new"]),
+])
+def test_each_store_is_searched_by_the_paths_it_uses(root: str, asked: list[str],
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every path was asked for from "/", which is no path in a web or a bucket store."""
+    paths: list[str] = []
+    monkeypatch.setattr(Fsspec, "head", lambda self, rel: paths.append(self.path(rel)))
+    src = copy(open_backend(Spec("memory://up/a")))
+    vars(src).update(root=root, prefix=root)
+    assert overlap(src, open_backend(Spec("s3://b", (("region", "us-east-1"),))), "new") == (
+        False, "")
+    assert paths == asked
 
 
 def test_samples_are_files_the_run_would_copy_from_all_over_the_page() -> None:
