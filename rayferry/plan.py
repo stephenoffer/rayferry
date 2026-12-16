@@ -98,7 +98,7 @@ class Plan:
     def open_uploads(self, limit: int) -> None:
         """Start the largest waiting files while fewer than `limit` uploads have bytes left to
         send. Those that only wait for their last parts do not count: 16 of them once kept
-        eight nodes idle for half of a copy of 640 files of 17 GB."""
+        eight nodes waiting, again and again, through a copy of 640 files of 17 GB."""
         ready = sum(large.remaining > 0 for large in self.queues.open.values())
         for _ in range(min(limit - ready, len(self.waiting))):
             _, rel, f = heapq.heappop(self.waiting)
