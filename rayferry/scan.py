@@ -11,6 +11,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import time
+from bisect import bisect_right
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
@@ -26,6 +27,7 @@ from rayferry.pack import LIMITS, queue_of
 from rayferry.roots import confirm, leads_inside, local_root
 
 BUDGET = 20_000  # keys one task lists before handing the rest back
+LEAP = 999  # keys listed at a time beside a source page: one request, on S3 and on GCS
 CLOCK_SLACK = 5.0  # seconds that the clocks of two stores, and of the driver, may differ
 WALK_CHUNK = 16  # directories handed to one follow-up task
 LOW, BASE, WIDTH = 0x20, 0x7E - 0x20 + 3, 6  # printable ASCII digits for range boundaries
@@ -284,7 +286,6 @@ class Page(NamedTuple):
     files: list[FileMeta]
     dirs: list[str]  # walking: the subdirectories
     at: str = ""  # walking: the directory
-    hi: str | None = None  # by range: the last key this page speaks for
 
 
 def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work]) -> Iterator[Page]:
@@ -295,7 +296,7 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work]) -> Iterator
         if more:
             left += [Work(lo=lo, hi=hi, ranged=True, budget=work.budget)
                      for lo, hi in pieces(files[0].rel, files[-1].rel, work.hi)]
-        yield Page(files, [], hi=files[-1].rel if more else work.hi)
+        yield Page(files, [])
         return
     stack, listed, deadline = list(work.dirs), 0, time.monotonic() + 10.0
     while stack and listed < work.budget and time.monotonic() < deadline:
@@ -314,18 +315,58 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work]) -> Iterator
 def _beside(dst: Backend, page: Page, work: Work, cfg: ScanConfig) -> list[FileMeta]:
     """The destination's side of a source page, by the cheapest means the store offers. Files
     that cannot be written there are only reported: looking for some of their names fails."""
-    files = [f for f in page.files if not _problem(f, cfg, set())]
+    rels = [f.rel for f in page.files if wanted(f.rel, cfg) and not _problem(f, cfg, set())]
+    if not rels:
+        return []
     if not work.ranged:
-        return dst.list_dir(page.at)[0] if files else []
+        return dst.list_dir(page.at)[0]
     if dst.caps.seekable:
-        return dst.list_range(work.lo, page.hi, 1 << 62)[0]
-    if cfg.dst_posix:
-        out: list[FileMeta] = []
-        for rel_dir in sorted({parent(f.rel) for f in files}):
-            out.extend(dst.list_dir(rel_dir)[0])
-        return out
+        return _among(dst, work.lo, rels)
+    n = len(rels) // 16 + 1
     with ThreadPoolExecutor(16) as pool:
-        return [m for m in pool.map(dst.head, [f.rel for f in files]) if m is not None]
+        found = pool.map(lambda i: _look(dst, rels[i:i + n]), range(0, len(rels), n))
+        return [f for part in found for f in part]
+
+
+def _before(name: str) -> str:
+    """Something that sorts before this name, with little or nothing between the two."""
+    head, last = name[:-1], name[-1:]
+    return f"{head}{chr(ord(last) - 1)}~" if " " < last <= "~" else head
+
+
+def _among(dst: Backend, lo: str, rels: list[str]) -> list[FileMeta]:
+    """Which of these names, sorted and all after lo, a store listed by key range has. What
+    lies between two of them is leapt over once it fills a request."""
+    out: list[FileMeta] = []
+    asked, i, more = set(rels), 0, True
+    while more and i < len(rels):
+        files, more = dst.list_range(max(lo, _before(rels[i])), rels[-1], LEAP)
+        out += [f for f in files if f.rel in asked]
+        if files:
+            lo = files[-1].rel
+            i = bisect_right(rels, lo)
+    return out
+
+
+def _look(dst: Backend, rels: list[str]) -> list[FileMeta]:
+    """Which of these files are there, each looked up by name: its folder may hold millions of
+    others. A folder that is not there is looked for once."""
+    out: list[FileMeta] = []
+    there = gone = None
+    for rel in rels:
+        at = parent(rel)
+        if at == gone:
+            continue
+        try:
+            found = dst.head(rel)
+        except PermissionError:
+            found = FileMeta(rel, 0, special="permission-denied")
+        if found is not None:
+            out.append(found)
+            there = at
+        elif at != there:
+            there, gone = (at, gone) if dst.head(at) is not None else (there, at)
+    return out
 
 
 @ray.remote(num_returns=2)

@@ -12,7 +12,9 @@ only the files that need work. Nobody has to compare two full listings. Copying 
 first ranges come back, while the rest are still being listed.
 
 S3 and Google Cloud Storage are split by key range, so a flat folder with a million files lists in
-parallel. Other stores are walked directory by directory.
+parallel. Other stores are walked directory by directory. When only the source is split this way,
+its files are looked up at the destination by name, so a huge folder there isn't listed to find a few
+of them.
 
 ## Group files by size
 

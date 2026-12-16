@@ -1,12 +1,16 @@
 import itertools
+import os
 import random
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from rayferry.backends import posixfs
 from rayferry.backends.fsspec_ import Fsspec
 from rayferry.backends.posixfs import Posix
 from rayferry.meta import FileMeta, Spec
@@ -15,6 +19,8 @@ from rayferry.scan import (
     Page,
     ScanConfig,
     Work,
+    _among,
+    _before,
     _beside,
     _Collector,
     covers,
@@ -175,6 +181,104 @@ def test_a_name_that_cannot_be_written_is_not_looked_for(rel: str, tmp_path: Pat
     walked = Fsspec(Spec(f"local://{tmp_path}"))
     found = _beside(walked, Page(src, []), Work(ranged=True), replace(cfg, dst_posix=False))
     assert [f.rel for f in found] == ["a/f"]
+
+
+class Listed:
+    """A store listed by key range that counts its requests."""
+
+    def __init__(self, names: list[str]) -> None:
+        self.names, self.requests, self.caps = sorted(names), 0, SimpleNamespace(seekable=True)
+
+    def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
+        self.requests += 1
+        found = [n for n in self.names if n > lo and (hi is None or n <= hi)]
+        return [meta(n) for n in found[:limit]], len(found) >= limit
+
+
+@given(st.lists(keys, unique=True, max_size=40), st.lists(keys, unique=True, max_size=40),
+       st.integers(1, 5))
+@settings(max_examples=300, deadline=None)
+def test_the_names_found_beside_a_page_are_those_both_sides_have(
+        src: list[str], dst: list[str], leap: int) -> None:
+    both = sorted({*src[:len(src) // 2], *dst})
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("rayferry.scan.LEAP", leap)
+        store = Listed(both)
+        found = [f.rel for f in _among(cast(Any, store), "", sorted(src))] if src else []
+    assert found == sorted(set(src) & set(both))
+
+
+@given(keys)
+def test_a_leap_lands_before_the_name_it_is_for(name: str) -> None:
+    assert _before(name) < name
+
+
+def test_what_lies_between_two_source_keys_is_not_listed() -> None:
+    """Every key of the destination up to the end of the range was listed and kept, though the
+    source had a handful there, or none."""
+    store = Listed([f"k/{i:07d}" for i in range(50_000)])
+    page = Page([meta("k/0000000"), meta("k/0049999"), meta("z")], [])
+    assert [f.rel for f in _beside(cast(Any, store), page, Work(ranged=True), CFG)] == [
+        "k/0000000", "k/0049999"]
+    assert store.requests <= 3
+    store.requests = 0
+    only = replace(CFG, include=("*.txt",))
+    assert _beside(cast(Any, store), page, Work(ranged=True), only) == []
+    assert _beside(cast(Any, store), Page([], []), Work(ranged=True), CFG) == []
+    assert store.requests == 0
+
+
+def test_files_are_looked_up_by_name_in_a_destination_folder(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The whole folder was listed for each page of keys that had a file in it."""
+    (tmp_path / "big").mkdir()
+    (tmp_path / "big" / "f").write_text("xyz")
+    (tmp_path / "file").write_text("")
+    looked: list[str] = []
+    head = Posix.head
+
+    def counted(self: Posix, rel: str) -> FileMeta | None:
+        looked.append(rel)
+        return head(self, rel)
+
+    monkeypatch.setattr(Posix, "head", counted)
+    monkeypatch.setattr(Posix, "list_dir", None)
+    src = [meta("big/f"), meta("big/g"), meta("file/x"),
+           *(meta(f"none/{i}") for i in range(100)), meta("zz")]
+    cfg = ScanConfig("if-different", 0, dst_posix=True, dst_dirs=True, max_key=4095)
+    found = _beside(Posix(Spec(str(tmp_path))), Page(src, []), Work(ranged=True), cfg)
+    assert [(f.rel, f.size) for f in found] == [("big/f", 3)]
+    assert len(looked) < 50  # a folder that is not there is not asked about for each file
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read and write anything")
+def test_a_folder_that_cannot_be_searched_does_not_stop_the_listing(tmp_path: Path) -> None:
+    (tmp_path / "shut").mkdir()
+    (tmp_path / "shut").chmod(0)
+    cfg = ScanConfig("if-different", 0, dst_posix=True, dst_dirs=True, max_key=4095)
+    try:
+        [found] = _beside(Posix(Spec(str(tmp_path))), Page([meta("shut/f")], []),
+                          Work(ranged=True), cfg)
+    finally:
+        (tmp_path / "shut").chmod(0o700)
+    assert found.special == "permission-denied" and needs_copy(meta("shut/f"), found, cfg)
+
+
+def test_only_blocks_that_are_all_zeros_are_left_as_holes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    block, written, write = posixfs._BLOCK, list[int](), posixfs._write_all
+
+    def noted(fd: int, data: Any, offset: int) -> None:
+        written.append(offset // block)
+        write(fd, data, offset)
+
+    monkeypatch.setattr(posixfs, "_write_all", noted)
+    data = bytearray(6 * block + 10)  # blocks 0, 3, 5 and the short last one stay zeros
+    data[2 * block - 1] = data[2 * block] = data[4 * block + 7] = 1
+    with open(tmp_path / "f", "w+b") as out:
+        out.truncate(len(data))
+        posixfs._write_holes(out.fileno(), bytes(data), 0)
+    assert written == [1, 2, 4] and (tmp_path / "f").read_bytes() == data
 
 
 def test_filters_and_own_files() -> None:

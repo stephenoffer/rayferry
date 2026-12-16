@@ -235,7 +235,7 @@ class Posix:
     def head(self, rel: str) -> FileMeta | None:
         try:
             return self._meta(rel, os.stat(self.path(rel)), os.path.islink(self.path(rel)))
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):  # or a file is in its folder's place
             return None
 
     def read(
