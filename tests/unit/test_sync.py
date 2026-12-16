@@ -244,5 +244,16 @@ def test_a_scan_that_fails_everywhere_deletes_nothing_and_says_so(
     assert "stopped after deleting 0 files" in ledger.failures[0]["detail"]
 
 
+def test_half_a_cpu_is_not_enough_for_another_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    ray = FakeRay({N1: "", N2: ""})
+    monkeypatch.setattr(sync, "ray", ray)
+    nodes = {n: SimpleNamespace(id=n, alive=True) for n in (N1, N2)}
+    for max_cpus, at_once in ((1.5, 1), (2, 2), (None, 4)):
+        ray.sent.clear()
+        disp = SimpleNamespace(nodes=nodes, max_cpus=max_cpus)
+        next(sync._everywhere(disp, ray, list(range(9)), ()))
+        assert len(ray.sent) == at_once
+
+
 def test_parent() -> None:
     assert (parent("a/b/c"), parent("a")) == ("a/b", "")

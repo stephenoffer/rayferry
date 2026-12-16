@@ -40,8 +40,12 @@ class Plan:
         self.tries: dict[tuple[str, int, bool], int] = {}  # by path, part, and whether lost
         self.delete_tries: dict[str, int] = {}  # by the first path of the batch
 
+    def waits(self) -> bool:
+        """Whether files wait to be copied. Deletes do not count: they wait for a full batch."""
+        return bool(not self.queues.empty() or self.waiting or self.streams)
+
     def empty(self) -> bool:
-        return self.queues.empty() and not self.waiting and not self.streams and not self.deletes
+        return not self.waits() and not self.deletes
 
     # -- adding work -------------------------------------------------------------------------
 
