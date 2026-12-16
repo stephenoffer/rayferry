@@ -35,7 +35,7 @@ while it does this:
 | 60 s to 150 s | Drops 10% of another node's packets and delays the rest by 100 ms. |
 | Half the bytes copied (86 s) | Kills Rayferry itself, then runs the same command again. |
 
-The copy finished 458 s after it started, against about 397 s without faults. Every file then
+The copy finished 458 s after it started, against about 377 s without faults. Every file then
 matched its CRC32C, and no uploads were left open. The second run found 192,298 files already done
 and 100 GB of parts already uploaded, and sent neither again. We have run this once, in December
 2026.

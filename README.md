@@ -28,10 +28,11 @@ the machine you're on.
 | 1.2 TB, 1,052,042 mixed files, S3 to S3 | **431 s** | 525 s, 37 files failed | 2,073 s | stopped at 3,600 s |
 | 50 GB, 47,342 files, S3 to one machine's NVMe | **64 s** | 74 s | 95 s | 282 s |
 
-For the two S3 to S3 copies, Rayferry used eight m6i.8xlarge nodes and the other tools ran on one,
-which is how they normally run. Split the files by hand, start s5cmd on all eight, and it nearly
-ties on the first copy (18 and 23 s) but takes 626 s on the second. [Every method and
-run](docs/benchmarks.md) is written up, including the close ones.
+For the two S3 to S3 copies, Rayferry used eight m6i.8xlarge nodes. The other tools ran on one
+machine, as they normally do, but it was a smaller one (m6i.2xlarge), so those two rows may
+flatter Rayferry. We are measuring them again on an m6i.8xlarge. Split the files by hand, start s5cmd on all
+eight nodes, and it nearly ties on the first copy (18 and 23 s) but takes 626 s on the second.
+[Every method and run](docs/benchmarks.md) is written up, including the close ones.
 
 ## What it does
 
