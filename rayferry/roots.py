@@ -4,6 +4,7 @@ sees the same directory there as the driver does."""
 from __future__ import annotations
 
 import os
+import re
 import stat
 import time
 from itertools import islice
@@ -30,14 +31,17 @@ def _under(path: str, top: str) -> bool:
     return not top or f"{path}/".startswith(f"{top}/")
 
 
+def paths_overlap(a: Backend, b: Backend) -> bool:
+    return _under(a.prefix, b.prefix) or _under(b.prefix, a.prefix)
+
+
 def may_be_one(a: Backend, b: Backend) -> bool:
-    """Whether these may overlap without showing it. An S3 access point does not say which bucket
-    it leads to, and a server of one's own, or an Azure account, can have several host names."""
+    """Whether their names leave open that these overlap. An S3 access point does not say which
+    bucket it leads to, and a server of one's own, or an Azure account, can have several hosts."""
     (kind, _, one), (other, _, two) = (x.endpoint.partition("://") for x in (a, b))
-    if one == two or kind != other or kind not in ("s3", "az") or not (
-            _under(a.prefix, b.prefix) or _under(b.prefix, a.prefix)):
+    if one == two or kind != other or kind not in ("s3", "az") or not paths_overlap(a, b):
         return False
-    if any(":accesspoint/" in e or e.endswith("-s3alias") for e in (one, two)):
+    if any(re.search(r":accesspoint/|-s3alias$|--(xa|op|ol)-s3$|\.mrap$", e) for e in (one, two)):
         return True
     (host, _, name), (host2, _, name2) = one.rpartition("/"), two.rpartition("/")
     return name == name2 and (kind == "s3" or "." in host + host2)  # else two account names

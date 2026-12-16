@@ -138,6 +138,10 @@ class Dispatcher:
         for node_id, (info, probe, pf) in found.items():
             for note in pf.notes:
                 log.warning("node %s: %s", info.ip, hush(note))
+            if pf.overlaps:  # one node is enough: where copies lag, another may not see it yet
+                self.stopping = ("source and destination overlap under two names: what was "
+                                 "written to the destination turned up in the source's store, and "
+                                 "this run would delete its own source")
             if not pf.ok:
                 problems.append(hush(f"node {info.ip}: {'; '.join(pf.errors)}"))
                 self.rejected[node_id] = time.monotonic() + RECHECK
@@ -606,7 +610,7 @@ class Dispatcher:
             if node_id not in known and self.rejected.get(node_id, 0.0) <= now:
                 probe = cluster.start_probe(node_id)
                 ref = probe.preflight.remote(self.src.spec, self.dst.spec, not self.cfg.dry_run,
-                                             self.samples)
+                                             self.samples, self.cfg.move or self.cfg.mirror)
                 self.joining[ref] = (info, probe, now)
         ready = ray.wait(list(self.joining), num_returns=len(self.joining), timeout=0)[0] if (
             self.joining) else []

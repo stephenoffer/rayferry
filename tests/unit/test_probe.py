@@ -7,9 +7,11 @@ from typing import Any, cast
 import pytest
 
 from rayferry import _samples, probe
+from rayferry.backends import open_backend
+from rayferry.backends.s3 import S3
 from rayferry.cluster import Node
-from rayferry.meta import Classified, FileMeta, Kind
-from rayferry.probe import counted, one_bucket, readable
+from rayferry.meta import Classified, FileMeta, Kind, Spec
+from rayferry.probe import counted, overlap, readable
 from rayferry.scan import ScanConfig
 
 
@@ -118,24 +120,49 @@ def test_what_a_run_asks_about_a_file_is_tried_too() -> None:
         readable(s, [FileMeta("a", 1)])
 
 
-@pytest.mark.parametrize(("holds", "said"), [
-    (["to/new"], "are one bucket"), (["new"], ""), ([], ""), (None, "may be one bucket")])
+POINT = "s3://arn:aws:s3:us-east-1:123456789012:accesspoint/mine"
+
+
+@pytest.mark.parametrize(("src", "dst", "holds", "seen", "doubt"), [
+    ("s3://b/to/a", f"{POINT}/to", "to/new", True, ""),
+    ("s3://b/to", f"{POINT}/to/a", "to/a/new", True, ""),
+    ("s3://b/to/a", f"{POINT}/to", "to/a/new", False, ""),  # cannot be what was written
+    ("s3://b/to/a", f"{POINT}/to", None, False, "403"),
+    ("s3://b/to/a", f"{POINT}.mrap/to", "", False, "lags"),
+    ("s3://b/a", "s3://other", "new", True, ""),  # whatever the names say
+    ("s3://b/a", "s3://other", None, False, ""),  # they say no, so a refusal is no doubt
+    ("s3://b/a", f"{POINT}/c", None, False, ""),  # apart in any bucket: not even asked
+    ("s3://b/a", "s3://b", "new", False, ""),  # the driver knows
+    ("s3://b/x/a", "DIR", "x/new", True, ""),  # the bucket is mounted there
+    ("s3://b/x/a", "DIR", None, False, ""),
+])
 def test_what_is_written_to_the_destination_shows_whether_it_is_the_source(
-        holds: list[str] | None, said: str) -> None:
+        src: str, dst: str, holds: str | None, seen: bool, doubt: str, tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch) -> None:
     """The run only warned that it could not tell, and then a sync deleted its own source."""
-    def head(self: Any, rel: str) -> FileMeta | None:
-        assert self.prefix == ""  # a key of the bucket, not one below the source's prefix
+    def head(self: S3, rel: str) -> FileMeta | None:
         if holds is None:
             raise PermissionError("403")
-        return FileMeta(rel, 1) if rel in holds else None
+        return FileMeta(rel, 1) if self.key(rel) == holds else None
 
-    def classify(self: Any, exc: BaseException) -> Classified:
-        return Classified(Kind.PERMANENT)
+    monkeypatch.setattr(S3, "head", head)
+    region = (("region", "us-east-1"),)
+    source = open_backend(Spec(src, region))
+    target = open_backend(Spec(str(tmp_path)) if dst == "DIR" else Spec(dst, region))
+    before = source.prefix
+    found, why = overlap(source, target, "new")
+    assert found is seen and doubt in why and bool(why) is bool(doubt)
+    assert source.prefix == before  # backends are shared
 
-    src = cast(Any, type("Source", (), {"prefix": "to/a", "head": head, "classify": classify}))()
-    why = one_bucket(src, cast(Any, SimpleNamespace(prefix="to")), "new")
-    assert said in why and bool(why) is bool(said)
-    assert src.prefix == "to/a"  # backends are shared
+
+def test_a_directory_can_be_a_bucket_that_is_mounted_there(tmp_path: Path) -> None:
+    """sync /mnt/bucket/a s3://bucket deleted what it had just copied from."""
+    (tmp_path / "bucket" / "a").mkdir(parents=True)
+    src = open_backend(Spec(str(tmp_path / "bucket" / "a")))
+    dst = open_backend(Spec("s3://bucket", (("region", "us-east-1"),)))
+    assert overlap(src, dst, "new") == (False, "")
+    (tmp_path / "bucket" / "new").write_text("x")
+    assert overlap(src, dst, "new") == (True, "")
 
 
 def test_samples_are_files_the_run_would_copy_from_all_over_the_page() -> None:

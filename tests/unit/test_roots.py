@@ -32,6 +32,8 @@ ARN = "s3://arn:aws:s3:us-east-1:123456789012:accesspoint/mine"
     ((ARN, "a"), ("s3://bucket", "ab"), False),  # apart, whichever bucket it is
     (("s3://bucket", ""), ("s3://mine-abc123-s3alias", ""), True),
     ((ARN, ""), (ARN.replace("mine", "other"), ""), True),
+    *(((f"s3://mine{end}", ""), ("s3://bucket", ""), True)
+      for end in ("--use1-az4--xa-s3", "--op-s3", "--ol-s3", ".mrap")),
     ((ARN, "a"), (ARN, ""), False),  # within() compares these
     (("s3://bucket", ""), ("s3://other", ""), False),
     (("s3://minio:9000/b", "a"), ("s3://10.0.0.5:9000/b", ""), True),

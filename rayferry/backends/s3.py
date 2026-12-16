@@ -204,7 +204,7 @@ class S3:
             self.write_kw["BucketKeyEnabled"] = True
         if not self.aws:
             self.client.meta.events.register("before-sign.s3.DeleteObjects", _content_md5)
-        express = self.bucket.endswith("--x-s3")  # directory buckets list unsorted
+        express = self.bucket.endswith(("--x-s3", "--xa-s3"))  # they list unsorted
         # AWS allows 50 TB objects (10,000 parts of up to 5 GiB); compatible stores vary.
         default_max = 50 * 10**12 if not self.endpoint_url else 5 * TiB
         self.caps = Caps(

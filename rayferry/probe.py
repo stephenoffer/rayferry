@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import glob
 import os
+import posixpath
 import shutil
 import time
 import uuid
@@ -23,7 +24,7 @@ import ray
 from rayferry.backends import open_backend
 from rayferry.backends.base import Backend, MiB, join, redact
 from rayferry.meta import FileMeta, Kind, Spec
-from rayferry.roots import local_root, may_be_one, sees
+from rayferry.roots import local_root, may_be_one, paths_overlap, sees, within
 from rayferry.worker import patiently
 
 CGROUP = "/sys/fs/cgroup"
@@ -129,6 +130,7 @@ class Preflight:
     free: int | None = None
     disk_w_bps: float | None = None  # measured write speed of a local destination
     case_insensitive: bool = False
+    overlaps: bool = False  # with the source, under another name
     notes: list[str] = field(default_factory=list)  # worth a warning, not exclusion
 
 
@@ -167,18 +169,35 @@ def readable(s: Backend, samples: Sequence[FileMeta]) -> None:
                     "If only some of it is closed to you, leave that out with --exclude") from exc
 
 
-def one_bucket(src: Backend, dst: Backend, name: str) -> str:
-    """What is wrong if the source's bucket holds the object just written to dst as `name`: they
-    overlap under two names, and a sync or move would delete its own source. "" if they do not."""
-    whole = copy(src)
-    whole.prefix = ""
-    try:
-        if patiently(whole, whole.head, join(dst.prefix, name)) is None:
-            return ""
-        why = "are one bucket under two names, and they overlap"
-    except Exception as exc:  # not a no
-        why = f"may be one bucket under two names ({type(exc).__name__}: {exc})"[:300]
-    return f"source and destination {why}. Use the same name for both"
+def overlap(src: Backend, dst: Backend, name: str) -> tuple[bool, str]:
+    """Whether what was just written to dst as `name` turns up in src's store. Then they are one
+    place under two names, such as a bucket and its access point or a directory it is mounted
+    on, and a sync or move would delete its own source. Also why that cannot be told, if their
+    names leave it open."""
+    if within(src, dst) is not None or within(dst, src) is not None:
+        return False, ""  # the driver saw that by their names
+    look = [src.prefix.strip("/")]  # dst may be src's root, or any directory above it
+    while look[-1]:
+        look.append(posixpath.dirname(look[-1]))
+    if local_root(src.spec) is not None:
+        return any(os.path.lexists("/" + join(path, name)) for path in look), ""
+    if src.endpoint.partition(":")[0] == dst.endpoint.partition(":")[0]:  # same paths in both
+        look = [dst.prefix.strip("/")] if paths_overlap(src, dst) else []
+    whole, unsure, doubt = copy(src), may_be_one(src, dst), ""
+    for root in {"prefix", "root"} & vars(whole).keys():
+        setattr(whole, root, "")
+    for path in look:
+        try:
+            there = patiently(whole, whole.head, join(path, name)) if unsure else (
+                whole.head(join(path, name)))
+        except Exception as exc:  # not a no
+            doubt = f"{type(exc).__name__}: {exc}"[:200]
+            continue
+        if there is not None:
+            return True, ""
+    if any(e.endswith(".mrap") for e in (src.endpoint, dst.endpoint)):
+        doubt = doubt or "a multi-region access point may answer from a copy that lags"
+    return False, doubt if unsure else ""
 
 
 def folds_case(root: str | None) -> bool:
@@ -207,9 +226,9 @@ class NodeProbe:
                         retrans, segments)
 
     def preflight(self, src: Spec, dst: Spec, write: bool,
-                  samples: Sequence[FileMeta] = ()) -> Preflight:
+                  samples: Sequence[FileMeta] = (), deletes: bool = False) -> Preflight:
         """Check this node against both stores; write=False (a dry run) changes neither. samples:
-        files of the source to try to read."""
+        files of the source to try to read. deletes: for a sync or a move."""
         out = Preflight(ok=True, cpu_limit=_cpu_limit(), mem_limit=_memory()[1])
         speeds = [s.speed for name, s in psutil.net_if_stats().items() if s.isup and
                   name != "lo" and s.speed > 0]
@@ -241,8 +260,13 @@ class NodeProbe:
             meta, crc = FileMeta(rel=probe, size=1), d.caps.always_crc
             patiently(d, d.write, probe, b"x", {}, meta, False,
                       google_crc32c.value(b"x") if crc else None)
-            if s is not None and may_be_one(s, d) and (why := one_bucket(s, d, probe)):
-                out.errors.append(why)
+            if deletes and s is not None:
+                out.overlaps, doubt = overlap(s, d, probe)
+                if doubt:
+                    out.errors.append(
+                        "source and destination may be one bucket under two names, and this "
+                        f"cannot be checked ({doubt}). Use one name for both, or allow this run "
+                        "to list the source's whole bucket")
             upper = probe.upper().replace("PROBE", "Probe")
             out.case_insensitive = upper != probe and patiently(d, d.head, upper) is not None
             if d.caps.multipart:

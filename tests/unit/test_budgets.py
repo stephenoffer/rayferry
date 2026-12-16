@@ -212,6 +212,18 @@ def test_a_node_others_use_gets_no_unit_larger_than_our_share(sim: Sim,
     assert sent and held(d) <= 2.0 and all(f.unit.num_cpus <= 2.0 for f in sent)
 
 
+def test_one_node_that_sees_the_overlap_stops_the_run(
+        sim: Sim, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only that node was left out. Where copies lag, another passed and the sync went on."""
+    monkeypatch.setattr(cluster.ray, "kill", lambda _: None)
+    d, _ = sim()
+    info = NodeInfo("late", 4, GiB, "")
+    d.add_nodes({"late": (info, None, Preflight(ok=True))})
+    assert not d.stopping
+    d.add_nodes({"later": (info, None, Preflight(ok=True, overlaps=True))})
+    assert "its own source" in d.stopping
+
+
 def test_a_twin_needs_room_too(sim: Sim) -> None:
     d, sent = sim(nodes=2, max_cpus=1)
     d.plan.add(small(10))

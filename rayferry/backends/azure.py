@@ -173,7 +173,8 @@ class Azure:
         self.tier = option(spec, "tier")
         # An account's name is its own only within one cloud.
         self.host = service.primary_hostname
-        place = self.account if self.host.endswith(_PUBLIC) else self.host
+        place = re.sub(r"^([^.-]+)(-secondary|-ipv6|-dualstack)+\.", r"\1.", self.host)
+        place = place.partition(".")[0] if place.endswith(_PUBLIC) else place
         self.endpoint = f"az://{place}/{container}"
         self.network = True
         self.caps = Caps(

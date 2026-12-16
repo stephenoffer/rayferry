@@ -84,12 +84,16 @@ NAT gateways, which charge by the gigabyte and limit connections.
 
 S3 copies a file itself only if both sides have the same `endpoint_url`.
 
-**Use one name for a bucket in a run.** An S3 access point doesn't say which bucket it leads to, and a
-server of your own or an Azure account can have several host names. If the source and destination may
-overlap that way, Rayferry looks for its preflight object, which it writes to the destination, in the
-source's bucket. It stops if the object is there, or if it isn't allowed to look. A dry run writes
-nothing, so it only warns. Rayferry doesn't check this for SFTP and file servers, or for the state
-directory: there it's up to you.
+**Use one name for a place in a run.** A bucket can also be reached through an access point, a second
+host name, another API, or a directory it's mounted on. A `sync` or `move` between two names of one
+place could delete its own source, so Rayferry first writes a small object to the destination and
+looks for it in the source's store. If it's there, the run stops.
+
+- For an access point or a second host name, the run also stops if it isn't allowed to look. That
+  takes the right to list the source's whole bucket (`s3:ListBucket`).
+- A dry run writes nothing, so it can't check. It warns if the names leave doubt.
+- It can't see everything: a mount that shows only part of a bucket, for example, or two sites that
+  copy to each other with a delay. It doesn't check the state directory either.
 
 A cluster with no way out to the internet needs Rayferry and its libraries on the nodes beforehand:
 in the machine image, or from a package index of your own. Rayferry sends its own code to the workers

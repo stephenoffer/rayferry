@@ -83,6 +83,17 @@ def test_an_azure_key_works_wherever_the_account_is(
     assert Azure(Spec("az://c", (("connection_string_env", "AZ_CONN"),))).account == "acct"
 
 
+@pytest.mark.parametrize("cloud", ["windows.net", "usgovcloudapi.net"])
+def test_an_azure_accounts_other_hosts_are_the_same_place(key: tuple[str, str], cloud: str) -> None:
+    """The second address reads a replica of the same files: a sync from there to the account
+    itself took it for another place, and its source's files for ones to delete."""
+    hosts = [Azure(Spec(f"https://{name}.blob.core.{cloud}/c/a", (key,)))
+             for name in ("acct", "acct-secondary", "acct-ipv6", "acct-secondary-dualstack")]
+    assert len({store.endpoint for store in hosts}) == 1
+    other = Azure(Spec(f"https://other.blob.core.{cloud}/c/a", (key,)))
+    assert other.endpoint != hosts[0].endpoint
+
+
 def test_one_account_name_in_two_clouds_is_two_accounts(key: tuple[str, str]) -> None:
     public, gov = (Azure(Spec(f"abfss://c@acct.dfs.core.{cloud}/p", (key,)))
                    for cloud in ("windows.net", "usgovcloudapi.net"))

@@ -147,7 +147,7 @@ def transfer(
     if profile:
         own["profile"] = open_backend(Spec(_normalize(profile)))
     skip, reserved = _overlaps(source, target, own, mirror)
-    if dry_run and may_be_one(source, target):
+    if dry_run and (move or mirror) and may_be_one(source, target):
         log.warning("source and destination may be one bucket under two names. A real run checks "
                     "that first, but a dry run writes nothing, so it cannot")
     if not dry_run:
@@ -170,6 +170,7 @@ def transfer(
         cfg = ScanConfig(
             overwrite=overwrite, run_start=state.start, resumed=state.resumed, skip=skip,
             reserved=reserved, single=roots.single, dry_run=dry_run, move=move,
+            mirror=mirror,
             dst_posix=dst_posix, dst_dirs=target.caps.dirs, max_key=target.caps.key_limit,
             dst_prefix_bytes=len(key_prefix.encode()) + 1, max_object=target.caps.max_object,
             **filters)
@@ -183,7 +184,7 @@ def transfer(
         early: list[Any] = [scan_task.remote(src_spec, dst_spec, w, cfg) for w in work] if (
             source.caps.seekable and not dst_posix) else []
         samples = () if dry_run or not source.network else _samples(source, cfg)
-        found = _preflight(src_spec, dst_spec, not dry_run, samples)
+        found = _preflight(src_spec, dst_spec, not dry_run, samples, move or mirror)
         if dst_posix:
             cfg = replace(cfg, case_insensitive=any(
                 pf.case_insensitive for _, _, pf in found.values()))
@@ -198,6 +199,8 @@ def transfer(
             problems = disp.add_nodes(found)
             for problem in problems:
                 log.warning("%s", problem)
+            if disp.stopping:
+                raise TransferError(disp.stopping)
             if not disp.nodes:
                 raise TransferError("no node passed preflight: " + "; ".join(
                     problems or ["none answered"]))
@@ -269,7 +272,8 @@ def _samples(source: Any, cfg: Any) -> tuple[Any, ...]:
     return tuple(files[i] for i in sorted(apart)) if files else ()
 
 
-def _preflight(src: Any, dst: Any, write: bool, samples: tuple[Any, ...] = ()) -> dict[str, Any]:
+def _preflight(src: Any, dst: Any, write: bool, samples: tuple[Any, ...] = (),
+               deletes: bool = False) -> dict[str, Any]:
     """Check every node in parallel; nodes that do not answer in time are left out."""
     import ray
 
@@ -277,7 +281,7 @@ def _preflight(src: Any, dst: Any, write: bool, samples: tuple[Any, ...] = ()) -
 
     nodes = cluster.alive_nodes()
     probes = {i: cluster.start_probe(i) for i in nodes}
-    refs = {i: p.preflight.remote(src, dst, write, samples) for i, p in probes.items()}
+    refs = {i: p.preflight.remote(src, dst, write, samples, deletes) for i, p in probes.items()}
     ready = set(ray.wait(list(refs.values()), num_returns=len(refs),
                          timeout=cluster.PREFLIGHT_TIMEOUT)[0]) if refs else set()
     found = {i: cluster.checked(nodes[i], probes[i], r if r in ready else None)

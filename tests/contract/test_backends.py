@@ -82,7 +82,7 @@ def test_a_sync_does_not_delete_its_source_through_another_name(tmp_path: Path) 
     src = open_backend(Spec(f"{root.uri}/a", root.options))
     src.write("f", b"only copy", {}, FileMeta("f", 9), False, None)
     run = {"mirror": True, "src_options": here, "state_dir": str(tmp_path / "state")}
-    with pytest.raises(TransferError, match="one bucket under two names"):
+    with pytest.raises(TransferError, match="overlap under two names"):
         transfer(f"{root.uri}/a", root.uri, dst_options=there, **run)
     assert [f.rel for f in src.list_dir("")[0]] == ["f"]
     whole = open_backend(root)
