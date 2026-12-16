@@ -33,6 +33,7 @@ from azure.storage.blob import (
 from requests.adapters import HTTPAdapter
 
 from rayferry.backends.base import (
+    AZURE_HOST,
     Attrs,
     Caps,
     MiB,
@@ -46,6 +47,7 @@ from rayferry.backends.base import (
     http_class,
     join,
     option,
+    redact,
     retry_after,
     secret,
     split_uri,
@@ -53,6 +55,9 @@ from rayferry.backends.base import (
 from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec, type_key
 
 _CRC_KEY = "rayferry_crc32c"
+_PUBLIC = ".blob.core.windows.net"
+_LOGIN = {".usgovcloudapi.net": "login.microsoftonline.us",  # clouds with an Entra ID of their own
+          ".chinacloudapi.cn": "login.chinacloudapi.cn"}
 _FIELDS = ("content_type", "content_encoding", "cache_control", "content_disposition",
            "content_language")
 
@@ -84,8 +89,8 @@ def _block_id(upload_id: str, number: int) -> str:
 
 
 OPTIONS = frozenset({
-    "account", "account_key_env", "account_url", "connection_string_env", "sas_token_env",
-    "tier",
+    "account", "account_key_env", "account_url", "ca_bundle", "connection_string_env",
+    "sas_token_env", "tier",
 })
 
 
@@ -96,24 +101,34 @@ class Azure:
         self.spec = spec
         if scheme in ("abfs", "abfss"):  # container@account.dfs.core.windows.net/prefix
             container, _, host = netloc.partition("@")
-            account, prefix = host.split(".")[0], path
-            account_url = f"https://{account}.blob.core.windows.net"
+            if not AZURE_HOST.fullmatch(host.lower()):
+                raise ValueError(f"not an Azure storage host: {host!r} in {spec.uri}")
+            prefix = path
         elif scheme == "az":  # az://container/prefix with the account from options or env
             container, prefix = netloc, path
-            account = option(spec, "account") or os.environ.get("AZURE_STORAGE_ACCOUNT", "")
-            account_url = option(spec, "account_url") or f"https://{account}.blob.core.windows.net"
+            host = option(spec, "account") or os.environ.get("AZURE_STORAGE_ACCOUNT", "")
+            host += _PUBLIC
         else:  # https://account.blob.core.windows.net/container/prefix
+            if "?" in path:  # it would become part of every name, in logs and in the state
+                raise ValueError(f"{redact(spec.uri)} came with a query. Put a SAS token in an "
+                                 "environment variable, and name that with sas_token_env")
             container, _, prefix = path.partition("/")
-            account, account_url = netloc.split(".")[0], f"https://{netloc}"
+            host = netloc
+        account, _, rest = host.partition(".")
+        account_url = option(spec, "account_url") or (  # blob storage's side of a Data Lake
+            f"https://{account}.{rest.replace('dfs.', 'blob.', 1)}")
         session = requests.Session()
         adapter = HTTPAdapter(pool_connections=64, pool_maxsize=64,
                                                 max_retries=0)
         session.mount("https://", adapter)
         session.mount("http://", adapter)
         transport = RequestsTransport(session=session, session_owner=False,
+                                      connection_verify=option(spec, "ca_bundle") or True,
                                       connection_timeout=10, read_timeout=120)
-        common: dict[str, Any] = {"transport": transport, "retry_total": 0,
-                                  "max_single_put_size": 256 * MiB}
+        # Whole parts in one request: by default the SDK reads 4 MiB at a time, one after another.
+        common: dict[str, Any] = {
+            "transport": transport, "retry_total": 0, "max_single_put_size": 256 * MiB,
+            "max_single_get_size": 256 * MiB, "max_chunk_get_size": 256 * MiB}
         self.account_key = secret(spec, "account_key")
         self.sas = secret(spec, "sas_token")
         self.token_credential: Any = None
@@ -127,13 +142,19 @@ class Azure:
         else:
             from azure.identity import DefaultAzureCredential
 
-            self.token_credential = DefaultAzureCredential()
+            login = next((v for k, v in _LOGIN.items() if account_url.endswith(k)), None)
+            self.token_credential = DefaultAzureCredential(
+                **({"authority": login} if login and "AZURE_AUTHORITY_HOST" not in os.environ
+                   else {}))
             service = BlobServiceClient(account_url, credential=self.token_credential, **common)
         self.account = service.account_name or account
         self.container_name, self.prefix = container, prefix
         self.container = service.get_container_client(container)
         self.tier = option(spec, "tier")
-        self.endpoint = f"az://{self.account}/{container}"
+        # An account's name is its own only within one cloud.
+        self.host = service.primary_hostname
+        place = self.account if self.host.endswith(_PUBLIC) else self.host
+        self.endpoint = f"az://{place}/{container}"
         self.network = True
         self.caps = Caps(
             multipart=True, min_part=1, max_part=4000 * MiB, max_parts=50_000,
@@ -170,6 +191,11 @@ class Azure:
                                                         results_per_page=1)):
             return "dir"
         return "file" if self.head("") is not None else "missing"
+
+    def peek(self) -> list[FileMeta]:
+        root = f"{self.prefix}/" if self.prefix else ""
+        page = next(self.container.list_blobs(name_starts_with=root or None).by_page(), ())
+        return [self._meta(b.name[len(root):], b) for b in page]
 
     def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
         root = f"{self.prefix}/" if self.prefix else ""
@@ -271,7 +297,7 @@ class Azure:
         return None  # Azure discards uncommitted blocks after seven days
 
     def can_copy_from(self, src: object) -> bool:
-        return isinstance(src, Azure) and src.account == self.account and (
+        return isinstance(src, Azure) and src.host == self.host and (
             bool(src.account_key or src.sas or src.token_credential))
 
     def _source(self, rel: str) -> tuple[str, dict[str, Any]]:
@@ -343,12 +369,12 @@ class Azure:
             headers = dict(raw) if raw is not None else None
             if getattr(exc, "error_code", None) == "InvalidBlockList":
                 return Classified(Kind.NOT_FOUND)  # parts not committed for a week are dropped
-            if isinstance(exc, ClientAuthenticationError) and status == 401:
+            if getattr(exc, "error_code", None) == "AuthenticationFailed" or (
+                    isinstance(exc, ClientAuthenticationError) and status in (0, 401)):
+                # An expired SAS, a clock that is off, or a token this node could not get.
                 return Classified(Kind.TRANSIENT, Scope.NODE)
             return http_class(status, retry_after(headers)) if status else Classified(
                 Kind.TRANSIENT)
         if isinstance(exc, (ServiceRequestError, ServiceResponseError)):
             return Classified(Kind.TRANSIENT)
-        if type(exc).__name__ == "CredentialUnavailableError":
-            return Classified(Kind.PERMANENT, Scope.RUN)
         return classify_os(exc)

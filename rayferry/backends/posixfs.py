@@ -32,6 +32,7 @@ NETWORK_FS = {
     "nfs", "nfs4", "lustre", "gpfs", "cifs", "smb3", "smbfs", "ceph", "glusterfs", "beegfs",
     "9p", "afpfs", "webdav", "davfs", "fuse.s3fs", "fuse.gcsfuse", "fuse.goofys",
     "fuse.mountpoint-s3", "fuse.juicefs", "fuse.sshfs", "fuse.rclone", "fuse.blobfuse",
+    "fuse.blobfuse2", "fuse.glusterfs", "fuse.ceph", "fuse.ceph-fuse", "wekafs", "panfs",
 }
 _BLOCK = 1 << 16
 _CHUNK = 64 << 20
@@ -187,6 +188,11 @@ class Posix:
             return "file"
         return "dir" if os.path.isdir(self.root) else "missing"
 
+    def peek(self) -> list[FileMeta]:
+        with os.scandir(self.root) as entries:
+            next(entries, None)  # that it can be listed is all anyone asks of a directory
+        return []
+
     def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
         files: list[FileMeta] = []
         dirs: list[str] = []
@@ -265,9 +271,10 @@ class Posix:
             unlink() if unlink else os.unlink(path)
 
     def _place(self, tmp: str, final: str, meta: FileMeta, no_clobber: bool) -> None:
-        """Give the finished temp file its mode and mtime, then move it into place."""
+        """Give the finished temp file its mode and mtime, then move it into place. Not the
+        setuid and setgid bits: the file belongs to whoever runs this, and would run as them."""
         try:
-            os.chmod(tmp, meta.mode if meta.mode is not None else _FILE_MODE)
+            os.chmod(tmp, meta.mode & 0o777 if meta.mode is not None else _FILE_MODE)
             if meta.mtime:
                 ns = int(meta.mtime * 1e9)
                 os.utime(tmp, ns=(ns, ns))

@@ -13,6 +13,7 @@ import google.auth
 import requests
 from google.api_core import exceptions as gexc
 from google.auth import exceptions as auth_exc
+from google.auth import impersonated_credentials
 from google.auth.credentials import AnonymousCredentials
 from google.auth.transport.requests import AuthorizedSession
 from google.cloud import storage
@@ -32,6 +33,7 @@ from rayferry.backends.base import (
     classify_os,
     crc_from_b64,
     delete_each,
+    flag,
     http_class,
     join,
     option,
@@ -51,6 +53,7 @@ _XML_HEADERS = {"content_type": "Content-Type", "content_encoding": "Content-Enc
 NO_RETRY: Any = None
 NO_CHECKSUM: Any = None
 TIMEOUT: Any = (10, 120)
+SCOPE = "https://www.googleapis.com/auth/"
 
 
 class GCSHTTPError(Exception):
@@ -66,7 +69,8 @@ def _attrs(blob: storage.Blob) -> tuple[tuple[str, str], ...]:
 
 
 OPTIONS = frozenset({
-    "endpoint", "kms_key_name", "project", "storage_class", "user_project",
+    "anonymous", "ca_bundle", "endpoint", "impersonate", "kms_key_name", "project",
+    "storage_class", "user_project",
 })
 
 
@@ -75,15 +79,24 @@ class GCS:
         check_options(spec, OPTIONS)
         _, self.bucket_name, self.prefix = split_uri(spec.uri)
         self.spec = spec
-        api = option(spec, "endpoint") or os.environ.get("STORAGE_EMULATOR_HOST")
-        if api:
+        emulator = os.environ.get("STORAGE_EMULATOR_HOST")
+        api, project = option(spec, "endpoint") or emulator, "rayferry"
+        self.identity = option(spec, "impersonate")
+        if flag(spec, "anonymous", bool(emulator)):
             creds: Any = AnonymousCredentials()
-            project = option(spec, "project") or "rayferry"
         else:
-            creds, project = google.auth.default(
-                scopes=["https://www.googleapis.com/auth/devstorage.full_control"])
-            project = option(spec, "project") or project
+            if api and not api.startswith("https://"):
+                raise ValueError(f"endpoint {api} is not https, so credentials would cross the "
+                                 "network in the clear. For an emulator, add anonymous=true")
+            # To act as another account takes a wider scope than to use the storage.
+            creds, project = google.auth.default(scopes=[SCOPE + (
+                "cloud-platform" if self.identity else "devstorage.full_control")])
+            if self.identity:
+                creds = impersonated_credentials.Credentials(
+                    creds, self.identity, [SCOPE + "devstorage.full_control"])
+        project = option(spec, "project") or project
         self.session = AuthorizedSession(creds)
+        self.session.verify = option(spec, "ca_bundle") or True
         adapter = HTTPAdapter(pool_connections=64, pool_maxsize=64,
                                                 max_retries=0)
         self.session.mount("https://", adapter)
@@ -100,7 +113,7 @@ class GCS:
         self.caps = Caps(
             multipart=True, min_part=5 * MiB, max_part=5 * GiB, max_parts=10_000,
             max_object=5 * TiB, seekable=True, conditional=True, native_crc=True,
-            key_limit=1024, delete_batch=100, copy_part=False,
+            key_limit=1024, delete_batch=100, copy_part=False, always_crc=True,
         )
 
     def key(self, rel: str) -> str:
@@ -128,6 +141,9 @@ class GCS:
         if any(True for _ in children):
             return "dir"
         return "file" if self.head("") is not None else "missing"
+
+    def peek(self) -> list[FileMeta]:
+        return self.list_range("", None, 1000)[0]
 
     def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
         root, base = self._base(), self._base(rel_dir)
@@ -285,12 +301,14 @@ class GCS:
                 raise
 
     def can_copy_from(self, src: object) -> bool:
-        return isinstance(src, GCS) and src.xml == self.xml
+        return (isinstance(src, GCS) and src.xml == self.xml
+                and src.identity == self.identity)
 
     def copy(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
         assert isinstance(src, GCS)
         source = src.bucket.blob(src.key(rel))
-        dest = self._blob(rel, {})
+        # GCS copies the source's headers and metadata only if told nothing about the new object.
+        dest = self._blob(rel, dict(meta.attrs) if self.kms or self.storage_class else {})
         token = None
         try:
             while True:

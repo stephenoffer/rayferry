@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from rayferry.backends.base import Backend, split_uri
+from rayferry.backends.base import AZURE_HOST, Backend, split_uri
 from rayferry.meta import Spec
 
 
@@ -23,7 +23,7 @@ def open_backend(spec: Spec) -> Backend:
         from rayferry.backends.gcs import GCS
 
         return GCS(spec)
-    if scheme in ("az", "abfs", "abfss") or netloc.endswith(".blob.core.windows.net"):
+    if scheme in ("az", "abfs", "abfss") or AZURE_HOST.fullmatch(netloc.lower()):
         from rayferry.backends.azure import Azure
 
         return Azure(spec)
