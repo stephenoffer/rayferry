@@ -216,7 +216,8 @@ def _problem(f: FileMeta, cfg: ScanConfig, dirs: set[str]) -> str:
     if f.size > cfg.max_object:
         return "too-large"
     if cfg.dst_prefix_bytes + len(f.rel.encode()) > cfg.max_key or (
-            cfg.dst_posix and any(len(part.encode()) > 255 for part in f.rel.split("/"))):
+            (cfg.dst_posix or cfg.dst_dirs) and any(
+                len(part.encode()) > 255 for part in f.rel.split("/"))):
         return "name-too-long"
     if cfg.dst_posix and f.rel in dirs:
         return "file-dir-conflict"  # a key that is also a prefix ("a" and "a/b")
@@ -311,8 +312,9 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work]) -> Iterator
 
 
 def _beside(dst: Backend, page: Page, work: Work, cfg: ScanConfig) -> list[FileMeta]:
-    """The destination's side of a source page, by the cheapest means the store offers."""
-    files = page.files
+    """The destination's side of a source page, by the cheapest means the store offers. Files
+    that cannot be written there are only reported: looking for some of their names fails."""
+    files = [f for f in page.files if not _problem(f, cfg, set())]
     if not work.ranged:
         return dst.list_dir(page.at)[0] if files else []
     if dst.caps.seekable:
