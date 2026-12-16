@@ -13,6 +13,11 @@
                  the AWS CLI for anything larger
     juicefs      juicefs sync, 256 threads and 16 listing (its default is 10 and 1)
     juicefs-nodes  the same in its cluster mode, on every node
+    juicefs-nodes-32, juicefs-nodes-default  with 32 threads a node, and with its own settings
+    msc-nodes    NVIDIA's Multi-Storage Client, msc sync on this Ray cluster, as it comes: 8
+                 workers of 8 threads, each batch of files staged on local disk
+    msc-nodes-tuned  the same with 64 workers of 2 threads, its Rust client, and batches of 10
+                 files staged in memory, which no file may then exceed
     raydata      Ray Data: its binary-file reader, then map_batches writing each file
     raydata-io   the same, tuned: 0.25 CPU a task for both, as they mostly wait on I/O, and
                  files shuffled, as in listing order the largest share one task
@@ -22,7 +27,7 @@
     naive        one Ray task per file, num_cpus=1, streamed with pyarrow
 
 Between two S3 locations s5cmd, the AWS CLI, rclone, s3sync and s3p copy inside S3
-(CopyObject); JuiceFS, Ray Data and naive move every byte through the cluster. The
+(CopyObject); JuiceFS, msc, Ray Data and naive move every byte through the cluster. The
 command-line tools run on one of the nodes that take work, or on all of them for -nodes,
 and never on a head node that may be smaller. The Ray Data pipelines are set up as a careful
 user would: S3 clients that wait out throttling, one request per small file, tasks that are
@@ -37,6 +42,7 @@ from __future__ import annotations
 import hashlib
 import heapq
 import io
+import json
 import os
 import random
 import subprocess
@@ -78,6 +84,8 @@ RELEASES = {
              "a531f5c08156828506cb0db029ef0ed4c4411482a2961763bcb1408ff2dbc0c0"),
 }
 AWSCLI = "awscli[crt]==1.46.3"
+JUICEFS = ("--threads", "256", "--list-threads", "16", "--list-depth", "3")
+MSC = "multi-storage-client[boto3,ray]==1.7.0"
 S3P = ("s3p@3.7.2", "--before=2026-12-01")  # the date settles its dependencies' versions
 TIMEOUT: float | None = None  # seconds a command-line tool may run (set by run_bench)
 TIMED_OUT = 124  # the exit code `timeout` uses
@@ -125,13 +133,21 @@ def tool(name: str) -> str:
     return path
 
 
-def aws_path() -> str:
-    """The AWS CLI in its own venv, so its botocore pin stays out of ours."""
-    venv = f"{TOOLS}/awscli"
-    if not os.path.exists(f"{venv}/bin/aws"):
+def _venv(name: str, program: str, *packages: str) -> str:
+    """A program from packages in a venv of their own, so their pins stay out of ours."""
+    venv = f"{TOOLS}/{name}"
+    if not os.path.exists(f"{venv}/bin/{program}"):
         subprocess.run([sys.executable, "-m", "venv", venv], check=True, timeout=600)
-        subprocess.run([f"{venv}/bin/pip", "install", "-q", AWSCLI], check=True, timeout=600)
-    return f"{venv}/bin/aws"
+        subprocess.run([f"{venv}/bin/pip", "install", "-q", *packages], check=True, timeout=900)
+    return f"{venv}/bin/{program}"
+
+
+def aws_path() -> str:
+    return _venv("awscli", "aws", AWSCLI)
+
+
+def msc_path() -> str:
+    return _venv("msc", "msc", MSC, f"ray=={ray.__version__}")
 
 
 def s3p_path() -> str:
@@ -248,20 +264,20 @@ def run_s3p(src: str, dst: str) -> dict[str, Any]:
                           "--large-copy-threshold", str(5 << 30)], env=_s3p_env())}
 
 
-def run_juicefs(src: str, dst: str, workers: list[str] | None = None) -> dict[str, Any]:
+def run_juicefs(src: str, dst: str, workers: list[str] | None = None,
+                flags: Iterable[str] = JUICEFS) -> dict[str, Any]:
     """juicefs sync; with workers, the addresses of the other nodes it should start on."""
     env, cluster = dict(os.environ), []
     if workers:
         env["PATH"] = f"{_remote_shell()}:{env.get('PATH', '')}"
         cluster = ["--worker", ",".join(workers)]
-    return {"exit": _run([tool("juicefs"), "sync", "--threads", "256", "--list-threads", "16",
-                          "--list-depth", "3", *cluster, src.rstrip("/") + "/",
+    return {"exit": _run([tool("juicefs"), "sync", *flags, *cluster, src.rstrip("/") + "/",
                           dst.rstrip("/") + "/"], env=env)}
 
 
-def run_juicefs_nodes(src: str, dst: str) -> dict[str, Any]:
+def run_juicefs_nodes(src: str, dst: str, flags: Iterable[str] = JUICEFS) -> dict[str, Any]:
     first, *others = alive_nodes().values()
-    return ray.get(_on(first.id, run_juicefs, src, dst, [n.ip for n in others]))
+    return ray.get(_on(first.id, run_juicefs, src, dst, [n.ip for n in others], flags))
 
 
 SSH = """#!{python}
@@ -292,6 +308,39 @@ def _remote_shell() -> str:
             f.write(text)
         os.chmod(f"{folder}/{name}", 0o755)
     return folder
+
+
+# What `msc sync --ray-cluster` runs, with workers that use its venv and see its settings.
+MSC_SYNC = """
+import os, sys
+import multistorageclient as msc, ray
+from multistorageclient.types import ExecutionMode
+seen = {k: v for k, v in os.environ.items() if k.startswith(("MSC_", "AWS_")) or k == "TMPDIR"}
+ray.init(address="auto", log_to_driver=False,
+         runtime_env={"py_executable": sys.executable, "env_vars": seen})
+msc.sync(sys.argv[1], sys.argv[2], execution_mode=ExecutionMode.RAY)
+"""
+
+
+def run_msc_nodes(src: str, dst: str, **settings: str) -> dict[str, Any]:
+    python = os.path.join(os.path.dirname(msc_path()), "python")
+    env = {**os.environ, "RAY_OVERRIDE_JOB_RUNTIME_ENV": "1", "MSC_SUPPRESS_PROGRESS_BAR": "1",
+           **settings}
+    env.pop("RAY_RUNTIME_ENV_HOOK", None)  # a hook from the cluster's Python, not in this venv
+    return {"exit": _run([python, "-c", MSC_SYNC, src, dst], env=env)}
+
+
+def run_msc_nodes_tuned(src: str, dst: str) -> dict[str, Any]:
+    (sbucket, _, sroot), (dbucket, _, droot) = (
+        u.removeprefix("s3://").rstrip("/").partition("/") for u in (src, dst))
+    config = f"{TOOLS}/msc.json"
+    with open(config, "w") as f:
+        json.dump({"profiles": {name: {"storage_provider": {"type": "s3", "options": {
+            "base_path": bucket, "region_name": os.environ.get("AWS_REGION", "us-east-1"),
+            "rust_client": {}}}} for name, bucket in (("src", sbucket), ("dst", dbucket))}}, f)
+    return run_msc_nodes(f"msc://src/{sroot}", f"msc://dst/{droot}", MSC_CONFIG=config,
+                         MSC_NUM_PROCESSES="64", MSC_NUM_THREADS_PER_PROCESS="2",
+                         MSC_SYNC_BATCH_SIZE="10", TMPDIR="/dev/shm")
 
 
 class StoredBytes(BinaryDatasource):
@@ -398,12 +447,18 @@ RUNNERS: dict[str, Callable[[str, str], dict[str, Any]]] = {
     "rclone-stream": on_worker(lambda src, dst: run_rclone(src, dst, "--disable", "copy")),
     "s3sync": on_worker(run_s3sync), "s3p": on_worker(run_s3p),
     "juicefs": on_worker(run_juicefs), "juicefs-nodes": run_juicefs_nodes,
+    "juicefs-nodes-32": lambda src, dst: run_juicefs_nodes(
+        src, dst, ("--threads", "32", *JUICEFS[2:])),
+    "juicefs-nodes-default": lambda src, dst: run_juicefs_nodes(src, dst, ()),
+    "msc-nodes": on_worker(run_msc_nodes), "msc-nodes-tuned": on_worker(run_msc_nodes_tuned),
     "raydata": run_raydata, "naive": run_naive, "raydata-copy": run_raydata_copy,
     "raydata-io": lambda src, dst: run_raydata(src, dst, num_cpus=0.25, shuffle="files"),
 }
 _programs = {name: (lambda name=name: tool(name)) for name in RELEASES}
 NEEDS: dict[str, Callable[[], str]] = {
     "awscli": aws_path, "awscli-tuned": aws_path, "s3p": s3p_path,
+    "msc-nodes": msc_path, "msc-nodes-tuned": msc_path,
     **{m: _programs[m.split("-")[0]] for m in (
-        "s5cmd", "s5cmd-nodes", "rclone", "rclone-stream", "s3sync", "juicefs", "juicefs-nodes")},
+        "s5cmd", "s5cmd-nodes", "rclone", "rclone-stream", "s3sync", "juicefs", "juicefs-nodes",
+        "juicefs-nodes-32", "juicefs-nodes-default")},
 }

@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 0 804 408" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" role="img">
+<title>1.1 TB between S3 buckets in 18 seconds</title>
+<defs>
+<pattern id="partFF6F33" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="3" height="6" fill="#FF6F33"/></pattern>
+<pattern id="part6B7482" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="3" height="6" fill="#6B7482"/></pattern>
+</defs>
+<text x="0" y="22" font-size="19" font-weight="600" fill="#F2F4F7">1.1 TB between S3 buckets in 18 seconds</text>
+<text x="0" y="46" font-size="14" fill="#9AA3B2">11,651 Parquet files. Every tool on the same eight machines. Shorter is better.</text>
+<text x="316" y="87" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="600">Rayferry</text>
+<text x="316" y="104" font-size="12" text-anchor="end" fill="#9AA3B2">copies inside S3, its default</text>
+<path fill="#FF6F33" d="M330 81h46.4a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-46.4z"/>
+<text x="388.4" y="95" font-size="14" fill="#F2F4F7" font-weight="600">18 s</text>
+<text x="316" y="133" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="400">s5cmd 2.3.0</text>
+<text x="316" y="150" font-size="12" text-anchor="end" fill="#9AA3B2">inside S3, files split up by hand</text>
+<path fill="#6B7482" d="M330 127h46.4a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-46.4z"/>
+<text x="388.4" y="141" font-size="14" fill="#F2F4F7" font-weight="400">18 s</text>
+<text x="316" y="179" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="400">Ray Data, our own pipeline</text>
+<text x="316" y="196" font-size="12" text-anchor="end" fill="#9AA3B2">inside S3, calls S3&#x27;s copy</text>
+<path fill="#6B7482" d="M330 173h144.4a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-144.4z"/>
+<text x="486.4" y="187" font-size="14" fill="#F2F4F7" font-weight="400">53 s</text>
+<text x="316" y="225" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="400">JuiceFS 1.4.2 sync</text>
+<text x="316" y="242" font-size="12" text-anchor="end" fill="#9AA3B2">cluster mode, streams</text>
+<path fill="#6B7482" d="M330 219h281.6a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-281.6z"/>
+<text x="623.6" y="233" font-size="14" fill="#F2F4F7" font-weight="400">102 s</text>
+<text x="316" y="271" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="600">Rayferry, told to stream</text>
+<text x="316" y="288" font-size="12" text-anchor="end" fill="#9AA3B2">every byte through the machines</text>
+<path fill="#FF6F33" d="M330 265h323.6a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-323.6z"/>
+<text x="665.6" y="279" font-size="14" fill="#F2F4F7" font-weight="600">117 s</text>
+<text x="316" y="317" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="400">Ray Data, tuned for I/O</text>
+<text x="316" y="334" font-size="12" text-anchor="end" fill="#9AA3B2">streams</text>
+<path fill="#6B7482" d="M330 311h348.8a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-348.8z"/>
+<text x="690.8" y="325" font-size="14" fill="#F2F4F7" font-weight="400">126 s</text>
+<text x="316" y="363" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="400">Ray Data, defaults</text>
+<text x="316" y="380" font-size="12" text-anchor="end" fill="#9AA3B2">streams</text>
+<path fill="#6B7482" d="M330 357h402.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-402.0z"/>
+<text x="744.0" y="371" font-size="14" fill="#F2F4F7" font-weight="400">145 s</text>
+<path stroke="#3A414D" d="M329.5 74V400"/>
+</svg>
