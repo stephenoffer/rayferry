@@ -159,8 +159,8 @@ class Breaker:
         if errors / ops > 0.2:
             self.level += 1
             self.until, self.trial = now + min(5.0 * 2 ** (self.level - 1), 300.0), True
-        elif self.level:
-            self.level, self.trial = self.level - 1, False
+        else:
+            self.level, self.trial = max(self.level - 1, 0), False
 
     def allows(self, now: float, running: int) -> bool:
         return now >= self.until and (not self.trial or running == 0)

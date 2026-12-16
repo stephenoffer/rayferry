@@ -69,7 +69,7 @@ def _attrs(blob: storage.Blob) -> tuple[tuple[str, str], ...]:
 
 
 OPTIONS = frozenset({
-    "anonymous", "ca_bundle", "endpoint", "impersonate", "kms_key_name", "project",
+    "anonymous", "ca_bundle", "checksums", "endpoint", "impersonate", "kms_key_name", "project",
     "storage_class", "user_project",
 })
 
@@ -125,7 +125,8 @@ class GCS:
         self.caps = Caps(
             multipart=True, min_part=5 * MiB, max_part=5 * GiB, max_parts=10_000,
             max_object=5 * TiB, seekable=True, conditional=True, native_crc=True,
-            key_limit=1024, delete_batch=100, copy_part=False, always_crc=True,
+            key_limit=1024, delete_batch=100, copy_part=False,
+            always_crc=flag(spec, "checksums", True),
         )
 
     def key(self, rel: str) -> str:

@@ -147,6 +147,14 @@ def test_a_node_gets_more_than_a_trial_only_once_one_has_succeeded() -> None:
     assert b.allows(80.0, 5)
 
 
+def test_a_node_on_trial_that_does_well_is_not_kept_on_trial() -> None:
+    """Put on trial between two ticks in which nearly everything went well, it had no level to
+    come down from, and got one unit at a time from then on."""
+    b = Breaker(trial=True)
+    b.record(0.0, 100, 1)
+    assert b.allows(0.0, 5)
+
+
 def congested_signal() -> Signal:
     sig = Signal()
     for ratio in [1.0] * 12 + [3.0] * 3:  # as predicted past warm-up, then three times slower

@@ -136,14 +136,17 @@ def test_a_node_whose_credentials_expired_gets_no_more_work(
     clock = SimpleNamespace(now=5000.0)
     monkeypatch.setattr(dispatch.time, "monotonic", lambda: clock.now)
     monkeypatch.setattr(dispatch.ray, "kill", lambda probe: None)
-    judge(d, node, Outcome.LOST, Outcome.LOST)
+    judge(d, node, Outcome.DENIED, Outcome.DENIED)
     assert "n" in d.nodes  # what issues them may be away for a moment, and for every node
+    node.breaker.record(clock.now, 8, 8)  # one op's tries, too few to pause a node otherwise
+    assert not node.breaker.allows(clock.now, 0)
+    for works in (Outcome.DONE, Outcome.SKIPPED):  # they are back
+        clock.now += dispatch.DENIED + 1
+        judge(d, node, Outcome.DENIED, works)
+        judge(d, node, Outcome.DENIED, Outcome.DENIED)
+        assert "n" in d.nodes
     clock.now += dispatch.DENIED + 1
-    judge(d, node, Outcome.LOST, Outcome.DONE)  # they are back
-    judge(d, node, Outcome.LOST, Outcome.LOST)
-    assert "n" in d.nodes
-    clock.now += dispatch.DENIED + 1
-    judge(d, node, Outcome.LOST, Outcome.LOST)
+    judge(d, node, Outcome.DENIED, Outcome.DENIED)
     assert d.nodes == {} and "n" in d.rejected  # checked again later
     assert "credentials" in d.dropped and "why0" in d.dropped
 

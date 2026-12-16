@@ -26,6 +26,13 @@ def local_root(spec: Spec) -> str | None:
     return os.path.abspath(path if scheme == "" else "/" + "/".join(p for p in (netloc, path) if p))
 
 
+def may_be_one(a: Backend, b: Backend) -> bool:
+    """Whether these may be one S3 bucket without showing it: just one is an access point."""
+    ends = a.endpoint, b.endpoint
+    return all(e.startswith("s3://") for e in ends) and len(
+        {":accesspoint/" in e or e.endswith("-s3alias") for e in ends}) == 2
+
+
 def within(child: Backend, parent: Backend) -> str | None:
     """child's path relative to parent: "" if they are one place, None if it is elsewhere."""
     here, root = local_root(child.spec), local_root(parent.spec)

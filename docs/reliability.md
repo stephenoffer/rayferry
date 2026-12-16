@@ -23,7 +23,7 @@ of files your filters now leave out wait for a run that includes them.
 | Out of memory | Lowers that node's memory estimate at once and runs the work again. |
 | A task runs ten times longer than expected, and at least 5 minutes | Logs a warning that names the node and the first file. A dead mount can hang a task for ever. |
 | A read crawls: over 5 minutes, at less than 10 KB/s | Gives it up and reads that file or part again. |
-| A node's credentials stop working | Pauses the node and tries again. After a minute without success, gives it no more work, and checks it again after 5 minutes. If it was the last one, stops and says why. |
+| A node's credentials stop working | Pauses the node and tries again, for a minute or two. Files don't fail for it. After that, gives the node no more work, and checks it again after 5 minutes. If it was the last one, stops and says why. |
 | Nothing has worked for 5 minutes | Stops and gives the last error, if at least 20 files or parts have used up their attempts. |
 | A source file changes while it's copied | Reads are pinned to one version, so nothing is mixed. The file is listed again and copied afresh, up to 3 times. |
 | Access denied on one file, or a name too long for the destination | Records that file as failed and goes on. |

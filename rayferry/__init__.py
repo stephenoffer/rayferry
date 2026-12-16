@@ -118,7 +118,7 @@ def transfer(
     from rayferry.meta import Spec
     from rayferry.model import Model
     from rayferry.plan import make_route
-    from rayferry.roots import local_root
+    from rayferry.roots import local_root, may_be_one
     from rayferry.scan import ScanConfig, Work, scan_task
     from rayferry.state import State, default_dir, hold
 
@@ -141,6 +141,9 @@ def transfer(
     if profile:
         own["profile"] = open_backend(Spec(_normalize(profile)))
     skip, reserved = _overlaps(source, target, own, mirror)
+    if (mirror or move) and may_be_one(source, target):
+        log.warning("one side is an S3 access point. If it leads to the other side's bucket, stop: "
+                    "use one name for both, or files at the source may be deleted")
     if not dry_run:
         target.mkdir("")
     held, markers = None if dry_run else hold(where), cluster.Markers(write=not dry_run)

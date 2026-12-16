@@ -63,7 +63,7 @@ These work with `copy`, `move` and `sync`.
 | `--dry-run` | | List both sides and report counts and the first ten problems. Nothing is written, except that `sync` [lists what it would delete](#what-sync-deletes). |
 | `--max-cpus N` | all free CPUs | The most Ray CPUs to hold across the cluster, listing included. At least 1. |
 | `--max-gbps N` | no cap | The most bandwidth into the destination, in Gbit/s. Copies made inside an object store aren't limited: they don't use your network. |
-| `--max-connections N` | no cap | The most connections to copy with, across the cluster. Listing, and looking at files before deleting them, aren't counted: each such task has up to 16 more. |
+| `--max-connections N` | no cap | The most connections to copy with, across the cluster. Two things aren't counted. Listing opens up to 16 for each task. Deleting from a store other than AWS, and resuming a `move`, open up to 16 for each connection that is counted. |
 | `--max-delete N` | no cap | `sync` only. If more than N files would be deleted, delete none. |
 | `--state-dir PATH_OR_URI` | `~/.rayferry/<hash>` | Where the run keeps its [state](#state-directory). |
 | `--profile FILE` | | Load what an earlier run learned about speeds from FILE, and save the update there. |
@@ -93,7 +93,8 @@ at the source finds nothing, and each name is looked up again just before it is 
 
 If your filters select no files at the source, nothing is deleted, because an empty source is more
 often a mistake than an instruction. If the source disappears partway, the deleting stops. `sync`
-refuses to start when the source is inside the destination: its own files would be deleted.
+refuses to start when the source is inside the destination: its own files would be deleted. It can't
+tell if one side is an S3 access point and the other its bucket, so it only warns: use one name for both.
 
 To see which files would go, run with `--dry-run`. The first ten are in the summary under
 `first_removed`, and all of them are in `removed.parquet` in the [state

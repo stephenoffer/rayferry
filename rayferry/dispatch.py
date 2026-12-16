@@ -26,7 +26,7 @@ from ray.exceptions import (
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from rayferry import cluster
-from rayferry.backends.base import Backend
+from rayferry.backends.base import Backend, hush
 from rayferry.control import Resource, Signal, step
 from rayferry.ledger import Ledger
 from rayferry.listing import Listing
@@ -137,9 +137,9 @@ class Dispatcher:
         problems = []
         for node_id, (info, probe, pf) in found.items():
             for note in pf.notes:
-                log.warning("node %s: %s", info.ip, note)
+                log.warning("node %s: %s", info.ip, hush(note))
             if not pf.ok:
-                problems.append(f"node {info.ip}: {'; '.join(pf.errors)}")
+                problems.append(hush(f"node {info.ip}: {'; '.join(pf.errors)}"))
                 self.rejected[node_id] = time.monotonic() + RECHECK
                 ray.kill(probe)
             else:
@@ -159,6 +159,7 @@ class Dispatcher:
 
     def _drop(self, node: cluster.Node, why: str) -> None:
         """No more work for this node, until it passes preflight again."""
+        why = hush(why)
         if self.nodes.pop(node.id, None):
             log.warning("node %s %s: no more work for it", node.id[:8], why)
             self.dropped, self.rejected[node.id] = why, time.monotonic() + RECHECK
@@ -423,10 +424,13 @@ class Dispatcher:
         ends = [r.outcome for r in result.results]
         if any(o is Outcome.DONE for o in ends):
             self.given_up = 0
-            node.denied = 0.0
+        if any(o not in (Outcome.DENIED, Outcome.LOST, Outcome.RETRY) for o in ends):
+            node.denied = 0.0  # the store has answered one
+        if Outcome.DONE in ends:
             return
         now = time.monotonic()
-        if ends and all(o is Outcome.LOST for o in ends):
+        if ends and all(o is Outcome.DENIED for o in ends):
+            node.breaker.trial = True  # so that the next tick pauses it, for one request too
             node.denied = node.denied or now
             if now - node.denied >= DENIED:
                 self._drop(node, f"has no valid credentials any more ({result.results[0].detail})")

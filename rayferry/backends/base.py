@@ -196,8 +196,9 @@ def redact(uri: str) -> str:
 
 
 def hush(text: str) -> str:
-    """An error's text without the passwords of the addresses it quotes."""
-    return re.sub(r"(://[^/\s:@]*):[^/\s@]+@", r"\1@", text)
+    """An error's text without the passwords and queries of the addresses it quotes."""
+    text = re.sub(r"(://[^/\s:]*):[^/\s]*@", r"\1@", text)
+    return re.sub(r"(?i)(https?://[^\s?'\"]*)\?[^\s'\"]*", r"\1", text)
 
 
 def join(prefix: str, rel: str) -> str:

@@ -3,7 +3,8 @@
 import os
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -11,7 +12,7 @@ from rayferry.backends import open_backend
 from rayferry.cluster import Markers
 from rayferry.meta import FileMeta, Op, OpKind, Spec, Unit
 from rayferry.probe import NodeProbe, folds_case
-from rayferry.roots import RootLost, confirm, sees, within
+from rayferry.roots import RootLost, confirm, may_be_one, sees, within
 from rayferry.scan import ScanConfig, Work, scan_task
 from rayferry.worker import run_unit
 
@@ -19,6 +20,23 @@ from rayferry.worker import run_unit
 def inside(child: str, parent: str, **options: str) -> str | None:
     opts = tuple(sorted(options.items()))
     return within(open_backend(Spec(child, opts)), open_backend(Spec(parent)))
+
+
+ARN = "s3://arn:aws:s3:us-east-1:123456789012:accesspoint/mine"
+
+
+@pytest.mark.parametrize(("a", "b", "unsure"), [
+    (ARN, "s3://bucket", True),
+    ("s3://bucket", "s3://mine-abc123-s3alias", True),
+    (ARN, ARN.replace("mine", "other"), False),
+    ("s3://bucket", "s3://other", False),
+    (ARN, "gs://bucket", False),
+])
+def test_an_access_point_may_hide_the_bucket_on_the_other_side(
+        a: str, b: str, unsure: bool) -> None:
+    """Nothing in its name tells which bucket it is, so a sync could delete its own source."""
+    ends = [cast(Any, SimpleNamespace(endpoint=e)) for e in (a, b)]
+    assert may_be_one(ends[0], ends[1]) is may_be_one(ends[1], ends[0]) is unsure
 
 
 def test_directories_are_compared_by_identity(tmp_path: Path) -> None:

@@ -61,8 +61,8 @@ class Outcome(StrEnum):
     RETRY = "retry"  # transient failure that outlived its retries
     FAILED = "failed"  # permanent for this file
     FATAL = "fatal"  # the whole run must stop
-    LOST = "lost"  # its node went away, ran out of memory or lost its credentials: not the
-    # file's fault
+    LOST = "lost"  # its node went away or ran out of memory: not the file's fault
+    DENIED = "denied"  # its node has no valid credentials just now, which other nodes may have
 
 
 @dataclass(frozen=True, slots=True)

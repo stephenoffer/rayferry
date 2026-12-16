@@ -1,5 +1,6 @@
 """Run state and the run's record, written to the state directory."""
 
+import os
 import stat
 from pathlib import Path
 from types import SimpleNamespace
@@ -252,17 +253,28 @@ def test_a_killed_run_has_listed_all_but_the_last_minutes(
     assert len(list((tmp_path / "state").glob("copied-*.parquet"))) == 1  # before save()
 
 
-def test_errors_are_written_down_without_passwords() -> None:
+@pytest.mark.parametrize(("error", "kept"), [
+    ("gone: https://me:s3cret@host/f", "gone: https://me@host/f"),
+    ("gone: https://me@corp.com:s3cret@host/f", "gone: https://me@corp.com@host/f"),
+    ("gone: https://me:s3@cret@host/f", "gone: https://me@host/f"),
+    ("gone: 'https://host/f?X-Amz-Signature=s3cret&x=1' (404)", "gone: 'https://host/f' (404)"),
+    ("gone: http://host:9000/a@b s3://b/what?", "gone: http://host:9000/a@b s3://b/what?"),
+])
+def test_errors_are_written_down_without_passwords(error: str, kept: str) -> None:
     """fsspec's "not found" for a web address is the whole address."""
     book = scanned()
-    book.record("f", "failed", "FileNotFoundError: https://me:s3cret@host/f")
-    assert book.failures[0]["detail"] == "FileNotFoundError: https://me@host/f"
+    book.record("f", "failed", error)
+    assert book.failures[0]["detail"] == kept
     assert "s3cret" not in str(book.summary(1.0, stopped="sftp://me:s3cret@host is gone"))
 
 
 def test_a_dry_run_makes_a_private_state_directory_too(tmp_path: Path) -> None:
-    state = State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {}, readonly=True)
-    state.write_table("removed.parquet", [{"rel": "f"}], dry=True)
+    before = os.umask(0o022)
+    try:
+        state = State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {}, readonly=True)
+        state.write_table("removed.parquet", [{"rel": "f"}], dry=True)
+    finally:
+        os.umask(before)
     assert stat.S_IMODE((tmp_path / "state").stat().st_mode) == 0o700
 
 

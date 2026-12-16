@@ -6,7 +6,7 @@
 | Amazon S3, and stores that speak its API | `s3://bucket/prefix` |
 | A public S3 bucket | `s3://anonymous@bucket/prefix` |
 | Google Cloud Storage | `gs://bucket/prefix` |
-| An S3 access point | `s3://arn:aws:s3:REGION:ACCOUNT:accesspoint/NAME/prefix` |
+| An S3 access point | `s3://arn:aws:s3:REGION:ACCOUNT:accesspoint/NAME/prefix`. [Don't name the same bucket both ways in one run.](security.md#private-networks) |
 | Azure Blob Storage | `az://container/prefix`, `https://ACCOUNT.blob.core.windows.net/container/prefix` or `abfss://container@ACCOUNT.dfs.core.windows.net/prefix` |
 | Azure Government and Azure in China | The last two, with that cloud's host, such as `ACCOUNT.dfs.core.usgovcloudapi.net` |
 | Anything else fsspec opens | for example `sftp://host/path` |
@@ -62,9 +62,10 @@ rayferry copy /mnt/data az://container/data \
 | `project` | Project to act in |
 | `user_project` | Project to bill on a requester-pays bucket |
 | `endpoint` | Another API address, such as a private one. It must be `https`, unless `anonymous` is set. |
-| `anonymous` | `true` sends no credentials, for public buckets and emulators |
+| `anonymous` | `true` sends no credentials, for public buckets and emulators. An object that isn't public then fails with "Anonymous credentials cannot be refreshed". |
 | `impersonate` | Service account to act as |
 | `ca_bundle` | Path to a certificate bundle |
+| `checksums` | `false` sends no CRC32C with each write |
 | `kms_key_name`, `storage_class` | Set on each object written |
 
 ## Azure Blob Storage
@@ -139,7 +140,7 @@ arrived. S3 Express buckets and other stores with S3's API get one if you ask.
 Wherever a CRC32C is computed, what was read is also compared with the source's own, if the source
 lists one. A file that doesn't match fails. Azure has none, so Rayferry keeps it in the metadata of
 the blobs it writes. If another program changes such a blob and keeps that metadata, the blob no
-longer matches.
+longer matches. To copy it anyway, set `checksums=false` on the destination.
 
 `--verify checksum` asks for the strictest check each destination has.
 

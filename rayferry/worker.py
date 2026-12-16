@@ -331,7 +331,7 @@ def _outcome(i: int, op: Op, err: PhaseError, stop: threading.Event) -> OpResult
     if c.kind is Kind.PRECONDITION:
         return OpResult(i, Outcome.CHANGED, detail)
     if c.retryable:  # NODE: this node's credentials, which another may still have
-        return OpResult(i, Outcome.LOST if c.scope is Scope.NODE else Outcome.RETRY, detail)
+        return OpResult(i, Outcome.DENIED if c.scope is Scope.NODE else Outcome.RETRY, detail)
     return OpResult(i, Outcome.FAILED, detail)
 
 

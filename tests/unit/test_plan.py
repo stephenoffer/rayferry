@@ -77,28 +77,46 @@ def test_losing_nodes_does_not_use_up_a_files_tries(setup: Setup) -> None:
     assert ledger.counts["failed"] == 1 and plan.empty()
 
 
-def test_what_a_node_without_credentials_gave_back_goes_last(setup: Setup) -> None:
-    """A node gets a minute for its credentials to come back. Handed the same file each time, it
-    would use up that file's tries in it."""
-    plan, _, _, _ = setup
-    plan.add([FileMeta("a", 10), FileMeta("b", 10)])
-    [a] = plan.queues.take(0, 1)
-    plan.outcome(a, OpResult(0, Outcome.LOST, "ExpiredToken"))
-    assert [op.file.rel for op in queued(plan) if op.file] == ["b", "a"]
-    [b] = plan.queues.take(0, 1)
-    plan.outcome(b, OpResult(0, Outcome.RETRY, "timeout"))
-    assert [op.file.rel for op in queued(plan) if op.file] == ["b", "a"]  # a retry goes first
+DENIED = OpResult(0, Outcome.DENIED, "ExpiredToken")
 
 
-def test_deletes_outlast_a_short_loss_of_credentials(setup: Setup) -> None:
+def test_expired_credentials_do_not_use_up_a_files_tries(setup: Setup) -> None:
+    """While every node waited for its credentials, files went from one to the next. Their tries
+    ran out, and uploads whose parts had all arrived were thrown away."""
+    plan, ledger, state, _ = setup
+    f = FileMeta("big", 260 * MiB, version="v1")
+    plan.add([f, FileMeta("small", 10)])
+    plan.open_uploads(8)
+    start = plan.queues.meta.popleft()
+    for _ in range(3 * MAX_LOSSES):
+        plan.outcome(start, DENIED)
+        assert plan.queues.meta.popleft() is start
+        [small] = plan.queues.take(0, 1)
+        plan.outcome(small, DENIED)
+    plan.outcome(start, OpResult(0, Outcome.DONE, etag="u1", meta=f))
+    large = plan.queues.open["big"]
+    number, begin, end = large.carve(64 * MiB, S3)
+    part = Op(OpKind.PART, f, begin, end, number, "u1")
+    last = Op(OpKind.FINALIZE, f, upload_id="u1")
+    delete = Op(OpKind.DELETE, spent=(FileMeta("gone", 10, version="v"),))
+    for _ in range(3 * MAX_LOSSES):
+        for op in (part, last, delete):
+            plan.outcome(op, DENIED)
+    assert "big" in plan.queues.open and "big" in state.uploads
+    assert ledger.counts["failed"] == 0 and ledger.failures == []
+
+
+def test_a_file_that_alone_is_refused_fails(setup: Setup) -> None:
+    """Some servers say of one file what others say of expired credentials."""
     plan, ledger, _, _ = setup
-    op = Op(OpKind.DELETE, spent=(FileMeta("a", 10, version="v"),))
-    for _ in range(MAX_LOSSES):
-        plan.outcome(op, OpResult(0, Outcome.LOST, "ExpiredToken"))
-        assert plan.queues.meta.popleft() is op
-    plan.outcome(op, OpResult(0, Outcome.LOST, "ExpiredToken"))
-    assert not plan.queues.meta
-    assert [f["outcome"] for f in ledger.failures] == ["delete-failed"]
+    plan.add([FileMeta("a", 10)])
+    for i in range(MAX_LOSSES + 1):
+        assert ledger.counts["failed"] == 0
+        [op] = plan.queues.take(0, 1)
+        plan.outcome(op, DENIED)
+        plan.outcome(Op(OpKind.FILE, FileMeta(f"other{i}", 1, version="v")),
+                     OpResult(0, Outcome.DONE))
+    assert ledger.counts["failed"] == 1 and not queued(plan)
 
 
 def test_retries_then_gives_up(setup: Setup) -> None:

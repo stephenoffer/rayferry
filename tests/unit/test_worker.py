@@ -132,7 +132,7 @@ def test_failed_requests_are_attempts_and_throttles_are_the_stores(
 def test_missing_credentials_are_the_nodes_fault_not_the_files(
         monkeypatch: pytest.MonkeyPatch) -> None:
     Clock(monkeypatch)
-    assert run(failing(Kind.TRANSIENT, scope=Scope.NODE)) is Outcome.LOST
+    assert run(failing(Kind.TRANSIENT, scope=Scope.NODE)) is Outcome.DENIED
 
 
 def test_a_read_that_crawls_is_given_up_and_writes_nothing(
@@ -175,10 +175,11 @@ def test_an_op_that_still_runs_is_never_reported_lost(monkeypatch: pytest.Monkey
     monkeypatch.setattr(worker, "PATIENCE", 0.2)
     monkeypatch.setattr(worker, "LOOK", 0.02)
     back, over = threading.Event(), threading.Event()
-    waits = {"slow1": back, "slow2": over}
+    waits = {"slow1": back, "slow2": over}  # the first thread comes back, and takes slow2
 
     def read(rel: str, *_: Any) -> tuple[bytes, dict[str, str]]:
         if rel in waits:
+            threading.Timer(1.0, waits[rel].set).start()  # long after it was given up
             waits[rel].wait(30)
         return b"12345", {}
 
@@ -188,8 +189,6 @@ def test_an_op_that_still_runs_is_never_reported_lost(monkeypatch: pytest.Monkey
                           write=lambda rel, *_: over.wait(30) if rel == "long" else None)
     unit = SimpleNamespace(verify=False, no_clobber=False, threads=2)
     x = Ctx(cast(Any, unit), cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
-    threading.Timer(0.6, back.set).start()  # the first thread comes back, and takes slow2
-    threading.Timer(1.8, over.set).start()
     ops = [Op(OpKind.FILE, FileMeta(name, 5, version="v")) for name in ("slow1", "long", "slow2")]
     results = worker._results(ops, x, lambda i, op: worker._run_op(
         i, op, x, TokenBucket(math.inf, 2), threading.Event()))
