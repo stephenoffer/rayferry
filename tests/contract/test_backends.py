@@ -21,6 +21,7 @@ from pathlib import Path
 import google_crc32c
 import pytest
 
+from rayferry import TransferError, transfer
 from rayferry.backends import open_backend
 from rayferry.backends.base import CHANGED, Backend, MiB
 from rayferry.meta import FileMeta, Kind, Spec
@@ -69,6 +70,26 @@ def wipe(backend: Backend) -> None:
     for d in dirs:
         files += backend.list_dir(d)[0]
     backend.delete({f.rel: None for f in files})
+
+
+@pytest.mark.skipif("//localhost" not in os.environ.get("RAYFERRY_TEST_S3_ENDPOINT", ""),
+                    reason="needs an S3 server with two host names")
+def test_a_sync_does_not_delete_its_source_through_another_name(tmp_path: Path) -> None:
+    """The source's own files, seen at the destination, looked like ones the source lacks."""
+    root = spec_for("s3", tmp_path, f"names-{uuid.uuid4().hex[:8]}")
+    here = dict(root.options)
+    there = here | {"endpoint_url": here["endpoint_url"].replace("localhost", "127.0.0.1")}
+    src = open_backend(Spec(f"{root.uri}/a", root.options))
+    src.write("f", b"only copy", {}, FileMeta("f", 9), False, None)
+    run = {"mirror": True, "src_options": here, "state_dir": str(tmp_path / "state")}
+    with pytest.raises(TransferError, match="one bucket under two names"):
+        transfer(f"{root.uri}/a", root.uri, dst_options=there, **run)
+    assert [f.rel for f in src.list_dir("")[0]] == ["f"]
+    whole = open_backend(root)
+    assert whole.list_dir("") == ([], ["a"])  # nor is anything of ours left there
+    transfer(f"{root.uri}/a", f"{root.uri}/b", dst_options=there, **run)  # apart: no harm
+    assert whole.read("b/f", 0, None, None)[0] == b"only copy"
+    wipe(whole)
 
 
 @pytest.fixture

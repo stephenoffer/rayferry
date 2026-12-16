@@ -185,6 +185,9 @@ def split_uri(uri: str) -> tuple[str, str, str]:
 def redact(uri: str) -> str:
     """The address without what may be secret in it: a password, a web address's query, or a SAS
     token wherever it was put. For files and messages that other people may read."""
+    chain = re.split(r"::(?=[\w.+-]*://)", uri)  # as in zip://a.csv::https://host/b.zip
+    if len(chain) > 1:
+        return "::".join(map(redact, chain))
     scheme, sep, rest = uri.partition("://")
     if not sep:
         return uri

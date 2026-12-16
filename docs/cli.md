@@ -93,8 +93,8 @@ at the source finds nothing, and each name is looked up again just before it is 
 
 If your filters select no files at the source, nothing is deleted, because an empty source is more
 often a mistake than an instruction. If the source disappears partway, the deleting stops. `sync`
-refuses to start when the source is inside the destination: its own files would be deleted. It can't
-tell if one side is an S3 access point and the other its bucket, so it only warns: use one name for both.
+refuses to start when the source is inside the destination: its own files would be deleted. If the two
+may be [one bucket under two names](security.md#private-networks), it checks that first.
 
 To see which files would go, run with `--dry-run`. The first ten are in the summary under
 `first_removed`, and all of them are in `removed.parquet` in the [state

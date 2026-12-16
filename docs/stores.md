@@ -6,7 +6,7 @@
 | Amazon S3, and stores that speak its API | `s3://bucket/prefix` |
 | A public S3 bucket | `s3://anonymous@bucket/prefix` |
 | Google Cloud Storage | `gs://bucket/prefix` |
-| An S3 access point | `s3://arn:aws:s3:REGION:ACCOUNT:accesspoint/NAME/prefix`. [Don't name the same bucket both ways in one run.](security.md#private-networks) |
+| An S3 access point | `s3://arn:aws:s3:REGION:ACCOUNT:accesspoint/NAME/prefix`. [Use one name for a bucket in a run.](security.md#private-networks) |
 | Azure Blob Storage | `az://container/prefix`, `https://ACCOUNT.blob.core.windows.net/container/prefix` or `abfss://container@ACCOUNT.dfs.core.windows.net/prefix` |
 | Azure Government and Azure in China | The last two, with that cloud's host, such as `ACCOUNT.dfs.core.usgovcloudapi.net` |
 | Anything else fsspec opens | for example `sftp://host/path` |

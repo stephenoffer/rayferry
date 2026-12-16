@@ -207,9 +207,12 @@ class Dispatcher:
         return max(1.0, need / max(room, 1.0) * (1 + 1e-9))
 
     def _left(self) -> float:
-        """CPUs of --max-cpus, in the whole cluster, that no unit or listing holds."""
-        return (self.max_cpus or math.inf) - len(self.listing.running) - sum(
-            n.held for n in self.nodes.values())
+        """CPUs of --max-cpus, in the whole cluster, that no unit or listing holds. What still
+        runs on a node that gets no more work counts too."""
+        if not self.max_cpus:
+            return math.inf
+        return self.max_cpus - len(self.listing.running) - sum(
+            f.unit.num_cpus for f in self.flights.values())
 
     def _connects(self, threads: int) -> bool:
         """Whether --max-connections leaves room for this many more: a thread uses one."""

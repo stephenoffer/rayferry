@@ -9,7 +9,7 @@ import pytest
 from rayferry import _samples, probe
 from rayferry.cluster import Node
 from rayferry.meta import Classified, FileMeta, Kind
-from rayferry.probe import counted, readable
+from rayferry.probe import counted, one_bucket, readable
 from rayferry.scan import ScanConfig
 
 
@@ -116,6 +116,26 @@ def test_what_a_run_asks_about_a_file_is_tried_too() -> None:
     s.head = head
     with pytest.raises(PermissionError, match="GetObjectTagging"):
         readable(s, [FileMeta("a", 1)])
+
+
+@pytest.mark.parametrize(("holds", "said"), [
+    (["to/new"], "are one bucket"), (["new"], ""), ([], ""), (None, "may be one bucket")])
+def test_what_is_written_to_the_destination_shows_whether_it_is_the_source(
+        holds: list[str] | None, said: str) -> None:
+    """The run only warned that it could not tell, and then a sync deleted its own source."""
+    def head(self: Any, rel: str) -> FileMeta | None:
+        assert self.prefix == ""  # a key of the bucket, not one below the source's prefix
+        if holds is None:
+            raise PermissionError("403")
+        return FileMeta(rel, 1) if rel in holds else None
+
+    def classify(self: Any, exc: BaseException) -> Classified:
+        return Classified(Kind.PERMANENT)
+
+    src = cast(Any, type("Source", (), {"prefix": "to/a", "head": head, "classify": classify}))()
+    why = one_bucket(src, cast(Any, SimpleNamespace(prefix="to")), "new")
+    assert said in why and bool(why) is bool(said)
+    assert src.prefix == "to/a"  # backends are shared
 
 
 def test_samples_are_files_the_run_would_copy_from_all_over_the_page() -> None:

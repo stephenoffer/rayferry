@@ -26,11 +26,21 @@ def local_root(spec: Spec) -> str | None:
     return os.path.abspath(path if scheme == "" else "/" + "/".join(p for p in (netloc, path) if p))
 
 
+def _under(path: str, top: str) -> bool:
+    return not top or f"{path}/".startswith(f"{top}/")
+
+
 def may_be_one(a: Backend, b: Backend) -> bool:
-    """Whether these may be one S3 bucket without showing it: just one is an access point."""
-    ends = a.endpoint, b.endpoint
-    return all(e.startswith("s3://") for e in ends) and len(
-        {":accesspoint/" in e or e.endswith("-s3alias") for e in ends}) == 2
+    """Whether these may overlap without showing it. An S3 access point does not say which bucket
+    it leads to, and a server of one's own, or an Azure account, can have several host names."""
+    (kind, _, one), (other, _, two) = (x.endpoint.partition("://") for x in (a, b))
+    if one == two or kind != other or kind not in ("s3", "az") or not (
+            _under(a.prefix, b.prefix) or _under(b.prefix, a.prefix)):
+        return False
+    if any(":accesspoint/" in e or e.endswith("-s3alias") for e in (one, two)):
+        return True
+    (host, _, name), (host2, _, name2) = one.rpartition("/"), two.rpartition("/")
+    return name == name2 and (kind == "s3" or "." in host + host2)  # else two account names
 
 
 def within(child: Backend, parent: Backend) -> str | None:
@@ -40,8 +50,7 @@ def within(child: Backend, parent: Backend) -> str | None:
         if child.endpoint != parent.endpoint or (here is None) != (root is None):
             return None
         path, top = child.prefix, parent.prefix
-        inside = path == top or path.startswith(f"{top}/" if top else "")
-        return path[len(top):].lstrip("/") if inside else None
+        return path[len(top):].lstrip("/") if _under(path, top) else None
     # By identity, not spelling: links, bind mounts and case-insensitive disks give one
     # directory many names. Parts of the path that do not exist yet are stepped over.
     here, root, tail = os.path.realpath(here), os.path.realpath(root), []

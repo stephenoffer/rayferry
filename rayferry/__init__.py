@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
@@ -36,7 +37,12 @@ class Roots:
 
 def _roots(src: str, dst: str, src_kind: str) -> Roots:
     """Where to list and write, for a source directory or a single source file."""
+    from rayferry.backends.base import redact
+
     single = ""
+    if src_kind == "file" and "?" in src and re.search(r"(?i)(^|::)https?://", src):
+        raise ValueError(f"{redact(src)} came with a query. It may be secret, and it would be in "
+                         "the name of the copy. Download the file first, then copy it")
     if src_kind == "file":  # copy one file into dst, or onto dst if dst names the same file
         head, _, single = src.rpartition("/")
         src = head or "/"
@@ -141,9 +147,9 @@ def transfer(
     if profile:
         own["profile"] = open_backend(Spec(_normalize(profile)))
     skip, reserved = _overlaps(source, target, own, mirror)
-    if (mirror or move) and may_be_one(source, target):
-        log.warning("one side is an S3 access point. If it leads to the other side's bucket, stop: "
-                    "use one name for both, or files at the source may be deleted")
+    if dry_run and may_be_one(source, target):
+        log.warning("source and destination may be one bucket under two names. A real run checks "
+                    "that first, but a dry run writes nothing, so it cannot")
     if not dry_run:
         target.mkdir("")
     held, markers = None if dry_run else hold(where), cluster.Markers(write=not dry_run)

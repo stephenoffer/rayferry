@@ -13,6 +13,7 @@ import shutil
 import time
 import uuid
 from collections.abc import Iterable, Sequence
+from copy import copy
 from dataclasses import dataclass, field, replace
 
 import google_crc32c
@@ -20,9 +21,9 @@ import psutil
 import ray
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import Backend, MiB, redact
+from rayferry.backends.base import Backend, MiB, join, redact
 from rayferry.meta import FileMeta, Kind, Spec
-from rayferry.roots import local_root, sees
+from rayferry.roots import local_root, may_be_one, sees
 from rayferry.worker import patiently
 
 CGROUP = "/sys/fs/cgroup"
@@ -166,6 +167,20 @@ def readable(s: Backend, samples: Sequence[FileMeta]) -> None:
                     "If only some of it is closed to you, leave that out with --exclude") from exc
 
 
+def one_bucket(src: Backend, dst: Backend, name: str) -> str:
+    """What is wrong if the source's bucket holds the object just written to dst as `name`: they
+    overlap under two names, and a sync or move would delete its own source. "" if they do not."""
+    whole = copy(src)
+    whole.prefix = ""
+    try:
+        if patiently(whole, whole.head, join(dst.prefix, name)) is None:
+            return ""
+        why = "are one bucket under two names, and they overlap"
+    except Exception as exc:  # not a no
+        why = f"may be one bucket under two names ({type(exc).__name__}: {exc})"[:300]
+    return f"source and destination {why}. Use the same name for both"
+
+
 def folds_case(root: str | None) -> bool:
     """Whether the filesystem holding a directory, or that will hold it, ignores case: whether
     the nearest name that exists and has letters is also found with its case swapped."""
@@ -200,6 +215,7 @@ class NodeProbe:
                   name != "lo" and s.speed > 0]
         out.nic_bps = max(speeds, default=0) * 1e6 / 8
         probe = f".rayferry-probe-{uuid.uuid4().hex[:12]}"
+        s = None
         try:
             s = open_backend(src)
             kind = patiently(s, s.stat_root)
@@ -225,6 +241,8 @@ class NodeProbe:
             meta, crc = FileMeta(rel=probe, size=1), d.caps.always_crc
             patiently(d, d.write, probe, b"x", {}, meta, False,
                       google_crc32c.value(b"x") if crc else None)
+            if s is not None and may_be_one(s, d) and (why := one_bucket(s, d, probe)):
+                out.errors.append(why)
             upper = probe.upper().replace("PROBE", "Probe")
             out.case_insensitive = upper != probe and patiently(d, d.head, upper) is not None
             if d.caps.multipart:

@@ -189,6 +189,10 @@ def test_the_state_directory_is_its_owners(tmp_path: Path) -> None:
     ("s3://anonymous@bucket/a?b", "s3://anonymous@bucket/a?b"),
     ("abfss://c@a.dfs.core.windows.net/p", "abfss://c@a.dfs.core.windows.net/p"),
     ("/data/a:b@c", "/data/a:b@c"),
+    ("zip://::https://h/x.zip?X-Amz-Signature=s3cret", "zip://::https://h/x.zip"),
+    ("zip://a.csv::ftp://u:s3cret@h/x.zip", "zip://a.csv::ftp://u@h/x.zip"),
+    ("simplecache::https://h/x?sig=a::s3cret", "simplecache::https://h/x"),
+    ("s3://b/a::b?c", "s3://b/a::b?c"),
 ])
 def test_addresses_are_written_down_without_passwords(uri: str, shown: str) -> None:
     assert redact(uri) == shown

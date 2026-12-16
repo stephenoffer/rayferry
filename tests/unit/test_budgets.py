@@ -113,8 +113,24 @@ def test_listings_count_against_max_cpus(sim: Sim) -> None:
     for flight in sent:
         d._hold(flight, next(iter(flight.refs.values())), -1)
     sent.clear()
+    d.flights.clear()
     d._fill(2.0)
     assert not sent
+
+
+def test_units_on_a_node_that_left_still_count_against_max_cpus(
+        sim: Sim, monkeypatch: pytest.MonkeyPatch) -> None:
+    """They run on until they end, and the other nodes took their CPUs of --max-cpus as well."""
+    monkeypatch.setattr(cluster.ray, "kill", lambda _: None)
+    d, sent = sim(nodes=2, max_cpus=1)
+    d.plan.add(small(200_000))
+    d._share()
+    d._fill(1.0)
+    before = d._left()
+    assert sent and before < 1
+    for node in list(d.nodes.values()):
+        d._drop(node, "gone")
+    assert d._left() == before
 
 
 @pytest.mark.parametrize("max_cpus", [1, 3, 4])
@@ -160,7 +176,6 @@ def test_a_rounding_residue_does_not_stop_the_listing(sim: Sim, listings: None) 
         for flight in flights:
             d._hold(flight, node, sign)
     assert node.held == 0 and node.mem_held == 0
-    node.held = 1.1e-16  # as it can be while other units still run
     d.listing.todo = [Work()]
     d._list()
     assert len(d.listing.running) == 1
