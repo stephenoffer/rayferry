@@ -55,7 +55,10 @@ _RUN = {"NoSuchBucket", "InvalidAccessKeyId", "AccountProblem", "AllAccessDisabl
         "InvalidBucketName", "QuotaExceeded"}
 _NOT_FOUND = {"NoSuchKey", "NoSuchUpload", "NotFound", "404"}
 _PRECONDITION = {"PreconditionFailed", "InvalidPart", "InvalidPartOrder", "412"}
-_TRANSIENT = {"InternalError", "RequestTimeout", "ConditionalRequestConflict", "OperationAborted"}
+# "400" is a HEAD's: its answer has no body to say why, and S3 gives it to a request it timed
+# out as it does to one it will never accept.
+_TRANSIENT = {"InternalError", "RequestTimeout", "ConditionalRequestConflict", "OperationAborted",
+              "400"}
 
 _HEADERS = {  # our attr name -> boto3 parameter / response field
     "content_type": "ContentType",
