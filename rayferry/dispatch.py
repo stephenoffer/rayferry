@@ -268,7 +268,7 @@ class Dispatcher:
 
     def _fill(self, now: float) -> None:
         self.plan.open_uploads(max(8, 2 * len(self.nodes)))
-        idle = not self.listing.busy and not self.flights
+        idle = not self.listing.busy and not self._waiting()
         self.plan.flush_deletes(self.src.caps.delete_batch, idle)
         if not self.listing.busy and not self.claimed:
             self.claimed = True
@@ -517,14 +517,16 @@ class Dispatcher:
                     self._on_unit(ref)
         self.cancel()
 
-    def _over(self) -> bool:
-        """Whether nothing is left to wait for. Not for a unit whose twin has finished its
+    def _waiting(self) -> bool:
+        """Whether a unit is out that must be waited for. Not one whose twin has finished its
         work: one request can hang for a minute, and if it goes through it writes the same
         file whole. Except to a store with directories, such as a disk or SFTP, where files
         are written under a temporary name that killing it could leave behind."""
-        waiting = [f for f in self.flights.values() if not f.done or self.cfg.dst_dirs]
+        return any(not f.done or self.cfg.dst_dirs for f in self.flights.values())
+
+    def _over(self) -> bool:
         finished = not self.listing.busy and self.plan.empty()
-        return not waiting and not self.listing.running and bool(finished or self.stopping)
+        return not self._waiting() and not self.listing.running and bool(finished or self.stopping)
 
     def cancel(self) -> None:
         for ref in list(self.flights):

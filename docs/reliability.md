@@ -8,8 +8,8 @@ temporary file that is renamed at the end, and object stores get an upload that 
 end.
 
 Near the end of a copy, work that is running late is sent to a second node, and Rayferry finishes as
-soon as either is done. If S3 was copying the file itself, the late request can still complete a
-little after the command has ended. It writes the same content, so wait a minute before you change
+soon as either is done. If the store was copying the file itself, the late request can still complete
+a little after the command has ended. It writes the same content, so wait a minute before you change
 those files at the destination.
 
 With other values for `--overwrite` or `--verify`, or `move` instead of `copy`, the command starts a
