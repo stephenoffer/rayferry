@@ -105,7 +105,7 @@ class Progress:
         files_per_s = (p["files"] - self.files) / (now - self.last) if self.last else 0.0
         self.last, self.files = now, p["files"]
         print(f"[{p['t']:7.0f}s] {p['files']:,}/{p['files_planned']:,} files  "
-              f"{p['bytes'] / GB:,.1f}/{p['bytes_planned'] / GB:,.1f} GB  "
+              f"{(p['bytes'] + p['bytes_resumed']) / GB:,.1f}/{p['bytes_planned'] / GB:,.1f} GB  "
               f"{p['bytes_per_s'] / GB:.2f} GB/s  {files_per_s:,.0f} files/s  "
               f"same {p['same']:,}  failed {p['failed']:,}{eta(p, files_per_s)}",
               file=sys.stderr, flush=True)
@@ -114,8 +114,9 @@ class Progress:
 def eta(p: dict[str, Any], files_per_s: float) -> str:
     """Time left at the current rates: whichever of bytes and files will take longer, since
     a run of many small files can have its bytes done long before its files."""
-    left = [(p[f"{k}_planned"] - p[k]) / rate for k, rate in
-            (("bytes", p["bytes_per_s"]), ("files", files_per_s)) if rate > 0]
+    left = [(p[f"{k}_planned"] - done) / rate for k, done, rate in
+            (("bytes", p["bytes"] + p["bytes_resumed"], p["bytes_per_s"]),
+             ("files", p["files"], files_per_s)) if rate > 0]
     if not left or p["files"] >= p["files_planned"]:
         return ""
     seconds = max(left)

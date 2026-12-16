@@ -14,7 +14,6 @@ __version__ = "0.1.0"
 __all__ = ["TransferError", "transfer"]
 
 log = logging.getLogger("rayferry")
-PREFLIGHT_TIMEOUT = 120.0
 
 
 class TransferError(Exception):
@@ -173,20 +172,22 @@ def transfer(
                 pf.case_insensitive for _, _, pf in found.values()))
         disp = Dispatcher(source, target, route, cfg, state, model, verify == "checksum", move,
                           max_gbps * 1.25e8 if max_gbps else None, progress, max_cpus)
-        problems = disp.add_nodes(found)
-        for problem in problems:
-            log.warning("%s", problem)
-        if not disp.nodes:
-            raise TransferError("no node passed preflight: " + "; ".join(problems or ["none"]))
         if early:
             disp.listing.adopt(zip(work, early, strict=True))
         try:
+            problems = disp.add_nodes(found)
+            for problem in problems:
+                log.warning("%s", problem)
+            if not disp.nodes:
+                raise TransferError("no node passed preflight: " + "; ".join(
+                    problems or ["none answered"]))
             disp.run([] if early else work)
             if mirror and not disp.stopping:
                 sync.mirror(disp, max_delete)
         except KeyboardInterrupt:
-            disp.cancel()
             disp.stopping = "interrupted"
+        finally:
+            disp.close()
         summary = _finish(disp, state, model, target, profile, abort_incomplete, dry_run,
                           ray=mode, route=route.name)
     finally:
@@ -235,12 +236,10 @@ def _preflight(src: Any, dst: Any, write: bool) -> dict[str, Any]:
     probes = {i: cluster.start_probe(i) for i in nodes}
     refs = {i: p.preflight.remote(src, dst, write) for i, p in probes.items()}
     ready = set(ray.wait(list(refs.values()), num_returns=len(refs),
-                         timeout=PREFLIGHT_TIMEOUT)[0]) if refs else set()
-    for i, ref in refs.items():
-        if ref not in ready:
-            log.warning("node %s did not finish preflight in time", nodes[i].ip)
-            ray.kill(probes[i])
-    return {i: (nodes[i], probes[i], ray.get(r)) for i, r in refs.items() if r in ready}
+                         timeout=cluster.PREFLIGHT_TIMEOUT)[0]) if refs else set()
+    found = {i: cluster.checked(nodes[i], probes[i], r if r in ready else None)
+             for i, r in refs.items()}
+    return {i: (nodes[i], probes[i], pf) for i, pf in found.items() if pf is not None}
 
 
 def _finish(disp: Any, state: Any, model: Any, target: Any, profile: str | None,

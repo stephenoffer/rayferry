@@ -9,7 +9,7 @@ from typing import Any, cast
 import pytest
 from ray.exceptions import NodeDiedError, RayTaskError, TaskCancelledError, WorkerCrashedError
 
-from rayferry import cluster, dispatch
+from rayferry import _preflight, cluster, dispatch
 from rayferry.cluster import Node
 from rayferry.control import Resource, Signal
 from rayferry.dispatch import Dispatcher, Flight
@@ -227,3 +227,92 @@ def test_a_cancelled_unit_is_tried_again(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(dispatch.ray, "get", cancelled)
     d._on_unit("ref0")
     assert d.plan.failed == [(["op"], False)] and d.nodes["a"].alive
+
+
+class Nodes:
+    """Nodes whose preflight answers with a Preflight, fails with an error, or never comes."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, answers: dict[str, Any]) -> None:
+        self.answers, self.killed = answers, list[str]()
+        self.cancelled: list[Any] = []
+        info = {n: cluster.NodeInfo(n, 8, 1e10, f"ip-{n}") for n in answers}
+        monkeypatch.setattr(cluster, "alive_nodes", lambda: info)
+        monkeypatch.setattr(cluster, "start_probe", self.probe)
+        for name in ("get", "wait", "kill", "cancel"):
+            monkeypatch.setattr(dispatch.ray, name, getattr(self, name))
+
+    def probe(self, node: str) -> Any:
+        return SimpleNamespace(node=node, preflight=SimpleNamespace(remote=lambda *_: node))
+
+    def get(self, ref: str) -> Preflight:
+        if isinstance(self.answers[ref], Exception):
+            raise self.answers[ref]
+        return self.answers[ref]
+
+    def wait(self, refs: list[str], **_: Any) -> tuple[list[str], list[str]]:
+        ready = [r for r in refs if self.answers.get(r) is not None]
+        return ready, [r for r in refs if r not in ready]
+
+    def kill(self, probe: Any) -> None:
+        self.killed.append(probe.node)
+
+    def cancel(self, ref: Any, force: bool = False) -> None:
+        assert force
+        self.cancelled.append(ref)
+
+
+OK = Preflight(ok=True, cpu_limit=8, mem_limit=10**10)
+
+
+def test_one_node_that_fails_preflight_does_not_fail_the_run(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A node that died while it was checked raised its error in the driver."""
+    nodes = Nodes(monkeypatch, {"good": OK, "dead": NodeDiedError("gone"), "hung": None})
+    assert list(_preflight(None, None, True)) == ["good"]
+    assert nodes.killed == ["dead", "hung"]
+
+
+def test_a_node_that_joins_and_never_answers_is_given_up(monkeypatch: pytest.MonkeyPatch) -> None:
+    """It stayed "joining" for ever; one whose check failed was checked again every 5 s."""
+    nodes = Nodes(monkeypatch, {"good": OK, "dead": NodeDiedError("gone"), "hung": None})
+    d, _ = learner()
+    d.src = d.dst = SimpleNamespace(spec=None)
+    d.cfg, d.joining, d.rejected = SimpleNamespace(dry_run=False), {}, {}
+    clock = [1000.0]
+    monkeypatch.setattr(dispatch.time, "monotonic", lambda: clock[0])
+    d._discover()
+    assert list(d.nodes) == ["good"] and list(d.rejected) == ["dead"] and nodes.killed == ["dead"]
+    clock[0] += cluster.PREFLIGHT_TIMEOUT + 1
+    d._discover()
+    assert set(d.rejected) == {"dead", "hung"} and not d.joining
+    nodes.answers["hung"] = OK
+    clock[0] += dispatch.RECHECK + 1
+    d._discover()
+    assert set(d.nodes) == {"good", "hung"}
+
+
+def test_everything_stops_however_the_run_ends(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ctrl-C left listings running, and an error in the driver left everything running."""
+    nodes = Nodes(monkeypatch, {"a": OK, "b": OK})
+    d, _ = learner()
+    d.nodes = {n: SimpleNamespace(probe=nodes.probe(n)) for n in "ab"}
+    d.joining = {"j": (None, nodes.probe("c"), 0.0)}
+    d.flights, d.listing.running = {"unit": None}, {"scan": None}
+    d.close()
+    assert nodes.cancelled == ["unit", "scan"] and nodes.killed == ["a", "b", "c"]
+    d.close()
+    assert len(nodes.cancelled) == 2
+
+
+def test_a_unit_far_past_its_time_is_reported_once(monkeypatch: pytest.MonkeyPatch,
+                                                   caplog: pytest.LogCaptureFixture) -> None:
+    """A run whose last unit hung on a dead mount said nothing at all."""
+    d, _ = flying(monkeypatch)
+    flight = d.flights["ref0"]
+    flight.unit.ops = [SimpleNamespace(kind="file", file=SimpleNamespace(rel="stuck"))]
+    d._overdue(60.0)
+    assert not caplog.records
+    d._overdue(500.0)
+    d._overdue(501.0)
+    [record] = caplog.records
+    assert "stuck" in record.getMessage() and "500 s" in record.getMessage()

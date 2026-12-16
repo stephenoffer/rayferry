@@ -3,13 +3,15 @@
 import hashlib
 import os
 import random
+import time
 from pathlib import Path
 from typing import Any
 
 import pyarrow.parquet as pq
 import pytest
+import ray
 
-from rayferry import transfer
+from rayferry import TransferError, transfer
 from rayferry.backends.base import MiB
 from rayferry.model import Model
 
@@ -189,3 +191,23 @@ def test_max_gbps_limits_what_is_written(tmp_path: Path, to: str) -> None:
     assert summary["files"] == 4
     assert all((dst / f.name).read_bytes() == f.read_bytes() for f in src.iterdir())
     assert summary["seconds"] >= 4.0  # 40 MB at 10 MB/s
+
+
+@pytest.mark.parametrize("how", [KeyboardInterrupt, RuntimeError])
+def test_a_run_that_ends_early_leaves_nothing_running(tmp_path: Path,
+                                                      how: type[BaseException]) -> None:
+    """After an error in the driver, units went on writing for as long as they took."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "f").write_bytes(os.urandom(100_000_000))
+
+    def stop(p: dict[str, Any]) -> None:
+        if p["t"] >= 3:
+            raise how("stop")
+
+    with pytest.raises((TransferError, RuntimeError), match=r"interrupted|stop"):
+        transfer(str(tmp_path / "src"), str(tmp_path / "dst"), server_side="never",
+                 max_gbps=0.04, progress=stop, state_dir=str(tmp_path / "state"))  # 20 s long
+    deadline = time.monotonic() + 8
+    while ray.available_resources().get("CPU") != ray.cluster_resources()["CPU"]:
+        assert time.monotonic() < deadline
+        time.sleep(0.1)

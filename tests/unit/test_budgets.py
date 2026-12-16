@@ -258,3 +258,13 @@ def test_units_stay_within_the_memory_estimate(sim: Sim) -> None:
         d._fill(now)
     node = d.nodes["0"]
     assert len(sent) > 1 and node.mem_held <= min(node.ray_mem, node.res["mem"].cap)
+
+
+def test_a_run_that_is_stopping_starts_no_listing(sim: Sim, monkeypatch: pytest.MonkeyPatch
+                                                  ) -> None:
+    """With a full disk it went on listing millions of files before it said so."""
+    d, _ = sim()
+    d.stopping = "disk full"
+    monkeypatch.setattr(d.listing, "step", lambda *_: pytest.fail("listed"))
+    d.listing.running = {"scan": (None, Work())}
+    d.run([Work(dirs=("",))])

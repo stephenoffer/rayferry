@@ -67,6 +67,7 @@ TARGET = 5.0  # seconds per unit; shrinks to 0.5 s over the last 10% of the work
 OPS_PRIORS = {"s3": (2750.0, 1750.0), "gs": (2500.0, 500.0), "az": (10_000.0, 10_000.0)}
 NO_NODES_GRACE = 300.0
 RECHECK = 300.0  # a node that failed preflight is checked again after this long
+OVERDUE = 300.0  # seconds a unit runs before it may be reported as stuck
 # Benchmark baselines only: "adapt" fixes num_cpus at 1 and every estimate at its prior;
 # "pack" drains the queues in size order instead of mixing them.
 ABLATE = frozenset(filter(None, os.environ.get("RAYFERRY_ABLATE", "").split(",")))
@@ -81,6 +82,7 @@ class Flight:
     refs: dict[Any, cluster.Node] = field(default_factory=dict)
     done: bool = False
     twinned: bool = False
+    reported: bool = False  # as running far past its prediction
 
 
 class Dispatcher:
@@ -104,7 +106,7 @@ class Dispatcher:
         self.cut_at: dict[str, float] = {}  # endpoint estimate -> when it last went down
         self.blocked: set[str] = set()  # endpoint estimates that held work back this tick
         self.listing = Listing(src.spec, dst.spec, cfg, self.plan, self.ledger, self.lost)
-        self.joining: dict[Any, tuple[cluster.NodeInfo, Any]] = {}
+        self.joining: dict[Any, tuple[cluster.NodeInfo, Any, float]] = {}  # and since when
         self.rejected: dict[str, float] = {}  # node id -> when to check it again
         self.uid = self.rotation = 0
         self.started = time.monotonic()
@@ -339,6 +341,19 @@ class Dispatcher:
                 flight.twinned = True
                 self._launch(flight, min(spare, key=lambda n: n.held / n.limit))
 
+    def _overdue(self, now: float) -> None:
+        """Say, once, which units run far longer than they should: one may hang for ever, on a
+        mount that went away for example."""
+        for flight in self.flights.values():
+            took = now - flight.sent
+            if flight.reported or took < max(OVERDUE, 10 * flight.unit.predicted):
+                continue
+            flight.reported = True
+            rel = next((op.file.rel for op in flight.unit.ops if op.file), "")
+            log.warning("a unit of %d operations (%s...) on node %s has run for %.0f s, and was "
+                        "expected to take %.0f", len(flight.unit.ops), rel, ", ".join(
+                            n.id[:8] for n in flight.refs.values()), took, flight.unit.predicted)
+
     # -- results -----------------------------------------------------------------------------
 
     def _on_unit(self, ref: Any) -> None:
@@ -507,22 +522,24 @@ class Dispatcher:
         alive = cluster.alive_nodes()
         for node in self.nodes.values():
             node.alive &= node.id in alive  # Ray never brings a dead node back under its id
-        known = set(self.nodes) | {info.id for info, _ in self.joining.values()}
+        known = set(self.nodes) | {info.id for info, _, _ in self.joining.values()}
         now = time.monotonic()
         for node_id, info in alive.items():
             if node_id not in known and self.rejected.get(node_id, 0.0) <= now:
                 probe = cluster.start_probe(node_id)
                 ref = probe.preflight.remote(self.src.spec, self.dst.spec, not self.cfg.dry_run)
-                self.joining[ref] = (info, probe)
+                self.joining[ref] = (info, probe, now)
         ready = ray.wait(list(self.joining), num_returns=len(self.joining), timeout=0)[0] if (
             self.joining) else []
-        for ref in ready:
-            info, probe = self.joining.pop(ref)
-            try:
-                found = {info.id: (info, probe, ray.get(ref))}
-            except RayError:
+        for ref, (info, probe, since) in list(self.joining.items()):
+            if ref not in ready and now - since <= cluster.PREFLIGHT_TIMEOUT:
                 continue
-            for problem in self.add_nodes(found):
+            del self.joining[ref]
+            pf = cluster.checked(info, probe, ref if ref in ready else None)
+            if pf is None:
+                self.rejected[info.id] = now + RECHECK
+                continue
+            for problem in self.add_nodes({info.id: (info, probe, pf)}):
                 log.warning("%s", problem)
 
     # -- loop --------------------------------------------------------------------------------
@@ -536,13 +553,15 @@ class Dispatcher:
                 last_tick = now
                 self._tick(now)
                 self._speculate(now)
-            self.listing.step([n for n in self.nodes.values() if n.alive], self._left())
-            if not self.stopping and not self.cfg.dry_run:
-                self._fill(now)
+                self._overdue(now)
+            if not self.stopping:
+                self.listing.step([n for n in self.nodes.values() if n.alive], self._left())
+                if not self.cfg.dry_run:
+                    self._fill(now)
             if not self.nodes and not self.stopping:
                 self.stopping = "no usable nodes"
             finished = not self.listing.busy and self.plan.empty()
-            if not self.flights and not self.listing.running and (finished or self.stopping):
+            if not self.flights and (finished or self.stopping):
                 break
             refs = [*self.flights, *self.listing.running]
             if not refs:
@@ -557,9 +576,16 @@ class Dispatcher:
                 elif ref in self.flights:
                     self._on_unit(ref)
 
-    def cancel(self) -> None:
-        for ref in list(self.flights):
-            ray.cancel(ref, force=True)
+    def close(self) -> None:
+        """Stop whatever still runs on the cluster, however the run ended."""
+        for running in (self.flights, self.listing.running):
+            for ref in running:
+                ray.cancel(ref, force=True)
+            running.clear()
+        for probe in [*(n.probe for n in self.nodes.values()),
+                      *(probe for _, probe, _ in self.joining.values())]:
+            ray.kill(probe)
+        self.joining.clear()
 
     def summary(self, **extra: Any) -> dict[str, Any]:
         return self.ledger.summary(time.monotonic() - self.started, nodes=len(self.nodes),

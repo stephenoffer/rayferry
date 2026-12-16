@@ -75,6 +75,8 @@ class Plan:
             large.done = {int(n): (etag, crc) for n, (etag, crc) in old["done"].items()}
             large.redo = sorted((n for n in large.parts if n not in large.done), reverse=True)
             large.offset = max((e for _, e in large.parts.values()), default=0)
+            large.resumed = sum(e - s for n, (s, e) in large.parts.items() if n in large.done)
+            self.ledger.resumed_bytes += large.resumed
             self.queues.open[f.rel] = large
             self.queues.reheap(f.rel)
             self._after_part(large)
@@ -239,7 +241,9 @@ class Plan:
         if large.upload_id:
             self._abort(large.meta, large.upload_id)
         self._close(large)
-        self.ledger.moved(-sum(e - s for n, (s, e) in large.parts.items() if n in large.done))
+        self.ledger.resumed_bytes -= large.resumed
+        self.ledger.moved(large.resumed - sum(
+            e - s for n, (s, e) in large.parts.items() if n in large.done))
         if outcome:
             self.ledger.settled(large.meta, outcome, detail)
 

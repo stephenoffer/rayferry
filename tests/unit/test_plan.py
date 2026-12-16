@@ -196,6 +196,27 @@ def test_an_upload_that_does_not_fit_this_run_is_started_over(setup: Setup,
     assert [op.kind for op in plan.queues.meta] == [OpKind.ABORT] and plan.waiting
 
 
+def test_bytes_an_earlier_attempt_sent_are_counted_apart(setup: Setup) -> None:
+    """They were in no count: a resumed run's progress stopped short of its end, and dropping
+    the upload took them off what this run had copied."""
+    plan, ledger, state, _ = setup
+    state.upload_opened("big", "u1", 300 * MiB, "v1", (), crc=True)
+    for n in (1, 2):
+        state.part_started("big", n, (n - 1) * 100 * MiB, n * 100 * MiB)
+        state.part_done("big", n, f"e{n}", 7)
+    plan.add([FileMeta("big", 300 * MiB, version="v1")])
+    assert (ledger.done_bytes, ledger.resumed_bytes) == (0, 200 * MiB)
+    assert ledger.remaining_fraction() == pytest.approx(1 / 3, abs=0.01)
+    large = plan.queues.open["big"]
+    number, start, end = large.carve(100 * MiB, S3)
+    part = Op(OpKind.PART, large.meta, start, end, number, "u1")
+    plan.outcome(part, OpResult(0, Outcome.DONE, etag="e3", crc32c=7))
+    assert (ledger.done_bytes, ledger.resumed_bytes) == (100 * MiB, 200 * MiB)
+    assert ledger.summary(1.0)["bytes_resumed"] == 200 * MiB
+    plan._drop(large, "failed", "no")
+    assert (ledger.done_bytes, ledger.resumed_bytes) == (0, 0)
+
+
 def test_stale_upload_is_aborted(setup: Setup) -> None:
     plan, _, state, _ = setup
     state.upload_opened("big", "old", 999, "v0", ())

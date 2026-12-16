@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 import ray
+from ray.exceptions import RayError
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 import rayferry
@@ -63,6 +64,20 @@ def alive_nodes() -> dict[str, NodeInfo]:
 def start_probe(node_id: str) -> Any:
     return NodeProbe.options(
         scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False)).remote()
+
+
+def checked(info: NodeInfo, probe: Any, ref: Any) -> Preflight | None:
+    """What a node's preflight found. If it failed, or never came (ref is None), says so and
+    gives the node up."""
+    try:
+        if ref is not None:
+            return ray.get(ref)
+        why = f"did not finish preflight in {PREFLIGHT_TIMEOUT:.0f} s"
+    except RayError as exc:
+        why = f"failed preflight: {exc}"
+    log.warning("node %s %s", info.ip, why)
+    ray.kill(probe)
+    return None
 
 
 class Markers:

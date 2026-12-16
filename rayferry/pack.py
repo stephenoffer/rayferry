@@ -245,6 +245,7 @@ class Large:
     done: dict[int, tuple[str, int | None]] = field(default_factory=dict)
     redo: list[int] = field(default_factory=list)
     finalizing: bool = False
+    resumed: int = 0  # bytes in parts that an earlier attempt sent
 
     @property
     def remaining(self) -> int:

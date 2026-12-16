@@ -17,6 +17,7 @@ class Ledger:
         self.state = state
         self.planned_files = self.planned_bytes = 0
         self.done_files = self.done_bytes = 0
+        self.resumed_bytes = 0  # sent by earlier attempts, in uploads this one goes on with
         self.selected = 0  # files found that the filters select, copied or not
         self.counts: dict[str, int] = {"same": 0, "skipped": 0, "vanished": 0, "failed": 0,
                                        "special": 0, "listed": 0, "deleted": 0, "removed": 0}
@@ -67,7 +68,7 @@ class Ledger:
 
     def remaining_fraction(self) -> float:
         total = self.planned_bytes + OP_BYTES * self.planned_files
-        done = self.done_bytes + OP_BYTES * self.done_files
+        done = self.done_bytes + self.resumed_bytes + OP_BYTES * self.done_files
         return 1.0 if total <= 0 else max(0.0, 1.0 - done / total)
 
     def timeline(self, t: float, nodes: dict[str, Any], endpoints: dict[str, Any],
@@ -90,11 +91,12 @@ class Ledger:
         t0, b0 = self.rate_window[0]
         rate = (self.done_bytes - b0) / (t - t0) if t > t0 else 0.0
         return {"t": round(t, 1), "files": self.done_files, "files_planned": self.planned_files,
-                "bytes": self.done_bytes, "bytes_planned": self.planned_bytes,
-                "bytes_per_s": rate, **self.counts}
+                "bytes": self.done_bytes, "bytes_resumed": self.resumed_bytes,
+                "bytes_planned": self.planned_bytes, "bytes_per_s": rate, **self.counts}
 
     def summary(self, t: float, **extra: Any) -> dict[str, Any]:
         return {"seconds": round(t, 2), "files": self.done_files, "bytes": self.done_bytes,
+                "bytes_resumed": self.resumed_bytes,
                 "bytes_per_s": self.done_bytes / t if t > 0 else 0.0,
                 "files_planned": self.planned_files, "bytes_planned": self.planned_bytes,
                 **self.counts, **extra,
