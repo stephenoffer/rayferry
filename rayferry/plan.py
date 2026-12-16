@@ -169,7 +169,8 @@ class Plan:
         elif o in (Outcome.RETRY, Outcome.FATAL, Outcome.LOST):
             if self._again(f, r.detail, lost=o is Outcome.LOST):
                 (self.streams.appendleft(op) if op.kind is OpKind.STREAM
-                 else self.queues.push(op, front=True))
+                 # What a node lost goes last, or a few failing nodes would use up its tries.
+                 else self.queues.push(op, front=o is not Outcome.LOST))
         else:
             self.ledger.settled(f, o.value, r.detail)
 
@@ -301,8 +302,8 @@ class Plan:
             for f in op.spent:  # a rerun tries the others again, unless it copies them first
                 if f.rel not in kept or kept[f.rel].startswith(CHANGED):
                     self.state.settled(f.rel)
-        elif r.outcome in (Outcome.RETRY, Outcome.LOST) and (
-                self.delete_tries.get(first, 0) < MAX_TRIES):
+        elif r.outcome in (Outcome.RETRY, Outcome.LOST) and self.delete_tries.get(first, 0) < (
+                MAX_LOSSES if r.outcome is Outcome.LOST else MAX_TRIES):
             self.delete_tries[first] = self.delete_tries.get(first, 0) + 1
             self.queues.meta.append(op)
         else:

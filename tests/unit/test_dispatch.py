@@ -133,11 +133,18 @@ def test_a_node_whose_credentials_expired_gets_no_more_work(
     """Each of 200 files went through all of its retries first: 586 s and 5,780 requests."""
     d, node = learner()
     d.nodes, d.rejected, d.given_up, d.stopping, d.dropped = {"n": node}, {}, 0, "", ""
+    clock = SimpleNamespace(now=5000.0)
+    monkeypatch.setattr(dispatch.time, "monotonic", lambda: clock.now)
     monkeypatch.setattr(dispatch.ray, "kill", lambda probe: None)
-    judge(d, node, Outcome.LOST, Outcome.DONE)  # renewed in the middle of the unit
-    assert "n" in d.nodes
     judge(d, node, Outcome.LOST, Outcome.LOST)
-    assert d.nodes == {} and "n" in d.rejected  # checked again later, when they may be back
+    assert "n" in d.nodes  # what issues them may be away for a moment, and for every node
+    clock.now += dispatch.DENIED + 1
+    judge(d, node, Outcome.LOST, Outcome.DONE)  # they are back
+    judge(d, node, Outcome.LOST, Outcome.LOST)
+    assert "n" in d.nodes
+    clock.now += dispatch.DENIED + 1
+    judge(d, node, Outcome.LOST, Outcome.LOST)
+    assert d.nodes == {} and "n" in d.rejected  # checked again later
     assert "credentials" in d.dropped and "why0" in d.dropped
 
 

@@ -23,7 +23,8 @@ def open_backend(spec: Spec) -> Backend:
         from rayferry.backends.gcs import GCS
 
         return GCS(spec)
-    if scheme in ("az", "abfs", "abfss") or AZURE_HOST.fullmatch(netloc.lower()):
+    if scheme in ("az", "abfs", "abfss") or AZURE_HOST.fullmatch(
+            netloc.lower().partition("?")[0]):
         from rayferry.backends.azure import Azure
 
         return Azure(spec)

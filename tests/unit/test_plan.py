@@ -77,6 +77,30 @@ def test_losing_nodes_does_not_use_up_a_files_tries(setup: Setup) -> None:
     assert ledger.counts["failed"] == 1 and plan.empty()
 
 
+def test_what_a_node_without_credentials_gave_back_goes_last(setup: Setup) -> None:
+    """A node gets a minute for its credentials to come back. Handed the same file each time, it
+    would use up that file's tries in it."""
+    plan, _, _, _ = setup
+    plan.add([FileMeta("a", 10), FileMeta("b", 10)])
+    [a] = plan.queues.take(0, 1)
+    plan.outcome(a, OpResult(0, Outcome.LOST, "ExpiredToken"))
+    assert [op.file.rel for op in queued(plan) if op.file] == ["b", "a"]
+    [b] = plan.queues.take(0, 1)
+    plan.outcome(b, OpResult(0, Outcome.RETRY, "timeout"))
+    assert [op.file.rel for op in queued(plan) if op.file] == ["b", "a"]  # a retry goes first
+
+
+def test_deletes_outlast_a_short_loss_of_credentials(setup: Setup) -> None:
+    plan, ledger, _, _ = setup
+    op = Op(OpKind.DELETE, spent=(FileMeta("a", 10, version="v"),))
+    for _ in range(MAX_LOSSES):
+        plan.outcome(op, OpResult(0, Outcome.LOST, "ExpiredToken"))
+        assert plan.queues.meta.popleft() is op
+    plan.outcome(op, OpResult(0, Outcome.LOST, "ExpiredToken"))
+    assert not plan.queues.meta
+    assert [f["outcome"] for f in ledger.failures] == ["delete-failed"]
+
+
 def test_retries_then_gives_up(setup: Setup) -> None:
     plan, ledger, _, _ = setup
     plan.add([FileMeta("a", 10)])

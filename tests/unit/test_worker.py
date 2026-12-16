@@ -169,6 +169,71 @@ def test_a_read_that_crawls_is_given_up_and_writes_nothing(
     assert sorted(written) == ["a", "b"]
 
 
+def test_an_op_that_still_runs_is_never_reported_lost(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two reads given up one after the other on the same thread counted as two stuck threads of
+    two. The op on the other was copied again elsewhere while it went on writing here."""
+    monkeypatch.setattr(worker, "PATIENCE", 0.2)
+    monkeypatch.setattr(worker, "LOOK", 0.02)
+    back, over = threading.Event(), threading.Event()
+    waits = {"slow1": back, "slow2": over}
+
+    def read(rel: str, *_: Any) -> tuple[bytes, dict[str, str]]:
+        if rel in waits:
+            waits[rel].wait(30)
+        return b"12345", {}
+
+    src = SimpleNamespace(endpoint="s3://s", read=read,
+                          classify=lambda exc: Classified(Kind.TRANSIENT))
+    dst = SimpleNamespace(endpoint="s3://d",
+                          write=lambda rel, *_: over.wait(30) if rel == "long" else None)
+    unit = SimpleNamespace(verify=False, no_clobber=False, threads=2)
+    x = Ctx(cast(Any, unit), cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
+    threading.Timer(0.6, back.set).start()  # the first thread comes back, and takes slow2
+    threading.Timer(1.8, over.set).start()
+    ops = [Op(OpKind.FILE, FileMeta(name, 5, version="v")) for name in ("slow1", "long", "slow2")]
+    results = worker._results(ops, x, lambda i, op: worker._run_op(
+        i, op, x, TokenBucket(math.inf, 2), threading.Event()))
+    assert [r.outcome for r in results] == [Outcome.RETRY, Outcome.DONE, Outcome.RETRY]
+
+
+@pytest.mark.parametrize("there", [True, False])
+def test_a_copy_that_did_not_find_its_source_looks_for_it(there: bool) -> None:
+    """Azure says "not found" of a source it may not read, too. Such files counted as deleted
+    meanwhile, and a run that had copied nothing ended as complete."""
+    def copy(*_: Any) -> None:
+        raise FileNotFoundError("CannotVerifyCopySource")
+
+    f = FileMeta("f", 5, version="v")
+    src = SimpleNamespace(endpoint="az://s", head=lambda rel: f if there else None)
+    dst = SimpleNamespace(endpoint="az://d", copy=copy,
+                          classify=lambda exc: Classified(Kind.NOT_FOUND))
+    x = Ctx(cast(Any, SimpleNamespace(no_clobber=False)), cast(Any, src), cast(Any, dst), Meter(),
+            Pace(math.inf))
+    with pytest.raises(PhaseError) as err:
+        worker._copy(0, Op(OpKind.COPY, f), f, x)
+    assert err.value.classified.kind is (Kind.TRANSIENT if there else Kind.NOT_FOUND)
+
+
+def test_an_empty_object_keeps_its_attributes() -> None:
+    """S3 listings have none and an empty file was not read, so its content type was lost."""
+    reads, written = list[str](), dict[str, Any]()
+
+    def read(rel: str, *_: Any) -> tuple[bytes, dict[str, str]]:
+        reads.append(rel)
+        return b"", {"content_type": "text/csv"}
+
+    src = SimpleNamespace(endpoint="s3://s", network=True, read=read)
+    dst = SimpleNamespace(endpoint="s3://d", network=True,
+                          write=lambda rel, data, attrs, *_: written.update({rel: attrs}))
+    unit = cast(Any, SimpleNamespace(verify=False, no_clobber=False))
+    x = Ctx(unit, cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
+    listed = FileMeta("listed", 0, version="v", attrs=(("content_type", "a/b"),))
+    for f in (FileMeta("bare", 0, version="v"), listed):
+        worker._file(0, Op(OpKind.FILE, f), f, x)
+    assert reads == ["bare"]
+    assert written == {"bare": {"content_type": "text/csv"}, "listed": {"content_type": "a/b"}}
+
+
 def test_a_cancelled_unit_stops_between_its_ops(monkeypatch: pytest.MonkeyPatch) -> None:
     """Its other files would be copied behind the back of a run that had moved on."""
     started, let_go = threading.Event(), threading.Event()

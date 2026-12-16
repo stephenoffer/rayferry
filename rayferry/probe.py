@@ -155,6 +155,7 @@ def readable(s: Backend, samples: Sequence[FileMeta]) -> None:
     for i, f in enumerate(samples):
         try:
             patiently(s, s.read, f.rel, 0, 1, None)
+            patiently(s, s.head, f.rel)  # which also asks for tags, where they are wanted
             return
         except Exception as exc:
             if s.classify(exc).kind is Kind.NOT_FOUND:  # deleted since: that says nothing

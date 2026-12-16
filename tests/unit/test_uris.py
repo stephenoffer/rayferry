@@ -106,11 +106,22 @@ def test_each_azure_cloud_signs_in_at_its_own_host(cloud: str, login: str | None
     assert given[2] == {}
 
 
-def test_a_sas_token_in_the_address_is_refused_and_not_repeated() -> None:
+@pytest.mark.parametrize("uri", [
+    "https://acct.blob.core.windows.net/c/p?sv=1&sig=TOPSECRET",
+    "https://acct.blob.core.windows.net?sv=1&sig=TOPSECRET",
+    "abfss://c@acct.dfs.core.windows.net/p?sv=1&sig=TOPSECRET",
+    "abfss://c@acct.dfs.core.windows.net?sv=1&sig=TOPSECRET",
+    "az://c/p?sig=TOPSECRET&sv=1",
+])
+def test_a_sas_token_in_the_address_is_refused_and_not_repeated(uri: str) -> None:
     """It became part of every blob's name, and so of the logs and the state directory."""
     with pytest.raises(ValueError, match="sas_token_env") as err:
-        open_backend(Spec("https://acct.blob.core.windows.net/c/p?sv=1&sig=TOPSECRET"))
+        open_backend(Spec(uri))
     assert "TOPSECRET" not in str(err.value)
+
+
+def test_a_question_mark_alone_is_an_ordinary_name(key: tuple[str, str]) -> None:
+    assert Azure(Spec("az://c/what?", (key, ("account", "a")))).prefix == "what?"
 
 
 def test_a_connection_error_does_not_quote_the_sas_token(monkeypatch: pytest.MonkeyPatch) -> None:

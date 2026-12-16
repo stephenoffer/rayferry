@@ -14,6 +14,7 @@ from botocore.exceptions import (
     PartialCredentialsError,
 )
 from google.api_core import exceptions as gexc
+from google.auth import exceptions as auth_exc
 
 from rayferry.backends.azure import Azure
 from rayferry.backends.base import (
@@ -85,14 +86,18 @@ def test_s3_retry_after() -> None:
     (gexc.PreconditionFailed("x"), PRE, Scope.OP),
     (gexc.Forbidden("x"), P, Scope.OP),
     (gexc.InternalServerError("x"), T, Scope.OP),
+    # One object that is not public stopped a whole run without credentials.
+    (auth_exc.InvalidOperation("Anonymous credentials cannot be refreshed."), P, Scope.OP),
+    (auth_exc.DefaultCredentialsError("none"), P, Scope.RUN),
 ])
 def test_gcs(exc: BaseException, kind: Kind, scope: Scope) -> None:
     c = object.__new__(GCS).classify(exc)
     assert (c.kind, c.scope) == (kind, scope)
 
 
-def az_status(status: int, code: str = "") -> az.HttpResponseError:
-    exc = az.HttpResponseError(message="x")
+def az_status(status: int, code: str = "", kind: type[az.HttpResponseError] = (
+        az.HttpResponseError)) -> az.HttpResponseError:
+    exc = kind(message="x")
     exc.status_code = status
     cast(Any, exc).error_code = code
     return exc
@@ -101,6 +106,9 @@ def az_status(status: int, code: str = "") -> az.HttpResponseError:
 @pytest.mark.parametrize(("exc", "kind", "scope"), [
     (az.ResourceExistsError(message="x"), EX, Scope.OP),
     (az.ResourceNotFoundError(message="x"), NF, Scope.OP),
+    (az_status(404, "BlobNotFound", az.ResourceNotFoundError), NF, Scope.OP),
+    (az_status(403, "CannotVerifyCopySource", az.ResourceNotFoundError), P, Scope.OP),
+    (az_status(500, "CannotVerifyCopySource", az.ResourceNotFoundError), T, Scope.OP),
     (az.ResourceModifiedError(message="x"), PRE, Scope.OP),
     (az_status(503), TH, Scope.ENDPOINT),
     (az_status(500), T, Scope.OP),

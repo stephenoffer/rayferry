@@ -136,6 +136,7 @@ class Node:
     carried: dict[str, float] = field(default_factory=dict)  # bytes its units report, this tick
     recent: dict[str, deque[tuple[float, float]]] = field(default_factory=dict)  # per second, in
     # the last ten ticks, by the counters and by the units
+    denied: float = 0.0  # since when every unit has found its credentials not to work
     ops: float = 0.0
     errors: float = 0.0
     peak_unit: float = 0.0

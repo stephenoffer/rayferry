@@ -63,7 +63,7 @@ These work with `copy`, `move` and `sync`.
 | `--dry-run` | | List both sides and report counts and the first ten problems. Nothing is written, except that `sync` [lists what it would delete](#what-sync-deletes). |
 | `--max-cpus N` | all free CPUs | The most Ray CPUs to hold across the cluster, listing included. At least 1. |
 | `--max-gbps N` | no cap | The most bandwidth into the destination, in Gbit/s. Copies made inside an object store aren't limited: they don't use your network. |
-| `--max-connections N` | no cap | The most connections to copy with, across the cluster. Listing has a few of its own. |
+| `--max-connections N` | no cap | The most connections to copy with, across the cluster. Listing, and looking at files before deleting them, aren't counted: each such task has up to 16 more. |
 | `--max-delete N` | no cap | `sync` only. If more than N files would be deleted, delete none. |
 | `--state-dir PATH_OR_URI` | `~/.rayferry/<hash>` | Where the run keeps its [state](#state-directory). |
 | `--profile FILE` | | Load what an earlier run learned about speeds from FILE, and save the update there. |
@@ -128,7 +128,7 @@ is in a bucket, or in a shared folder without file locks, nothing stops it: give
 | `summary.json` | The last run's summary |
 | `failures.parquet` | Every path with a problem, and why: not copied (failed, vanished, kept changing, or not a regular file), or copied but not deleted as `move` or `sync` should. Only present when there is something to list. |
 | `removed.parquet` | Every path `sync` deleted at the destination. After a dry run, or when `--max-delete` stopped it, what it would have deleted. |
-| `copied-*.parquet` | With `--manifest`: every file copied, its size, version, CRC32C if one was computed, and the time. A resumed run adds its own. |
+| `copied-*.parquet` | With `--manifest`: every file copied, its size, version, CRC32C if one was computed, and the time. A resumed run adds its own. A run that is killed outright can leave out the last 5 minutes. |
 | `uploads.json` | Open multipart uploads and the parts that have arrived, for resume |
 | `pending.json` | Source files a move has still to delete, and uploads still to abort |
 | `profile.json` | Speeds learned so far, loaded at the next run |

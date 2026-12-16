@@ -81,6 +81,14 @@ def test_a_known_server_does(server: Server, tmp_path: Path) -> None:
     assert "hunter2" not in store.endpoint
 
 
+def test_a_chained_address_is_no_way_around_that(server: Server) -> None:
+    """fsspec would open the inner address itself, and trust whoever answers."""
+    with pytest.raises(ValueError, match="chained"):
+        Fsspec(Spec(f"simplecache::sftp://me@127.0.0.1:{server.port}/data", (
+            ("password_env", "SFTP_PW"),)))
+    assert server.passwords == []
+
+
 def test_any_server_will_do_only_if_asked(server: Server, tmp_path: Path) -> None:
     known = tmp_path / "known_hosts"
     known.write_text("")

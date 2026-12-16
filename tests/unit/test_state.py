@@ -3,7 +3,7 @@
 import stat
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pyarrow.parquet as pq
 import pytest
@@ -183,6 +183,8 @@ def test_the_state_directory_is_its_owners(tmp_path: Path) -> None:
 @pytest.mark.parametrize(("uri", "shown"), [
     ("sftp://me:s3cret@host:22/data", "sftp://me@host:22/data"),
     ("https://a.blob.core.windows.net/c/p?sv=1&sig=s3cret", "https://a.blob.core.windows.net/c/p"),
+    ("abfss://c@a.dfs.core.windows.net/p?sig=s3cret", "abfss://c@a.dfs.core.windows.net/p"),
+    ("https://a.blob.core.windows.net?sig=s3cret", "https://a.blob.core.windows.net"),
     ("s3://anonymous@bucket/a?b", "s3://anonymous@bucket/a?b"),
     ("abfss://c@a.dfs.core.windows.net/p", "abfss://c@a.dfs.core.windows.net/p"),
     ("/data/a:b@c", "/data/a:b@c"),
@@ -240,6 +242,38 @@ def test_the_list_of_copied_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     plain.finished(FileMeta("f", 1))
     plain.save()
     assert not list((tmp_path / "other").glob("copied-*"))
+
+
+def test_a_killed_run_has_listed_all_but_the_last_minutes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ledger, "COPIED_EVERY", -1.0)
+    book = Ledger(State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {}), manifest=True)
+    book.finished(FileMeta("f", 1))
+    assert len(list((tmp_path / "state").glob("copied-*.parquet"))) == 1  # before save()
+
+
+def test_errors_are_written_down_without_passwords() -> None:
+    """fsspec's "not found" for a web address is the whole address."""
+    book = scanned()
+    book.record("f", "failed", "FileNotFoundError: https://me:s3cret@host/f")
+    assert book.failures[0]["detail"] == "FileNotFoundError: https://me@host/f"
+    assert "s3cret" not in str(book.summary(1.0, stopped="sftp://me:s3cret@host is gone"))
+
+
+def test_a_dry_run_makes_a_private_state_directory_too(tmp_path: Path) -> None:
+    state = State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {}, readonly=True)
+    state.write_table("removed.parquet", [{"rel": "f"}], dry=True)
+    assert stat.S_IMODE((tmp_path / "state").stat().st_mode) == 0o700
+
+
+def test_state_in_a_store_that_checks_writes_has_checksums(tmp_path: Path) -> None:
+    """A bucket with Object Lock refuses a write without one."""
+    state, sent = State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {}), []
+    for wants in (True, False):
+        state.store = cast(Any, SimpleNamespace(
+            caps=SimpleNamespace(always_crc=wants), write=lambda *a: sent.append(a[-1])))
+        state._write("run.json", b"123456789")
+    assert sent == [0xE3069283, None]  # CRC32C's published check value
 
 
 def test_a_list_that_cannot_be_written_yet_is_kept(tmp_path: Path,

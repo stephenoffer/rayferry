@@ -307,8 +307,9 @@ class S3:
         data = resp["Body"].read()
         if end is not None and len(data) != end - start:
             raise SourceChanged(f"{rel}: expected {end - start} bytes, got {len(data)}")
-        whole = end is None  # a part's attributes come from head(), once
-        tags = self._tags(rel) if whole and self.tags and resp.get("TagCount") else {}
+        # Not only if it says that there are tags: without the permission it says nothing. The
+        # attributes of a file read in parts come from head().
+        tags = self._tags(rel) if self.tags and end is None else {}
         return data, _attrs_from(resp) | tags
 
     def _exists_error(self, exc: ClientError, rel: str, no_clobber: bool) -> BaseException:

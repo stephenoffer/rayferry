@@ -72,6 +72,8 @@ OVERDUE = 300.0  # seconds a unit runs before it may be reported as stuck
 # A run stops when this many ops have been tried to the last of their retries, over this many
 # seconds in which nothing worked: the rest would fare no better.
 GIVEN_UP, HOPELESS = 20, 300.0
+DENIED = 60.0  # seconds without working credentials before a node is given up: the service that
+# issues them may be away for a moment, and for every node at once
 # Benchmark baselines only: "adapt" fixes num_cpus at 1 and every estimate at its prior;
 # "pack" drains the queues in size order instead of mixing them.
 ABLATE = frozenset(filter(None, os.environ.get("RAYFERRY_ABLATE", "").split(",")))
@@ -421,13 +423,17 @@ class Dispatcher:
         ends = [r.outcome for r in result.results]
         if any(o is Outcome.DONE for o in ends):
             self.given_up = 0
+            node.denied = 0.0
             return
+        now = time.monotonic()
         if ends and all(o is Outcome.LOST for o in ends):
-            self._drop(node, f"has no valid credentials any more ({result.results[0].detail})")
+            node.denied = node.denied or now
+            if now - node.denied >= DENIED:
+                self._drop(node, f"has no valid credentials any more ({result.results[0].detail})")
         if not self.given_up:
-            self.failing = time.monotonic()
+            self.failing = now
         self.given_up += ends.count(Outcome.RETRY)
-        if self.given_up >= GIVEN_UP and time.monotonic() - self.failing > HOPELESS:
+        if self.given_up >= GIVEN_UP and now - self.failing > HOPELESS:
             self.stopping = self.stopping or (
                 f"nothing has worked for {HOPELESS / 60:.0f} minutes, lastly: "
                 f"{result.results[-1].detail}")

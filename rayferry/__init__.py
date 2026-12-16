@@ -208,7 +208,7 @@ def transfer(
         if held is not None:
             held.close()
     if disp.stopping:
-        error = TransferError(f"stopped: {disp.stopping}. Re-run the same command to resume. "
+        error = TransferError(f"stopped: {summary['stopped']}. Re-run the same command to resume. "
                               f"Summary: {json.dumps(summary)}")
         if leaving is None:
             raise error

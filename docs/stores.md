@@ -46,7 +46,7 @@ rayferry copy /mnt/data az://container/data \
 | `fips`, `dualstack` | `true` uses those AWS endpoints |
 | `requester_pays` | `true` accepts the charges on a requester-pays bucket |
 | `storage_class`, `acl` | Set on each object written |
-| `tags` | `true` at the source keeps object tags when files pass through the cluster, for one more request per tagged file. Copies made inside S3 keep them anyway, except for files over 1 GiB. |
+| `tags` | `true` at the source keeps object tags when files pass through the cluster, for one more request per file. Copies made inside S3 keep them anyway, except for files over 1 GiB. |
 | `sse`, `kms_key_id` | Server-side encryption, and the KMS key for it |
 | `bucket_key` | `true` uses an S3 Bucket Key, which saves KMS requests |
 | `sse_c_key_env` | Variable holding a customer-provided encryption key |
@@ -136,8 +136,12 @@ A `move` within one filesystem is a rename. Everything else streams through the 
 On AWS and Google Cloud Storage, every write carries a CRC32C that the store compares with what
 arrived. S3 Express buckets and other stores with S3's API get one if you ask.
 
-`--verify checksum` asks for the strictest check each destination has. It also compares what was
-read with the source's own CRC32C, where the source lists one.
+Wherever a CRC32C is computed, what was read is also compared with the source's own, if the source
+lists one. A file that doesn't match fails. Azure has none, so Rayferry keeps it in the metadata of
+the blobs it writes. If another program changes such a blob and keeps that metadata, the blob no
+longer matches.
+
+`--verify checksum` asks for the strictest check each destination has.
 
 | Destination | Check |
 |---|---|

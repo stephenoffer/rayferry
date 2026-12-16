@@ -74,13 +74,27 @@ OPTIONS = frozenset({
 })
 
 
+class _Adapter(HTTPAdapter):
+    """Checks servers against ca_bundle. Set on the session, requests would pass over it wherever
+    REQUESTS_CA_BUNDLE is set."""
+
+    def __init__(self, ca: str | None) -> None:
+        super().__init__(pool_connections=64, pool_maxsize=64, max_retries=0)
+        self.ca = ca
+
+    def send(self, request: Any, stream: bool = False, timeout: Any = None, verify: Any = True,
+             cert: Any = None, proxies: Any = None) -> requests.Response:
+        return super().send(request, stream, timeout, self.ca or verify, cert, proxies)
+
+
 class GCS:
     def __init__(self, spec: Spec) -> None:
         check_options(spec, OPTIONS)
         _, self.bucket_name, self.prefix = split_uri(spec.uri)
         self.spec = spec
-        emulator = os.environ.get("STORAGE_EMULATOR_HOST")
-        api, project = option(spec, "endpoint") or emulator, "rayferry"
+        emulator, project = os.environ.get("STORAGE_EMULATOR_HOST"), "rayferry"
+        # The last is the client library's own, which must not get past the check below.
+        api = option(spec, "endpoint") or emulator or os.environ.get("API_ENDPOINT_OVERRIDE")
         self.identity = option(spec, "impersonate")
         if flag(spec, "anonymous", bool(emulator)):
             creds: Any = AnonymousCredentials()
@@ -96,9 +110,7 @@ class GCS:
                     creds, self.identity, [SCOPE + "devstorage.full_control"])
         project = option(spec, "project") or project
         self.session = AuthorizedSession(creds)
-        self.session.verify = option(spec, "ca_bundle") or True
-        adapter = HTTPAdapter(pool_connections=64, pool_maxsize=64,
-                                                max_retries=0)
+        adapter = _Adapter(option(spec, "ca_bundle"))
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
         self.client = storage.Client(project=project, credentials=creds, _http=self.session,
@@ -353,6 +365,8 @@ class GCS:
             resp = exc.response
             headers = dict(resp.headers) if resp is not None and hasattr(resp, "headers") else None
             return http_class(int(exc.code or 500), retry_after(headers))
+        if isinstance(exc, auth_exc.InvalidOperation):  # anonymous, and this one is not public
+            return Classified(Kind.PERMANENT)
         if isinstance(exc, auth_exc.DefaultCredentialsError):
             return Classified(Kind.PERMANENT, Scope.RUN)
         if isinstance(exc, auth_exc.RefreshError):

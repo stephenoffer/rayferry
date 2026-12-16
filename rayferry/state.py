@@ -20,6 +20,7 @@ import time
 from collections.abc import Sequence
 from typing import IO, Any
 
+import google_crc32c
 import pyarrow as pa
 import pyarrow.parquet as pq
 
@@ -46,13 +47,21 @@ def default_dir(src: Spec, dst: Spec) -> str:
     return os.path.join(os.path.expanduser("~"), ".rayferry", key.hexdigest()[:16])
 
 
+def _private(where: Spec) -> str | None:
+    """Make a local state directory, for its owner only as it lists every file that could not be
+    copied. None if the state is in a store."""
+    root = local_root(where)
+    if root is not None:
+        os.makedirs(root, mode=0o700, exist_ok=True)
+    return root
+
+
 def hold(where: Spec) -> IO[str] | None:
     """Keep other runs out of a local state directory until the file returned is closed, or
     this process ends. None if the state is in a store: those have no locks."""
-    root = local_root(where)
+    root = _private(where)
     if root is None:
         return None
-    os.makedirs(root, mode=0o700, exist_ok=True)  # it lists every file that could not be copied
     lock = open(os.path.join(root, "lock"), "w")  # noqa: SIM115
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -130,7 +139,8 @@ class State:
     def _write(self, name: str, data: bytes, dry: bool = False) -> None:
         if self.readonly and not dry:
             return
-        self.store.write(name, data, {}, FileMeta(name, len(data), mode=0o600), False, None)
+        crc = google_crc32c.value(data) if self.store.caps.always_crc else None
+        self.store.write(name, data, {}, FileMeta(name, len(data), mode=0o600), False, crc)
 
     def write_json(self, name: str, data: Any) -> None:
         patiently(self.store, self._write, name, _json(data))
@@ -150,7 +160,7 @@ class State:
         table = pa.Table.from_pydict({k: [row.get(k) for row in rows] for k in keys})
         out = io.BytesIO()
         pq.write_table(table, out)
-        if self.readonly:
+        if self.readonly and _private(self.store.spec) is None:
             patiently(self.store, self.store.mkdir, "")
         patiently(self.store, self._write, name, out.getvalue(), dry)
 

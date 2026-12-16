@@ -9,11 +9,13 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import requests
 from botocore.awsrequest import AWSResponse
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
 from google.auth.credentials import AnonymousCredentials
 from google.cloud import storage
+from requests.adapters import HTTPAdapter
 
 from rayferry.backends import gcs, s3
 from rayferry.backends.base import Backend
@@ -51,7 +53,7 @@ def test_tags_are_read_with_a_file_and_written_with_it() -> None:
     src, dst = bucket("s", ("tags", "true")), bucket("d")
     with Stubber(src.client) as stub:
         stub.add_response("get_object", {
-            "Body": StreamingBody(io.BytesIO(b"12345"), 5), "TagCount": 1})
+            "Body": StreamingBody(io.BytesIO(b"12345"), 5)})  # no TagCount: we may not see it
         stub.add_response("get_object_tagging", {"TagSet": [{"Key": "a b", "Value": "c&d"}]})
         data, attrs = src.read("f", 0, None, None)
         stub.add_response("get_object", {  # a part of a file: its tags come once, with head()
@@ -132,7 +134,8 @@ def google(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
         return Ours(), "our-project"
 
     monkeypatch.setattr(gcs.google.auth, "default", default)
-    monkeypatch.delenv("STORAGE_EMULATOR_HOST", raising=False)
+    for name in ("STORAGE_EMULATOR_HOST", "API_ENDPOINT_OVERRIDE"):
+        monkeypatch.delenv(name, raising=False)
     return scopes
 
 
@@ -140,6 +143,32 @@ def test_a_private_gcs_endpoint_gets_our_credentials(google: list[Any]) -> None:
     """With any endpoint set, requests went out unsigned: a private address never worked."""
     store = GCS(Spec("gs://b", (("endpoint", "https://storage-mine.p.googleapis.com"),)))
     assert type(store.session.credentials).__name__ == "Ours" and len(google) == 1
+
+
+def test_a_library_setting_does_not_get_past_that(google: list[Any],
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("API_ENDPOINT_OVERRIDE", "http://store.test")
+    with pytest.raises(ValueError, match="not https"):
+        GCS(Spec("gs://b"))
+    assert google == []
+
+
+def test_gcs_servers_are_checked_against_the_bundle_that_was_named(
+        google: list[Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    """requests prefers REQUESTS_CA_BUNDLE to a session's own bundle."""
+    used: list[Any] = []
+
+    def send(self: Any, request: Any, stream: Any, timeout: Any, verify: Any, *_: Any) -> Any:
+        used.append(verify)
+        answer = requests.Response()
+        answer.status_code, answer.request, answer.url = 200, request, request.url
+        return answer
+
+    monkeypatch.setattr(HTTPAdapter, "send", send)
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", "/env.pem")
+    for options in ((("ca_bundle", "/mine.pem"),), ()):
+        GCS(Spec("gs://b", options)).session.get("https://store.test/")
+    assert used == ["/mine.pem", "/env.pem"]
 
 
 def test_credentials_never_cross_the_network_in_the_clear(
@@ -155,12 +184,10 @@ def test_credentials_never_cross_the_network_in_the_clear(
     assert google == []
 
 
-def test_gcs_can_act_as_another_account(google: list[Any], tmp_path: Path) -> None:
-    ca = tmp_path / "ca.pem"
-    store = GCS(Spec("gs://b", (("ca_bundle", str(ca)), ("impersonate", "x@y.iam"))))
+def test_gcs_can_act_as_another_account(google: list[Any]) -> None:
+    store = GCS(Spec("gs://b", (("impersonate", "x@y.iam"),)))
     assert store.session.credentials.service_account_email == "x@y.iam"
     assert google == [["https://www.googleapis.com/auth/cloud-platform"]]
-    assert store.session.verify == str(ca)
     assert not GCS(Spec("gs://b")).can_copy_from(store)
 
 

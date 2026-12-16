@@ -202,7 +202,9 @@ def _read(x: Ctx, f: FileMeta, start: int = 0, end: int | None = None,
 
 def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     tkey = f.type_key
-    data, attrs = (b"", {}) if f.size == 0 and f.version else _read(x, f)
+    # Nothing to read in an empty file, unless its attributes are still to come, as from S3.
+    bare = f.size == 0 and f.version and (f.attrs or not (x.src.network and x.dst.network))
+    data, attrs = (b"", {}) if bare else _read(x, f)
     crc = _crc(data, x.unit.verify)
     if crc is not None and f.crc32c is not None and f.version and crc != f.crc32c:
         raise PhaseError("r", x.src.endpoint, Classified(Kind.TRANSIENT),
@@ -222,8 +224,15 @@ def _part(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 
 def _copy(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     x.pace.pay(f.size)
-    x.meter.timed(x.dst, "c", f.type_key, f.size, x.dst.copy, x.src, f.rel, f,
-                  x.unit.no_clobber)
+    try:
+        x.meter.timed(x.dst, "c", f.type_key, f.size, x.dst.copy, x.src, f.rel, f,
+                      x.unit.no_clobber)
+    except PhaseError as err:
+        if err.classified.kind is Kind.NOT_FOUND and x.meter.timed(
+                x.src, "m", "", 0, x.src.head, f.rel) is not None:
+            raise PhaseError("c", x.dst.endpoint, Classified(Kind.TRANSIENT), FileNotFoundError(
+                f"the store did not find the source, which is there: {err}")) from err
+        raise
     return OpResult(i, Outcome.DONE)
 
 
@@ -348,7 +357,8 @@ def _run_op(i: int, op: Op, x: Ctx, bucket: TokenBucket, stop: threading.Event) 
 
 def _results(ops: Sequence[Op], x: Ctx, run: Callable[[int, Op], OpResult]) -> list[OpResult]:
     """Every op's result, from a pool of the unit's threads. A thread cannot be interrupted: one
-    whose read takes too long is left behind, and the others go on."""
+    whose read takes too long is left behind, and the others go on. Only ops that never started
+    are given back when none is left: one that still runs may yet write."""
     threads: dict[int, int] = {}  # by op
 
     def one(i: int, op: Op) -> OpResult:
@@ -359,7 +369,7 @@ def _results(ops: Sequence[Op], x: Ctx, run: Callable[[int, Op], OpResult]) -> l
     pool = ThreadPoolExecutor(x.unit.threads)
     futures: dict[Future[OpResult], int] = {
         pool.submit(one, i, op): i for i, op in enumerate(ops)}
-    stuck = 0
+    behind: list[Future[OpResult]] = []  # reads given up, whose threads may still come back
     try:
         while futures:
             for future in wait(futures, timeout=LOOK).done:
@@ -368,16 +378,17 @@ def _results(ops: Sequence[Op], x: Ctx, run: Callable[[int, Op], OpResult]) -> l
                 me = threads.get(i, 0)
                 if x.due.get(me, math.inf) < time.monotonic() and x.due.pop(me, None) is not None:
                     del futures[future]
-                    stuck += 1
+                    behind.append(future)
                     results[i] = OpResult(i, Outcome.RETRY, "gave up on a read that had taken "
                                           f"over {PATIENCE / 60:.0f} minutes, at under "
                                           f"{CRAWL:,} bytes/s")
-            if stuck == x.unit.threads:  # none is left to run the rest
-                for i in futures.values():
-                    results[i] = OpResult(i, Outcome.LOST, "every thread of its unit was stuck")
-                break
+            if sum(not f.done() for f in behind) >= x.unit.threads:
+                for future, i in list(futures.items()):
+                    if future.cancel():  # not if a thread came back just now and took it
+                        del futures[future]
+                        results[i] = OpResult(i, Outcome.LOST, "every thread of its unit was stuck")
     finally:  # cancelled, too, as the twin that comes second is: it stops between ops
-        pool.shutdown(wait=not stuck, cancel_futures=True)
+        pool.shutdown(wait=all(f.done() for f in behind), cancel_futures=True)
     return [results[i] for i in range(len(ops))]
 
 

@@ -14,7 +14,11 @@ Give each side no more than this.
 | Azure | Storage Blob Data Reader | Storage Blob Data Contributor |
 
 - `move` also deletes at the source: `s3:DeleteObject`, or the role for writing.
-- S3 tags need `s3:GetObjectTagging` at the source and `s3:PutObjectTagging` at the destination.
+- S3 tags need `s3:GetObjectTagging` at the source and `s3:PutObjectTagging` at the destination:
+  with `tags=true`, and for any object with tags that S3 copies itself.
+- `acl` needs `s3:PutObjectAcl`, and `role_arn` needs `sts:AssumeRole` on that role.
+- `impersonate` needs Service Account Token Creator on that account, and `user_project` needs
+  `serviceusage.services.use` in that project.
 - With your own KMS key, reading needs `kms:Decrypt`, and writing `kms:GenerateDataKey` and
   `kms:Decrypt`.
 - Every node writes and deletes one small object at the destination before it gets work, which is
@@ -64,7 +68,8 @@ ssh-keyscan -p 22 host >> ~/.ssh/known_hosts   # then compare the key with one y
 ```
 
 `known_hosts=FILE` names another file. `host_key_policy=auto_add` accepts any server it hasn't seen,
-which lets whoever answers at that address have the password and the files.
+which lets whoever answers at that address have the password and the files. A chained address, such
+as `simplecache::sftp://host/x`, is refused, because the server's key couldn't be checked.
 
 ## Private networks
 
@@ -79,6 +84,10 @@ NAT gateways, which charge by the gigabyte and limit connections.
 
 S3 copies a file itself only if both sides have the same `endpoint_url`.
 
+**Use one name for a bucket on both sides.** Rayferry can't tell that an access point and a bucket
+are the same place. Given both, it can't notice that the source is inside the destination, and `sync`
+or `move` could then delete files it was meant to keep.
+
 A cluster with no way out to the internet needs Rayferry and its libraries on the nodes beforehand:
 in the machine image, or from a package index of your own. Rayferry sends its own code to the workers
 through Ray.
@@ -91,8 +100,9 @@ firewall counts connections, set `--max-gbps` and `--max-connections`.
 ## Records
 
 `--manifest` writes a line for every file copied, with its size, version, CRC32C if one was computed
-and the time, to `copied-*.parquet` in the state directory. The store's own access logs say who read
-and wrote what.
+and the time, to `copied-*.parquet` in the state directory. It is saved every 5 minutes, and at the
+end. A run that is killed outright can leave out the files since, and rerunning doesn't add them. The
+store's own access logs say who read and wrote what.
 
 ## Retention and leftovers
 

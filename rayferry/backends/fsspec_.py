@@ -6,6 +6,7 @@ import contextlib
 import errno
 import os
 import posixpath
+import re
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime
@@ -130,6 +131,8 @@ class Fsspec:
             elif key not in _NOT_FORWARDED:
                 kwargs[key] = value
         self.spec = spec
+        if re.search(r"::(sftp|ssh)://", spec.uri.lower()):  # fsspec's own, which trusts anyone
+            raise ValueError("an SFTP server's key cannot be checked in a chained address")
         self.fs, root = (_sftp(spec.uri, kwargs) if scheme in ("sftp", "ssh")
                          else fsspec.core.url_to_fs(spec.uri, **kwargs))
         self.root = self.prefix = root.rstrip("/")

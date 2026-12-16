@@ -114,6 +114,9 @@ class Azure:
         check_options(spec, OPTIONS)
         scheme, netloc, path = split_uri(spec.uri)
         self.spec = spec
+        if redact(spec.uri) != spec.uri:  # it would be in every name, in logs and in the state
+            raise ValueError(f"{redact(spec.uri)} came with a query. Put a SAS token in an "
+                             "environment variable, and name that with sas_token_env")
         if scheme in ("abfs", "abfss"):  # container@account.dfs.core.windows.net/prefix
             container, _, host = netloc.partition("@")
             if not AZURE_HOST.fullmatch(host.lower()):
@@ -124,9 +127,6 @@ class Azure:
             host = option(spec, "account") or os.environ.get("AZURE_STORAGE_ACCOUNT", "")
             host += _PUBLIC
         else:  # https://account.blob.core.windows.net/container/prefix
-            if "?" in path:  # it would become part of every name, in logs and in the state
-                raise ValueError(f"{redact(spec.uri)} came with a query. Put a SAS token in an "
-                                 "environment variable, and name that with sas_token_env")
             container, _, prefix = path.partition("/")
             host = netloc
         account, _, rest = host.partition(".")
@@ -377,7 +377,8 @@ class Azure:
     def classify(self, exc: BaseException) -> Classified:
         if isinstance(exc, ResourceExistsError):
             return Classified(Kind.EXISTS)
-        if isinstance(exc, ResourceNotFoundError):
+        if isinstance(exc, ResourceNotFoundError) and (exc.status_code or 404) == 404:
+            # The SDK says this of any copy whose source Azure could not check, whatever the cause.
             if getattr(exc, "error_code", None) == "ContainerNotFound":
                 return Classified(Kind.PERMANENT, Scope.RUN)
             return Classified(Kind.NOT_FOUND)

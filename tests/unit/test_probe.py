@@ -90,8 +90,10 @@ def store(*denied: str, gone: str = "") -> Any:
             raise FileNotFoundError(rel)
         return b"x", {}
 
-    return cast(Any, SimpleNamespace(read=read, classify=lambda exc: Classified(
-        Kind.NOT_FOUND if isinstance(exc, FileNotFoundError) else Kind.PERMANENT)))
+    def classify(exc: BaseException) -> Classified:
+        return Classified(Kind.NOT_FOUND if isinstance(exc, FileNotFoundError) else Kind.PERMANENT)
+
+    return cast(Any, SimpleNamespace(read=read, head=lambda rel: None, classify=classify))
 
 
 def test_a_source_that_can_only_be_listed_fails_preflight() -> None:
@@ -102,6 +104,18 @@ def test_a_source_that_can_only_be_listed_fails_preflight() -> None:
     readable(store("a", "b"), files)  # some can be: the others are reported one by one
     readable(store("a", gone="b"), files)
     readable(store(), [])
+
+
+def test_what_a_run_asks_about_a_file_is_tried_too() -> None:
+    """With tags=true and no right to read tags, every file would fail by itself."""
+    s = store()
+
+    def head(rel: str) -> None:
+        raise PermissionError("GetObjectTagging")
+
+    s.head = head
+    with pytest.raises(PermissionError, match="GetObjectTagging"):
+        readable(s, [FileMeta("a", 1)])
 
 
 def test_samples_are_files_the_run_would_copy_from_all_over_the_page() -> None:

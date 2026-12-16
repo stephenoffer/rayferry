@@ -183,16 +183,21 @@ def split_uri(uri: str) -> tuple[str, str, str]:
 
 
 def redact(uri: str) -> str:
-    """The address without what may be secret in it: a password, or a web address's query. For
-    files and messages that other people may read."""
+    """The address without what may be secret in it: a password, a web address's query, or a SAS
+    token wherever it was put. For files and messages that other people may read."""
     scheme, sep, rest = uri.partition("://")
     if not sep:
         return uri
+    if scheme.lower() in ("http", "https") or re.search(r"\?.*\bsig=", rest):
+        rest = rest.partition("?")[0]
     netloc, slash, path = rest.partition("/")
     user, at, host = netloc.rpartition("@")
-    if scheme.lower() in ("http", "https"):
-        path = path.partition("?")[0]
     return f"{scheme}://{user.partition(':')[0]}{at}{host}{slash}{path}"
+
+
+def hush(text: str) -> str:
+    """An error's text without the passwords of the addresses it quotes."""
+    return re.sub(r"(://[^/\s:@]*):[^/\s@]+@", r"\1@", text)
 
 
 def join(prefix: str, rel: str) -> str:

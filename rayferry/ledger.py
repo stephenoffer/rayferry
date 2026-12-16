@@ -7,6 +7,7 @@ import time
 from collections import deque
 from typing import Any
 
+from rayferry.backends.base import hush
 from rayferry.meta import FileMeta
 from rayferry.scan import ScanInfo
 from rayferry.state import State
@@ -15,7 +16,8 @@ log = logging.getLogger("rayferry")
 OP_BYTES = 256 * 1024  # a file's fixed cost, in bytes, when weighing work left
 NO_DATA = {"symlink", "dir-symlink", "broken-symlink", "fifo", "socket", "device"}  # left out
 MAX_ROWS = 100_000  # of the timeline: past this, it keeps every other moment
-COPIED_ROWS = 50_000  # in each file of the list of what was copied
+COPIED_ROWS, COPIED_EVERY = 50_000, 300.0  # most files, and seconds, in each part of the list of
+# what was copied
 
 
 class Ledger:
@@ -23,6 +25,7 @@ class Ledger:
         self.state = state
         self.copied: list[dict[str, Any]] | None = [] if manifest else None  # not yet written
         self.copied_files, self.copied_due = 0, COPIED_ROWS
+        self.copied_at = time.monotonic()
         self.left_out = 0  # files that hold data and cannot be copied
         self.every = self.ticks = 1  # how many ticks apart the timeline's rows are
         self.planned_files = self.planned_bytes = 0
@@ -70,7 +73,9 @@ class Ledger:
         crc = f.crc32c if crc is None else crc
         self.copied.append({"rel": f.rel, "size": f.size, "version": f.version,
                             "crc32c": None if crc is None else f"{crc:08x}", "t": time.time()})
-        if len(self.copied) >= self.copied_due:
+        now = time.monotonic()
+        if len(self.copied) >= self.copied_due or now - self.copied_at > COPIED_EVERY:
+            self.copied_at = now
             try:
                 self._write_copied()
             except Exception as exc:  # as with the work in progress: the next write tries again
@@ -89,7 +94,7 @@ class Ledger:
         key = outcome if outcome in self.counts else "failed"
         self.counts[key] += 1
         if outcome != "skipped":
-            self.failures.append({"rel": rel, "outcome": outcome, "detail": detail[:1000]})
+            self.failures.append({"rel": rel, "outcome": outcome, "detail": hush(detail)[:1000]})
 
     def settled(self, f: FileMeta, outcome: str, detail: str = "") -> None:
         """A planned file that ended without being copied."""
@@ -134,7 +139,7 @@ class Ledger:
     def summary(self, t: float, stopped: str = "", **extra: Any) -> dict[str, Any]:
         status = "stopped" if stopped else (
             "partial" if self.counts["failed"] or self.left_out else "complete")
-        return {"status": status, "stopped": stopped, "seconds": round(t, 2),
+        return {"status": status, "stopped": hush(stopped), "seconds": round(t, 2),
                 "files": self.done_files, "bytes": self.done_bytes,
                 "bytes_resumed": self.resumed_bytes,
                 "bytes_per_s": self.done_bytes / t if t > 0 else 0.0,

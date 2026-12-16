@@ -324,8 +324,8 @@ def test_a_sync_knows_what_any_store_lacks(store: Backend) -> None:
 
 
 @every()
-def test_a_look_at_a_store_costs_one_request_and_finds_files(store: Backend) -> None:
-    """Preflight listed all of the top folder on every node: minutes, for one of a million."""
+def test_the_look_before_a_run_finds_files(store: Backend) -> None:
+    """Preflight reads one of these on every node."""
     assert store.peek() == []
     put(store, "a", b"x")
     if store.network:  # on a disk, that it can be listed is all anyone needs to know
