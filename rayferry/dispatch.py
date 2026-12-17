@@ -269,7 +269,7 @@ class Dispatcher:
     def _fill(self, now: float) -> None:
         # Copied inside the store, a node's unit takes up to COPY_THREADS parts: several files.
         self.plan.open_uploads(max(8, (8 if self.route.copy else 2) * len(self.nodes)))
-        idle = not self.listing.busy and not self.flights
+        idle = not self.listing.busy and not self._waiting()
         self.plan.flush_deletes(self.src.caps.delete_batch, idle)
         if not self.listing.busy and not self.claimed:
             self.claimed = True
@@ -292,7 +292,7 @@ class Dispatcher:
                 len(self.nodes) < 2 or self.route.rename):
             return
         for flight in {id(f): f for f in self.flights.values()}.values():
-            slow = now - flight.sent > 4 * flight.unit.predicted + 5
+            slow = now - flight.sent > 2 * flight.unit.predicted + 1
             if flight.done or flight.twinned or not slow or flight.unit.queue >= RANGE or (
                     flight.unit.no_clobber):
                 continue
@@ -502,8 +502,7 @@ class Dispatcher:
                 self._fill(now)
             if not self.nodes and not self.stopping:
                 self.stopping = "no usable nodes"
-            finished = not self.listing.busy and self.plan.empty()
-            if not self.flights and not self.listing.running and (finished or self.stopping):
+            if self._over():
                 break
             refs = [*self.flights, *self.listing.running]
             if not refs:
@@ -517,6 +516,18 @@ class Dispatcher:
                     self.stopping = self.listing.done(ref) or self.stopping
                 elif ref in self.flights:
                     self._on_unit(ref)
+        self.cancel()
+
+    def _waiting(self) -> bool:
+        """Whether a unit is out that must be waited for. Not one whose twin has finished its
+        work: one request can hang for a minute, and if it goes through it writes the same
+        file whole. Except to a store with directories, such as a disk or SFTP, where files
+        are written under a temporary name that killing it could leave behind."""
+        return any(not f.done or self.cfg.dst_dirs for f in self.flights.values())
+
+    def _over(self) -> bool:
+        finished = not self.listing.busy and self.plan.empty()
+        return not self._waiting() and not self.listing.running and bool(finished or self.stopping)
 
     def cancel(self) -> None:
         for ref in list(self.flights):

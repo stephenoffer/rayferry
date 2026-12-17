@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -12,11 +13,15 @@ from rayferry import cluster, dispatch
 from rayferry.cluster import Node
 from rayferry.control import Resource, Signal
 from rayferry.dispatch import Dispatcher, Flight
-from rayferry.meta import Stats
+from rayferry.ledger import Ledger
+from rayferry.meta import FileMeta, OpKind, Spec, Stats
 from rayferry.model import Model
 from rayferry.pack import alignment
+from rayferry.plan import Plan
 from rayferry.probe import Preflight
 from rayferry.roots import RootLost
+from rayferry.state import State
+from tests.unit.test_plan import ROUTE, Source
 
 EP = "file:///data|w|bytes"
 
@@ -116,6 +121,46 @@ def test_max_cpus_caps_each_nodes_share(monkeypatch: pytest.MonkeyPatch) -> None
     d.nodes = {n: Node(id=n, cpu=32, ray_mem=1e9, probe=None, res={}, limit=32) for n in "ab"}
     d._share()
     assert [n.limit for n in d.nodes.values()] == [8.0, 8.0]
+
+
+def test_a_copy_ends_without_waiting_for_a_unit_whose_twin_is_done() -> None:
+    """One copy request hung for 50 s. Its unit's twin had long finished the work, yet the run
+    waited for the request: 63 s for a copy that takes 18."""
+    d, _ = learner()
+    d.listing = SimpleNamespace(busy=False, running={})
+    d.plan, d.stopping = SimpleNamespace(empty=lambda: True), ""
+    stuck = Flight(cast(Any, None), cast(Any, None), 0.0)
+    d.flights = {"ref": stuck}
+    d.cfg = SimpleNamespace(dst_dirs=False)
+    assert not d._over()  # nobody has done its work yet
+    stuck.done = True
+    assert d._over()
+    d.cfg.dst_dirs = True  # killed there, it could leave its temporary file behind
+    assert not d._over()
+    d.flights = {}
+    assert d._over()
+
+
+def test_a_move_deletes_its_last_sources_past_a_beaten_unit(tmp_path: Path) -> None:
+    """The last deletes are sent once no work is out. A hung unit whose twin had finished
+    counted as work, so a move waited for it, and never sent them if it did not return."""
+    d, _ = learner()
+    state = State(Spec(str(tmp_path)), "s3://a", "s3://b", {})
+    d.plan = Plan(ROUTE, cast(Any, Source()), state, Ledger(state), move=True, verify=True)
+    d.plan.deletes = [FileMeta("a", 1, version="v1")]
+    d.listing, d.nodes = SimpleNamespace(busy=False, running={}), {}
+    d.src, d.claimed = SimpleNamespace(caps=SimpleNamespace(delete_batch=1000)), True
+    d.route = ROUTE
+    d.cfg, d.stopping = SimpleNamespace(dst_dirs=False), ""
+    late = Flight(cast(Any, None), cast(Any, None), 0.0)
+    d.flights = {"ref": late}
+    d._fill(0.0)
+    assert not d.plan.queues.meta  # its work is not done: it may still need a source
+    late.done = True
+    d._fill(0.0)
+    [delete] = d.plan.queues.meta
+    assert delete.kind is OpKind.DELETE and [f.rel for f in delete.spent] == ["a"]
+    assert not d._over()  # the delete itself is still to do
 
 
 def test_early_units_are_short() -> None:
