@@ -29,7 +29,7 @@ MIN_PART, MAX_PART = 8 * MiB, 512 * MiB
 MAX_THREADS = 32
 COPY_THREADS = 128  # an op that moves no bytes here only waits on the store's reply
 MAX_FILES = 5000
-MAX_META = 64
+MAX_META = 16  # one thread each: a slow request holds up no more than 15 others
 OVERHEAD = 64 * MiB  # a worker process before buffers
 _STREAMED = (OpKind.FILE, OpKind.PART, OpKind.STREAM)
 _SERVER = (OpKind.COPY, OpKind.COPY_PART, OpKind.RENAME)
@@ -317,7 +317,7 @@ def take_files(queues: Queues, cand: Candidate, route: Route, model: Model,
 
 def meta_candidate(queues: Queues, route: Route, model: Model) -> Candidate:
     ops = list(islice(queues.meta, MAX_META))
-    cand = candidate(META, cost_of(ops, route, model), 16, route, model)
+    cand = candidate(META, cost_of(ops, route, model), MAX_META, route, model)
     cand.ops = ops
     return cand
 

@@ -100,6 +100,22 @@ def test_a_full_node_marks_the_estimate_that_set_the_refused_units_share() -> No
     assert node.blocked == {"rx"}
 
 
+def test_requests_served_are_counted_where_they_are_timed() -> None:
+    """A copy inside the store asks both ends, but only the destination's request is timed:
+    counted at the source, nothing would ever be served there."""
+    d, _ = learner()
+    d.ep_sig = {("s3://src", "r"): Signal(), ("s3://dst", "w"): Signal()}
+    for _ in range(40):
+        d.ep_sig[("s3://dst", "w")].add(1.0, 1.0, 100)
+        for sig in d.ep_sig.values():
+            sig.tick()
+    d.route = SimpleNamespace(dst_ep="s3://dst", copy=False)
+    assert d._served("s3://dst", "w") == pytest.approx(100, rel=0.01)
+    assert d._served("s3://src", "r") == 0.0
+    d.route.copy = True
+    assert d._served("s3://src", "r") == pytest.approx(100, rel=0.01)
+
+
 def test_a_lost_node_gets_no_more_work_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Waiting for the next look at the cluster, up to 5 s, sent it every unit in the queue."""
     d, node = learner()

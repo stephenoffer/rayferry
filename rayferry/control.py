@@ -86,13 +86,15 @@ class Resource:
         """One control step from this second's admitted demand and its congestion signal.
 
         `admitted` is what the dispatcher let run against this estimate; `measured`, where a
-        counter exists, is what the hardware actually did. An estimate is binding when it is
-        85% used or `blocked`, the reason a waiting unit was not sent: units are coarse, and
-        CPU shares rounded up the ladder fill a node at ~80% of its estimates. Grow a binding
-        estimate while the hardware keeps up with what was admitted (85% of it, judged on the
-        latest second or the ~5 s mean, as counters are bursty) and nothing is congested:
-        x1.25 in slow start, then +5%. Once the hardware saturates it falls behind, and the
-        estimate stays within ~1.2x of what it delivers.
+        counter exists, is what the hardware actually did, or the requests a store finished: a
+        store's answers lag by as long as its requests take, and growing meanwhile overshoots.
+
+        An estimate is binding when it is 85% used or `blocked`, the reason a waiting unit was not
+        sent: units are coarse, and CPU shares rounded up the ladder fill a node at ~80% of its
+        estimates. Grow a binding estimate while the hardware keeps up with what was admitted (85%
+        of it, judged on the latest second or the ~5 s mean, as counters are bursty) and nothing
+        is congested: x1.25 in slow start, then +5%. Once the hardware saturates it falls behind,
+        and the estimate stays within ~1.2x of what it delivers.
 
         Decrease only an estimate that is binding, with `units` (at least two) running
         against it, at most once per COOLDOWN ticks: x0.85 when congested, or down to the
