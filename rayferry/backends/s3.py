@@ -33,6 +33,7 @@ from botocore.exceptions import ConnectionError as BotoConnectionError
 
 from rayferry.backends.base import (
     CHANGED,
+    POOL,
     Attrs,
     Caps,
     GiB,
@@ -177,7 +178,7 @@ class S3:
             core.register_component("credential_provider", CredentialResolver(
                 [_Role(core, role, option(spec, "external_id"))]))
         config = Config(
-            max_pool_connections=int(option(spec, "max_pool", "128") or 128),
+            max_pool_connections=int(option(spec, "max_pool") or POOL),
             retries={"max_attempts": 1, "mode": "standard"},  # rayferry owns retries
             connect_timeout=10,
             read_timeout=float(option(spec, "read_timeout", "120") or 120),

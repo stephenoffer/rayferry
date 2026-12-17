@@ -19,6 +19,7 @@ from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec
 
 Attrs = Mapping[str, str]
 MiB = 1 << 20
+POOL = 512  # connections a worker process keeps open: one for each thread a unit can have
 GiB = 1 << 30
 TiB = 1 << 40
 

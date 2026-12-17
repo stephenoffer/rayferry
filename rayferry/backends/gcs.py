@@ -20,6 +20,7 @@ from google.cloud import storage
 from requests.adapters import HTTPAdapter
 
 from rayferry.backends.base import (
+    POOL,
     Attrs,
     Caps,
     ChecksumMismatch,
@@ -79,7 +80,7 @@ class _Adapter(HTTPAdapter):
     REQUESTS_CA_BUNDLE is set."""
 
     def __init__(self, ca: str | None) -> None:
-        super().__init__(pool_connections=64, pool_maxsize=64, max_retries=0)
+        super().__init__(pool_connections=64, pool_maxsize=POOL, max_retries=0)
         self.ca = ca
 
     def send(self, request: Any, stream: bool = False, timeout: Any = None, verify: Any = True,

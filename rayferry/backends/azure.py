@@ -37,6 +37,7 @@ from requests.adapters import HTTPAdapter
 
 from rayferry.backends.base import (
     AZURE_HOST,
+    POOL,
     Attrs,
     Caps,
     MiB,
@@ -146,7 +147,7 @@ class Azure:
             f"https://{account}.{rest.replace('dfs.', 'blob.', 1)}")
         account_url = account_url.rstrip("/")
         session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=64, pool_maxsize=64,
+        adapter = HTTPAdapter(pool_connections=64, pool_maxsize=POOL,
                                                 max_retries=0)
         session.mount("https://", adapter)
         session.mount("http://", adapter)

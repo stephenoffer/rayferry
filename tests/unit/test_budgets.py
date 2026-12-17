@@ -102,6 +102,23 @@ def test_max_connections_holds_for_the_whole_cluster(sim: Sim, most: int) -> Non
     assert 0.6 * most < threads <= most
 
 
+@pytest.mark.parametrize(("nodes", "most"), [(1, 512), (2, 273), (8, 128)])
+def test_few_machines_ask_a_store_for_as_much_as_many_do(sim: Sim, nodes: int, most: int) -> None:
+    """A node runs a unit per CPU. At 128 copies each, one machine asked S3 for a fifth of what
+    it allows and took five times as long as eight, its CPUs idle."""
+    d, sent = sim(nodes=nodes, copy=True)
+    d.plan.add(small(100_000, 200 * MiB))
+    d._share()
+    for now in range(1, 4):
+        d._fill(now)
+    assert max(f.unit.threads for f in sent) == most
+    rate = sum(f.cand.demand["s3://b|w|ops"] for f in sent)
+    assert rate > 0.8 * d.ep_res["s3://b|w|ops"].cap
+    assert all(n.running <= 32 for n in d.nodes.values())  # each is a process
+    d.nodes.clear()  # all lost: the run ends with a message, not a division by zero
+    d._fill(4.0)
+
+
 def test_a_node_without_room_is_not_asked_again_for_each_unit(
         sim: Sim, monkeypatch: pytest.MonkeyPatch) -> None:
     d, sent = sim(nodes=3)
@@ -378,7 +395,7 @@ def test_copies_inside_a_store_are_not_paced(sim: Sim) -> None:
 
 # Peak memory of one unit in a fresh worker on Linux and macOS: MiB a thread, threads, MiB used.
 MEASURED = [(0.01, 16, 149), (8, 1, 169), (8, 4, 219), (8, 16, 475), (64, 1, 327), (64, 4, 853),
-            (64, 16, 1894)]
+            (64, 16, 1894), (0, 1, 176), (0, 128, 338)]  # 0: copies inside S3
 
 
 @pytest.mark.parametrize(("size", "threads", "peak"), MEASURED)
