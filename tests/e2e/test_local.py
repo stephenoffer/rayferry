@@ -145,7 +145,7 @@ def test_destination_inside_source_is_left_out(tmp_path: Path) -> None:
 
 
 def test_filters_from_the_command_line(source: Path, tmp_path: Path,
-                                       capsys: pytest.CaptureFixture[str]) -> None:
+                                       capfd: pytest.CaptureFixture[str]) -> None:
     """--files-from, --min-size and --max-size through the CLI, as a user would type them. What
     the list names and the source has no file at is said, in a dry run too."""
     from rayferry.cli import main
@@ -157,7 +157,7 @@ def test_filters_from_the_command_line(source: Path, tmp_path: Path,
         assert main(["copy", str(source), str(dst), "--files-from", str(listing), "--min-size",
                      "2", "--max-size", "30M", "--state-dir", str(tmp_path / "state"), "-q",
                      *dry]) == 0
-        summary = json.loads(capsys.readouterr().out)
+        summary = json.loads(capfd.readouterr().out)
         assert summary["status"] == "complete" and summary["vanished"] == 2
         assert summary["first_problems"] == ["vanished: many: not found in the source",
                                              "vanished: no/where: not found in the source"]
