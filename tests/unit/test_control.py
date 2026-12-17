@@ -55,6 +55,21 @@ def test_throttled_endpoint_stays_near_its_limit() -> None:
     assert max(caps[60:]) <= 1.3 * 500
 
 
+def test_an_estimate_waits_for_the_store_to_answer_before_it_grows() -> None:
+    """Parts of 17 GB files took ten seconds to copy. Asked for 25% more each second until
+    then, S3 went from 3,500 requests a second to 13,000 and throttled the whole cluster."""
+    res, sig, sent = Resource(3500.0), Signal(), deque([0.0] * 10, maxlen=10)
+    for t in range(40):
+        served = sent[0]
+        sent.append(min(res.cap, 5000.0))
+        sig.add(100, 100, 100)  # other, quick requests: the signal is ready from the start
+        sig.tick()
+        res.tick(res.cap, sig, measured=served)
+        if t < 9:
+            assert res.cap == 3500.0
+    assert 5000.0 <= res.cap <= 1.5 * 5000  # then it finds the limit
+
+
 def test_late_throttle_reports_cut_once() -> None:
     """Units report throttles when they finish, up to a unit's run after the load that drew
     them: those reports were already answered by the last cut and must not compound it."""
