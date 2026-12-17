@@ -186,8 +186,8 @@ class Dispatcher:
     def _most_threads(self) -> int:
         """Threads one unit may have. A node runs no more units than it has CPUs, and a copy
         inside a store only waits for a reply: the fewer CPUs there are, the more requests each
-        unit must have out for the store to be given all it takes. One machine ran 32 units of
-        128, used 3 of its 32 CPUs and asked S3 for a fifth of what it allows."""
+        unit must have out to keep the store busy. One machine ran 32 units of 128, used 3 of its
+        32 CPUs and asked S3 for a fifth of what it allows."""
         most, ops = COPY_THREADS, self.ep_res.get(f"{self.route.dst_ep}|w|ops")
         if self.route.copy and ops and math.isfinite(ops.cap):  # a disk has no such limit
             cpus = sum(n.cpu for n in self.nodes.values()) or 1.0  # all nodes may be lost
