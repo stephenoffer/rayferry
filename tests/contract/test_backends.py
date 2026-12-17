@@ -40,13 +40,11 @@ CAPS = {
     "azure": {"conditional", "versions", "deletes", "multipart", "copy"},
     "sftp": {"versions", "deletes"},
 }
+EMULATED: dict[str, set[str]] = {}  # what a store can do, and the local server for it cannot
 if os.environ.get("STORAGE_EMULATOR_HOST"):  # fake-gcs-server has no XML multipart API and
     # ignores generation preconditions on reads and deletes
-    CAPS["gcs"] -= {"multipart", "versions", "deletes"}
-
-
-def stores_with(capability: str) -> list[str]:
-    return [name for name in CONFIGURED if capability in CAPS[name]]
+    EMULATED["gcs"] = {"multipart", "versions", "deletes"}
+    CAPS["gcs"] -= EMULATED["gcs"]
 
 
 def spec_for(name: str, tmp_path: Path, suffix: str) -> Spec:
@@ -105,8 +103,18 @@ def replaced(b: Backend, below: str) -> Backend:
 
 
 def every(capability: str = "") -> pytest.MarkDecorator:
-    names = stores_with(capability) if capability else CONFIGURED
-    return pytest.mark.parametrize("store", names, indirect=True)
+    """Run on every store with that capability. The rest are skipped by name, so a report shows
+    what was not tested, and whether only a local server stands in the way."""
+    def why_not(name: str) -> str:
+        if name not in CONFIGURED:
+            return f"{name}: not configured"
+        if capability in EMULATED.get(name, ()):
+            return f"{name}: its local server has no {capability}, test it on the real store"
+        return f"{name}: has no {capability}" if capability and capability not in CAPS[name] else ""
+
+    return pytest.mark.parametrize("store", [
+        pytest.param(name, marks=pytest.mark.skip(reason=why)) if (why := why_not(name)) else name
+        for name in CAPS], indirect=True)
 
 
 def put(b: Backend, rel: str, data: bytes, **attrs: str) -> FileMeta:
