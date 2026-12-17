@@ -1,22 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 0 804 224" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" role="img">
-<title>A million small files and 37 huge ones, none left behind</title>
+<title>A million files between S3 buckets in 268 seconds on one machine</title>
 <defs>
 <pattern id="partFF5C1A" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="3" height="6" fill="#FF5C1A"/></pattern>
 <pattern id="part8A93A3" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="3" height="6" fill="#8A93A3"/></pattern>
 </defs>
-<text x="0" y="22" font-size="19" font-weight="600" fill="#1B1F2A">A million small files and 37 huge ones, none left behind</text>
-<text x="0" y="46" font-size="14" fill="#5B6473">1,052,042 files, 1.2 TB. The same eight machines. Striped: the copy was not complete.</text>
-<text x="316" y="87" font-size="14" text-anchor="end" fill="#1B1F2A" font-weight="600">Rayferry, told to stream</text>
-<text x="316" y="104" font-size="12" text-anchor="end" fill="#5B6473">every byte through the machines</text>
-<path fill="#FF5C1A" d="M330 81h214.4a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-214.4z"/>
-<text x="556.4" y="95" font-size="14" fill="#1B1F2A" font-weight="600">304 s</text>
-<text x="316" y="133" font-size="14" text-anchor="end" fill="#1B1F2A" font-weight="600">Rayferry</text>
-<text x="316" y="150" font-size="12" text-anchor="end" fill="#5B6473">copies inside S3, its default</text>
-<path fill="#FF5C1A" d="M330 127h301.4a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-301.4z"/>
-<text x="643.4" y="141" font-size="14" fill="#1B1F2A" font-weight="600">425 s</text>
-<text x="316" y="179" font-size="14" text-anchor="end" fill="#1B1F2A" font-weight="400">s5cmd 2.3.0</text>
-<text x="316" y="196" font-size="12" text-anchor="end" fill="#5B6473">inside S3, files split up by hand; missed 588 GB</text>
-<path fill="url(#part8A93A3)" d="M330 173h402.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-402.0z"/>
-<text x="744.0" y="187" font-size="14" fill="#1B1F2A" font-weight="400">565 s</text>
+<text x="0" y="22" font-size="19" font-weight="600" fill="#1B1F2A">A million files between S3 buckets in 268 seconds on one machine</text>
+<text x="0" y="46" font-size="14" fill="#5B6473">1,052,042 files from under 64 KB to 50 GB, 1.2 TB in all. Each tool on the same m6i.8xlarge. Shorter is better.</text>
+<text x="316" y="87" font-size="14" text-anchor="end" fill="#1B1F2A" font-weight="600">Rayferry</text>
+<text x="316" y="104" font-size="12" text-anchor="end" fill="#5B6473">its defaults</text>
+<path fill="#FF5C1A" d="M330 81h241.6a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-241.6z"/>
+<text x="583.6" y="95" font-size="14" fill="#1B1F2A" font-weight="600">268 s</text>
+<text x="316" y="133" font-size="14" text-anchor="end" fill="#1B1F2A" font-weight="400">s5cmd 2.3.0</text>
+<text x="316" y="150" font-size="12" text-anchor="end" fill="#5B6473">256 workers, its default; missed 37 files, 588 GB</text>
+<path fill="url(#part8A93A3)" d="M330 127h400.2a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-400.2z"/>
+<text x="742.2" y="141" font-size="14" fill="#1B1F2A" font-weight="400">441 s</text>
+<text x="316" y="179" font-size="14" text-anchor="end" fill="#1B1F2A" font-weight="400">s3p 3.7.2</text>
+<text x="316" y="196" font-size="12" text-anchor="end" fill="#5B6473">500 copies at once, its default</text>
+<path fill="#8A93A3" d="M330 173h402.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-402.0z"/>
+<text x="744.0" y="187" font-size="14" fill="#1B1F2A" font-weight="400">443 s</text>
 <path stroke="#C9CED6" d="M329.5 74V216"/>
 </svg>
