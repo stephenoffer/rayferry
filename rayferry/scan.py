@@ -2,8 +2,7 @@
 
 Each task merge-joins its own slice of both listings, so the driver never joins anything.
 Seekable stores (S3, GCS) are split into key ranges by bisection; the rest are walked by
-directory. Small files go back as Arrow tables (owned by the driver, rebuilt by Ray from
-lineage if a node is lost); large files come back as a short list.
+directory. Small files go back as Arrow tables, large ones as a short list.
 """
 
 from __future__ import annotations

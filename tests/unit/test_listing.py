@@ -4,13 +4,14 @@ from types import SimpleNamespace
 from typing import Any, cast
 
 import pytest
-from ray.exceptions import RayTaskError
+from ray.exceptions import ObjectLostError, RayTaskError
 
 from rayferry import listing
+from rayferry.ledger import Ledger
 from rayferry.listing import Listing
 from rayferry.meta import FileMeta
 from rayferry.pack import LIMITS, Queues
-from rayferry.scan import ScanConfig, Work, to_table
+from rayferry.scan import ScanConfig, ScanInfo, Work, to_table
 
 
 def test_shards_are_loaded_together_and_interleaved(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -22,12 +23,58 @@ def test_shards_are_loaded_together_and_interleaved(monkeypatch: pytest.MonkeyPa
     plan = SimpleNamespace(queues=Queues(), add=lambda files, count: added.extend(files))
     lst = Listing(cast(Any, None), cast(Any, None), ScanConfig("always", 0), cast(Any, plan),
                   cast(Any, None))
-    hist = [(3, 30)] + [(0, 0)] * (len(LIMITS) - 1)
-    lst.shards = [(to_table([FileMeta(f"{r}/{i}", 10) for i in range(3)]), hist) for r in "abc"]
+    lst.shards = [shard(r, 3) for r in "abc"]
+    monkeypatch.setattr(listing, "SLICE", 2)  # and no more of them at once than the run needs
     lst.step([])
-    assert [f.rel for f in added] == ["a/0", "b/0", "c/0", "a/1", "b/1", "c/1",
-                                      "a/2", "b/2", "c/2"]
+    assert [f.rel for f in added] == ["a/0", "b/0", "c/0", "a/1", "b/1", "c/1"]
+    assert [left[0] for _, left in lst.shards] == [1, 1, 1]
+    lst.step([])
+    assert [f.rel for f in added[6:]] == ["a/2", "b/2", "c/2"]
     assert not lst.shards
+
+
+def shard(name: str, n: int) -> tuple[Any, list[int]]:
+    return to_table([FileMeta(f"{name}/{i}", 10) for i in range(n)]), [n] + [0] * (len(LIMITS) - 1)
+
+
+def test_listings_pause_while_enough_files_are_ready(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Nothing kept the listing from running ahead: all the files of a huge source, then, were
+    held at once."""
+    monkeypatch.setattr(listing, "READY", 10)
+    monkeypatch.setattr(listing, "NodeAffinitySchedulingStrategy", lambda *_, **__: None)
+    task = SimpleNamespace(remote=lambda *_: ("table", f"info{len(lst.running)}"))
+    monkeypatch.setattr(listing, "scan_task", SimpleNamespace(options=lambda **_: task))
+    queues = Queues()
+    queues.count = [listing.QUEUED_LOW] * len(LIMITS)  # so that no shard is loaded
+    lst = Listing(cast(Any, None), cast(Any, None), ScanConfig("always", 0),
+                  cast(Any, SimpleNamespace(queues=queues)), cast(Any, None))
+    started = []
+    for ready in (11, 6, 5, 10, 11):
+        lst.shards, lst.todo = [shard("a", ready)], [Work()]
+        lst.running.clear()
+        lst.step([cast(Any, SimpleNamespace(id="n"))])
+        started.append(len(lst.running))
+    assert started == [0, 0, 1, 1, 0]
+
+
+def test_a_listing_whose_files_are_lost_with_their_node_is_made_again(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """They stayed on the node that had listed them until they were needed. If it was lost
+    before that, the run ended with an error."""
+    info = ScanInfo(hist=[(1, 10)] + [(0, 0)] * (len(LIMITS) - 1), work=[Work(lo="more")])
+
+    def get(ref: Any) -> Any:
+        if ref == "table":
+            raise ObjectLostError("0" * 56, None, "")
+        return info
+
+    monkeypatch.setattr(listing.ray, "get", get)
+    ledger = Ledger(cast(Any, None))
+    lst = Listing(cast(Any, None), cast(Any, None), ScanConfig("always", 0), cast(Any, None),
+                  ledger)
+    lst.running["info"] = ("table", work := Work(ranged=True))
+    assert lst.done("info") == ""
+    assert lst.todo == [work] and not lst.shards and not ledger.planned_files
 
 
 def test_a_listing_started_before_preflight_is_listed_again_if_it_fails(

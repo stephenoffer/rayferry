@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterable
 from itertools import zip_longest
 from typing import Any
 
+import pyarrow as pa
 import ray
 from ray.exceptions import RayError, RayTaskError
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
@@ -15,7 +16,7 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from rayferry import cluster
 from rayferry.ledger import Ledger
 from rayferry.meta import Spec
-from rayferry.pack import LIMITS
+from rayferry.pack import LIMITS, queue_of
 from rayferry.plan import Plan
 from rayferry.scan import ScanConfig, ScanInfo, Work, from_table, scan_task
 
@@ -24,6 +25,8 @@ QUEUED_LOW = 20_000  # load scan shards below this many queued files
 # interleaved, every unit reads (and writes) keys from as many places in the key space, which
 # an object store serves from as many partitions instead of one hot range at a time.
 SPREAD = 8
+SLICE = 2_500  # files loaded from each of those at once: the run waits while they are unpacked
+READY = 500_000  # files found and not yet loaded at which listings pause, until half are gone
 RELIST = 3  # times a range is listed again after its node was lost
 
 
@@ -39,7 +42,9 @@ class Listing:
         self.node_lost = lost  # told of each failure; True if the node is to blame
         self.lost: dict[int, int] = {}  # id(work): times its scan was lost with a node
         self.early: set[Work] = set()  # listed on any node, before preflight
-        self.shards: list[tuple[Any, list[tuple[int, int]]]] = []
+        self.shards: list[tuple[pa.Table, list[int]]] = []  # and how many of each size class
+        self.full = False  # enough files are ready for now
+        self.sent: Any = None  # cfg, as the tasks get it
         self.turn = 0
 
     @property
@@ -52,7 +57,10 @@ class Listing:
 
         Only nodes that passed preflight list: elsewhere a POSIX root may be another directory.
         """
-        while self.todo and nodes and cpus >= 1 - 1e-9 and (
+        self.full = sum(t.num_rows for t, _ in self.shards) > (READY // 2 if self.full else READY)
+        if self.sent is None:  # a list of files to copy can be long: Ray keeps one for all tasks
+            self.sent = self.cfg if self.cfg.files is None else ray.put(self.cfg)
+        while self.todo and nodes and not self.full and cpus >= 1 - 1e-9 and (
                 len(self.running) < max(4, 2 * len(nodes))):
             work = self.todo.pop()
             cpus -= 1
@@ -61,7 +69,7 @@ class Listing:
             refs: Any = scan_task.options(
                 scheduling_strategy=NodeAffinitySchedulingStrategy(node.id, soft=False),
                 max_retries=3, retry_exceptions=True,
-            ).remote(self.src, self.dst, work, self.cfg)  # num_returns=2: two refs
+            ).remote(self.src, self.dst, work, self.sent)  # num_returns=2: two refs
             table, info = refs
             self.running[info], self.on[info] = (table, work), node
         if not self.shards:
@@ -70,14 +78,17 @@ class Listing:
         starved = [q for q in range(len(LIMITS)) if not queues.count[q]]
         if sum(queues.count) >= QUEUED_LOW and not starved:
             return
-        richness = [sum(h[q][0] for q in starved) or sum(c for c, _ in h) / 1e9
-                    for _, h in self.shards]
+        richness = [sum(left[q] for q in starved) or sum(left) / 1e9 for _, left in self.shards]
         order = sorted(range(len(self.shards)), key=richness.__getitem__, reverse=True)
         if sum(queues.count) < QUEUED_LOW or richness[order[0]] >= 1:
-            tables = [self.shards[i][0] for i in order[:SPREAD]]
-            for i in sorted(order[:SPREAD], reverse=True):
-                self.shards.pop(i)
-            lists = [from_table(t) for t in ray.get(tables)]
+            lists = []
+            for i in order[:SPREAD]:
+                table, left = self.shards[i]
+                lists.append(from_table(table.slice(0, SLICE)))
+                for f in lists[-1]:
+                    left[queue_of(f.size)] -= 1
+                self.shards[i] = table.slice(SLICE), left
+            self.shards = [shard for shard in self.shards if shard[0].num_rows]
             self.plan.add([f for group in zip_longest(*lists) for f in group if f is not None],
                           count=False)
 
@@ -94,6 +105,10 @@ class Listing:
         node = self.on.pop(info_ref, None)
         try:
             info: ScanInfo = ray.get(info_ref)
+            # Now, before anything in it counts: it is on the node that listed it, and should
+            # that be lost, no other may list in its place, so Ray could not make it again.
+            small = None if self.cfg.dry_run or not any(c for c, _ in info.hist) else (
+                ray.get(table))
         except RayError as exc:  # its node or worker was lost, or it ran early: list again
             blamed = node is not None and self.node_lost(node, exc)
             if isinstance(exc, RayTaskError) and not blamed and work not in self.early:
@@ -105,9 +120,8 @@ class Listing:
             return ""
         self.todo.extend(info.work)
         self.ledger.scanned(info)
-        if self.cfg.dry_run:  # the counts are all it reports
-            return ""
-        self.plan.add(info.large, count=False)
-        if any(c for c, _ in info.hist):
-            self.shards.append((table, info.hist))
+        if not self.cfg.dry_run:  # the counts are all that one reports
+            self.plan.add(info.large, count=False)
+        if small is not None:
+            self.shards.append((small, [c for c, _ in info.hist]))
         return ""

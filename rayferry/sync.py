@@ -50,7 +50,8 @@ Unsure = dict[str, str]  # a path at the source -> why what is under it is not k
 def mirror(disp: Any, max_delete: int | None) -> None:
     """Delete what the source lacks, among what the filters select, and count it as removed
     (or what would be, in a dry run). A refusal is recorded as a failure, so the run says why."""
-    ledger, args = disp.ledger, (disp.src.spec, disp.dst.spec, disp.cfg)
+    cfg = disp.cfg if disp.cfg.files is None else ray.put(disp.cfg)  # once for all tasks
+    ledger, args = disp.ledger, (disp.src.spec, disp.dst.spec, cfg)
     if ledger.counts["failed"] or not disp.plan.empty():
         log.warning("not deleting what the source lacks: the copy did not finish cleanly")
         return
