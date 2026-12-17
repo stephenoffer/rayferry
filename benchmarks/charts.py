@@ -1,4 +1,4 @@
-"""Draw the charts in docs/benchmarks.md from the tables they sit above, so they cannot disagree.
+"""Draw the charts in README.md and docs/benchmarks.md from their tables, so they cannot disagree.
 
 A chart is asked for by a comment above a table whose columns include Tool, How and Seconds:
 
@@ -73,8 +73,8 @@ def draw(title: str, subtitle: str, table: str, theme: str) -> str:
 
 
 def main() -> None:
-    page = (ROOT / "docs/benchmarks.md").read_text()
-    for name, title, subtitle, _, table in CHART.findall(page):
+    pages = "".join((ROOT / page).read_text() for page in ("README.md", "docs/benchmarks.md"))
+    for name, title, subtitle, _, table in CHART.findall(pages):
         for theme in THEMES:
             path = ROOT / f"assets/bench-{name}-{theme}.svg"
             path.write_text(draw(title, subtitle, table, theme))
