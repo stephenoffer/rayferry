@@ -24,7 +24,8 @@ add `--seed`.
 Before a node gets work, it has to list the source and read a byte of one of its files, then write
 and delete a small object at the destination. If large files will be split, it opens and aborts a multipart upload as well. For a
 local destination it writes 64 MiB, deletes it, and uses the speed as a starting estimate. A dry run
-only reads.
+only reads. Each node also reports how many threads and open files it allows, as a container can
+allow few, and its tasks stay within them.
 
 A node that fails, or hasn't answered after 2 minutes, gets no work and is checked again after 5
 minutes. Nodes that join during the run
@@ -63,6 +64,7 @@ large files keep to it as well as many small ones. A copy made inside an object 
 because the data never crosses your network.
 
 Each task also reserves the memory it will need: 160 MiB for its worker process, and about twice the
-data its threads hold at once. Large files are sent in parts sized to the node. Some stores demand
+data its threads hold at once. A copy made inside a store holds no data, so its task reserves about
+1.4 MiB a connection instead, and no more than 470 MiB in all. Large files are sent in parts sized to the node. Some stores demand
 large parts for very large files, 4 GB for a file of 40 TB on S3 for example. If no node has the
 memory for one, that file fails and says so.

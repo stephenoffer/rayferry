@@ -45,6 +45,18 @@ rounded up to one of a fixed set of values so that Ray can reuse its worker proc
 When a node has room, Rayferry picks the batch that best fits what is left on the node and at the
 stores.
 
+A node runs at most one task per CPU, because each task is a worker process. Where the store makes
+the copy, a task moves no bytes and only waits for replies, so it keeps many requests open at once:
+enough to give the store its estimated rate for 5 seconds, shared among all the CPUs in the cluster.
+That is 128 to 256 a task. With 128, a single machine left most of its CPUs idle.
+
+A task also stays within the threads and open files its node allows, which can be few in a container,
+within `--max-connections`, and within the connections a store client keeps (`max_pool` for S3).
+
+The connections of one process share a single look-up of the store's address, renewed every 5
+seconds, and read the trusted certificates once. Opened one by one, thousands of them took seconds of
+CPU, and so many look-ups at once can be more than a cloud network answers.
+
 ## Learn while running
 
 Two things are learned: how long requests take, and how much each node and store can handle.
@@ -54,16 +66,22 @@ file. Every finished batch updates the model, and data from 30 seconds ago count
 new data.
 
 Capacity is adjusted once a second. An estimate that is holding work back
-goes up while requests keep their speed. It comes down when requests slow, when a store throttles,
-or when the network starts resending packets. TCP finds the speed of a link in much the same way.
+goes up while requests keep their speed, and a store's only while it finishes about as many requests
+as it is sent. It comes down when requests slow, when a store throttles, or when the network starts
+resending packets. TCP finds the speed of a link in much the same way.
 
 What was learned is saved, so the next run between the same two places starts from it. `--profile`
 carries it to other places too.
 
 ## Finish cleanly
 
-Near the end, a batch running far past its predicted time gets a second copy on another node, and
-the first to finish wins. Every write is atomic, so the two can't damage each other's files.
+A batch running more than twice its predicted time is sent again, and the first try to finish wins.
+Every write is atomic, so the two can't damage each other's files.
+
+When the bytes pass through the nodes, this starts in the last 5% of the work, as until then their
+network is busy with first tries. When the store makes the copy, a second try costs the nodes almost
+nothing, so it starts as soon as everything has been sent, and with a single node it runs in another
+process there. It waits while the store is at its estimated limit of requests.
 
 ## Where to look in the code
 
