@@ -81,9 +81,8 @@ def first_run(cmd: list[str], start: float, total: int) -> dict[str, Any]:
     assert proc.stdout is not None
     last: dict[str, Any] = {}
     for line in proc.stdout:
-        try:
-            p = json.loads(line)
-        except ValueError:  # the indented final summary: the run ended before half
+        p = json.loads(line)
+        if p["event"] != "progress":  # the summary: the run ended before half
             continue
         last = p
         if p["bytes"] >= total / 2:

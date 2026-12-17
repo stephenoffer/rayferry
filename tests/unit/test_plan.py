@@ -62,7 +62,7 @@ def test_a_source_without_a_version_is_copied_and_kept(setup: Setup) -> None:
     [op] = queued(plan)
     plan.outcome(op, OpResult(0, Outcome.DONE))
     assert plan.deletes == [] and ledger.done_files == 1
-    assert [(f["rel"], f["outcome"]) for f in ledger.failures] == [("a", "delete-failed")]
+    assert [(f["rel"], f["outcome"]) for f in ledger.failures.first] == [("a", "delete-failed")]
 
 
 def test_losing_nodes_does_not_use_up_a_files_tries(setup: Setup) -> None:
@@ -105,7 +105,7 @@ def test_expired_credentials_do_not_use_up_a_files_tries(setup: Setup) -> None:
         for op in (part, last, delete):
             plan.outcome(op, DENIED)
     assert "big" in plan.queues.open and "big" in state.uploads
-    assert ledger.counts["failed"] == 0 and ledger.failures == []
+    assert ledger.counts["failed"] == 0 and ledger.failures.first == []
 
 
 def test_a_file_that_alone_is_refused_fails(setup: Setup) -> None:
@@ -210,7 +210,8 @@ def test_a_large_file_that_was_misread_is_not_completed(setup: Setup, right: boo
         assert (ledger.done_files, ledger.verified) == (1, 1)
     else:
         assert (ledger.counts["failed"], ledger.planned_files) == (1, 0)
-        assert "CRC32C" in ledger.failures[0]["detail"] and not state.uploads and not plan.deletes
+        assert "CRC32C" in ledger.failures.first[0]["detail"]
+        assert not state.uploads and not plan.deletes
 
 
 def test_what_was_verified_is_what_the_destination_compared(setup: Setup) -> None:

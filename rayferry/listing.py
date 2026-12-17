@@ -48,8 +48,13 @@ class Listing:
         self.turn = 0
 
     @property
+    def open(self) -> bool:
+        """Whether there is something left to list, so that more files may be found."""
+        return bool(self.todo or self.running)
+
+    @property
     def busy(self) -> bool:
-        return bool(self.todo or self.running or self.shards)
+        return self.open or bool(self.shards)
 
     def step(self, nodes: list[cluster.Node], cpus: float = math.inf) -> None:
         """Start listings, round robin over `nodes` and with one of `cpus` each, and load a

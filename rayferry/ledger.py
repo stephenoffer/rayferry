@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import time
 from collections import deque
 from typing import Any
+
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from rayferry.backends.base import hush, shown
 from rayferry.meta import FileMeta
@@ -17,8 +21,39 @@ OP_BYTES = 256 * 1024  # a file's fixed cost, in bytes, when weighing work left
 # Why something was left out that is no loss: it holds no data, or was not asked for.
 NO_DATA = {"symlink", "dir-symlink", "broken-symlink", "fifo", "socket", "device", FILTERED}
 MAX_ROWS = 100_000  # of the timeline: past this, it keeps every other moment
+PACKED = 20_000  # rows about failures and deletes at which they are packed
 COPIED_ROWS, COPIED_EVERY = 50_000, 300.0  # most files, and seconds, in each part of the list of
 # what was copied
+
+
+class Rows:
+    """Rows of text, all but the latest of them packed: a run in which a million files fail must
+    not take up the driver's memory with them."""
+
+    def __init__(self, *columns: str) -> None:
+        self.schema = pa.schema([(c, pa.string()) for c in columns])
+        self.first: list[dict[str, str]] = []  # ten, for the summary
+        self.latest: list[dict[str, str]] = []
+        self.out, self.writer = io.BytesIO(), None
+
+    def add(self, *rows: dict[str, str]) -> None:
+        self.first += rows[:10 - len(self.first)]
+        self.latest += rows
+        if len(self.latest) >= PACKED:
+            self._pack()
+
+    def _pack(self) -> None:
+        self.writer = self.writer or pq.ParquetWriter(self.out, self.schema)
+        self.writer.write_table(pa.Table.from_pylist(self.latest, self.schema))
+        self.latest = []
+
+    def parquet(self) -> bytes:
+        """All of them, or nothing if there are none. No more can be added then."""
+        if self.latest:
+            self._pack()
+        if self.writer is not None:
+            self.writer.close()
+        return self.out.getvalue()
 
 
 class Ledger:
@@ -36,8 +71,8 @@ class Ledger:
         self.selected = 0  # files found that the filters select, copied or not
         self.counts: dict[str, int] = {"same": 0, "skipped": 0, "vanished": 0, "failed": 0,
                                        "special": 0, "listed": 0, "deleted": 0, "removed": 0}
-        self.failures: list[dict[str, Any]] = []
-        self.removed: list[str] = []  # what a sync deleted at the destination, or would
+        self.failures = Rows("rel", "outcome", "detail")
+        self.removed = Rows("rel")  # what a sync deleted at the destination, or would
         self.rows: list[dict[str, Any]] = []
         self.rate_window: deque[tuple[float, int]] = deque(maxlen=11)
         self.units: dict[str, tuple[int, float, float, float, int]] = {}
@@ -100,8 +135,8 @@ class Ledger:
         key = outcome if outcome in self.counts else "failed"
         self.counts[key] += 1
         if outcome != "skipped":
-            self.failures.append({"rel": shown(rel), "outcome": outcome,
-                                  "detail": shown(hush(detail))[:1000]})
+            self.failures.add({"rel": shown(rel), "outcome": outcome,
+                               "detail": shown(hush(detail))[:1000]})
 
     def settled(self, f: FileMeta, outcome: str, detail: str = "") -> None:
         """A planned file that ended without being copied."""
@@ -135,11 +170,12 @@ class Ledger:
             self.rows.append({"t": round(t, 2), "node": "", "endpoint": key, "cap": r.cap,
                               "used": used.get(key, 0.0), "units": users.get(key, 0)})
 
-    def progress(self, t: float) -> dict[str, Any]:
+    def progress(self, t: float, listing: bool) -> dict[str, Any]:
         self.rate_window.append((t, self.done_bytes))
         t0, b0 = self.rate_window[0]
         rate = (self.done_bytes - b0) / (t - t0) if t > t0 else 0.0
-        return {"t": round(t, 1), "files": self.done_files, "files_planned": self.planned_files,
+        return {"t": round(t, 1), "listing": listing,
+                "files": self.done_files, "files_planned": self.planned_files,
                 "bytes": self.done_bytes, "bytes_resumed": self.resumed_bytes,
                 "bytes_planned": self.planned_bytes, "bytes_per_s": rate, **self.counts}
 
@@ -157,12 +193,12 @@ class Ledger:
                           for q, (n, p, t, w, m) in self.units.items()},
                 # The rest are in failures.parquet in the state directory.
                 "first_problems": [f"{f['outcome']}: {f['rel']}: {f['detail'][:200]}"
-                                   for f in self.failures[:10]],
-                "first_removed": self.removed[:10]}  # the rest are in removed.parquet
+                                   for f in self.failures.first],
+                "first_removed": [r["rel"] for r in self.removed.first]}  # and removed.parquet
 
     def save(self) -> None:
         self._write_copied()
-        self.state.write_table("failures.parquet", self.failures)
-        self.state.write_table("removed.parquet", [{"rel": rel} for rel in self.removed],
-                               dry=True)  # what a dry run of sync is for
+        self.state.write_parquet("failures.parquet", self.failures.parquet())
+        self.state.write_parquet("removed.parquet", self.removed.parquet(),
+                                 dry=True)  # what a dry run of sync is for
         self.state.write_table("timeline.parquet", self.rows)

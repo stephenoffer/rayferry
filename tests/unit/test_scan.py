@@ -454,7 +454,7 @@ def test_a_name_that_is_not_utf8_is_reported_in_a_form_that_is() -> None:
     assert [f.rel for f in out.small] == ["caf\u00e9.txt"]
     ledger = Ledger(cast(Any, None))
     ledger.record(odd, "special", f"cannot read {odd}")
-    assert pa.Table.from_pylist(ledger.failures).to_pylist() == [
+    assert pa.Table.from_pylist(ledger.failures.first).to_pylist() == [
         {"rel": "caf\\xe9.txt", "outcome": "special", "detail": "cannot read caf\\xe9.txt"}]
     assert shown("half \ud83d") == "half \\ud83d" and shown("caf\u00e9") == "caf\u00e9"
 

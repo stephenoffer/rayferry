@@ -233,7 +233,8 @@ def test_a_run_ends_by_stopping_beaten_units_but_not_the_probes(
     nodes = Nodes(monkeypatch, {"a": OK})
     d, _ = learner()
     d.nodes, d.joining = {"a": SimpleNamespace(probe=nodes.probe("a"))}, {}
-    d.listing = SimpleNamespace(busy=False, running={}, todo=[])
+    d.listing, d.phases = SimpleNamespace(busy=False, open=False, running={}, todo=[]), {}
+    d.started = 0.0
     d.plan, d.stopping = SimpleNamespace(empty=lambda: True), ""
     d.cfg = SimpleNamespace(dst_dirs=False, dry_run=False)
     beaten = Flight(cast(Any, None), cast(Any, None), 0.0)
@@ -244,6 +245,24 @@ def test_a_run_ends_by_stopping_beaten_units_but_not_the_probes(
     monkeypatch.setattr(d, "_list", lambda: None)
     d.run([])
     assert nodes.cancelled == ["beaten"] and not d.flights and not nodes.killed
+    assert set(d.phases) == {"list", "copy"}
+
+
+def test_progress_is_reported_once_a_second_and_at_the_end(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A copy that took less than a second reported only its beginning, with nothing done."""
+    clock, told = SimpleNamespace(now=100.0), list[Any]()
+    monkeypatch.setattr(dispatch.time, "monotonic", lambda: clock.now)
+    d, _ = learner()
+    d.started, d.told, d.progress = 100.0, 0.0, told.append
+    d.ledger = SimpleNamespace(progress=lambda t, listing: (t, listing))
+    d.listing = SimpleNamespace(open=True)
+    d.tell()
+    clock.now = 100.5
+    d.tell()
+    d.listing.open = False
+    d.tell(last=True)
+    assert told == [(0.0, True), (0.5, False)]
 
 
 def test_a_move_deletes_its_last_sources_past_a_beaten_unit(tmp_path: Path) -> None:

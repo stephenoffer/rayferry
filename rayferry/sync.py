@@ -84,12 +84,13 @@ def mirror(disp: Any, max_delete: int | None) -> None:
         else:
             for _, (gone, kept) in _everywhere(disp, _delete, tables, args):
                 ledger.counts["removed"] += len(gone)
-                ledger.removed += gone
+                ledger.removed.add(*({"rel": rel} for rel in gone))
                 for rel, why in kept.items():
                     ledger.record(rel, "failed", f"at the destination: {why}")
             return
-        for table in tables:  # not deleted, but said
-            ledger.removed += [f.rel for f in from_table(ray.get(table))]
+        for ref in tables:  # not deleted, but said
+            table: Any = ray.get(ref)
+            ledger.removed.add(*table.select(["rel"]).to_pylist())
     except (RayError, RootLost) as exc:
         ledger.record("(mirror)", "failed",
                       f"stopped after deleting {ledger.counts['removed']:,} files: {exc}")
@@ -113,7 +114,11 @@ def _everywhere(disp: Any, task: Any, todo: list[Any], args: tuple[Any, ...],
                     NodeAffinitySchedulingStrategy(node.id, soft=False))).remote(*args, item)
                 refs = refs if isinstance(refs, list) else [refs]
                 running[refs[-1]] = refs, item, node
-            [ref], _ = ray.wait(list(running), num_returns=1)
+            ready, _ = ray.wait(list(running), num_returns=1, timeout=1.0)
+            disp.tell()
+            if not ready:
+                continue
+            ref = ready[0]
             refs, item, node = running.pop(ref)
             try:
                 result = ray.get(ref)
