@@ -54,6 +54,8 @@ def s3_error(code: str, status: int, headers: dict[str, str] | None = None) -> C
     # Full: 200 files went through 6,400 uploads to find that out.
     (s3_error("XMinioStorageFull", 507), P, Scope.RUN),
     (s3_error("Weird", 507), P, Scope.RUN),
+    (s3_error("400", 400), T, Scope.OP),  # a HEAD: 1 file of 640 was once given up for it
+    (s3_error("InvalidArgument", 400), P, Scope.OP),
     (EndpointConnectionError(endpoint_url="https://x"), T, Scope.OP),
     # Preflight proved the credentials: losing them later is a lookup that timed out.
     (NoCredentialsError(), T, Scope.NODE),

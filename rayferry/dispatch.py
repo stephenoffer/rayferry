@@ -352,7 +352,7 @@ class Dispatcher:
         # Copied inside the store, a node's unit takes up to COPY_THREADS parts: several files.
         self.plan.open_uploads(max(8, (8 if self.route.copy else 2) * len(self.nodes)), max(
             (n.ray_mem for n in self.nodes.values() if n.alive), default=math.inf))
-        idle = not self.listing.busy and not self.flights
+        idle = not self.listing.busy and not self._waiting()
         self.plan.flush_deletes(self.src.caps.delete_batch, idle)
         if not self.listing.busy and not self.claimed:
             self.claimed = True
@@ -375,7 +375,7 @@ class Dispatcher:
                 len(self.nodes) < 2 or self.route.rename):
             return
         for flight in {id(f): f for f in self.flights.values()}.values():
-            slow = now - flight.sent > 4 * flight.unit.predicted + 5
+            slow = now - flight.sent > 2 * flight.unit.predicted + 1
             if flight.done or flight.twinned or not slow or flight.unit.queue >= RANGE or (
                     flight.unit.no_clobber) or self._excess(flight.cand) > 1:  # over --max-gbps
                 continue
@@ -643,8 +643,7 @@ class Dispatcher:
                     self._fill(now)
             if not self.nodes and not self.stopping:
                 self.stopping = f"no usable nodes: the last one {self.dropped}"
-            finished = not self.listing.busy and self.plan.empty()
-            if not self.flights and (finished or self.stopping):
+            if self._over():
                 break
             refs = [*self.flights, *self.listing.running]
             if not refs:
@@ -658,13 +657,31 @@ class Dispatcher:
                     self.stopping = self.listing.done(ref) or self.stopping
                 elif ref in self.flights:
                     self._on_unit(ref)
+        self.cancel()
+
+    def _waiting(self) -> bool:
+        """Whether a unit is out that must be waited for. Not one whose twin has finished its
+        work: one request can hang for a minute, and if it goes through it writes the same
+        file whole. Except to a store with directories, such as a disk or SFTP, where files
+        are written under a temporary name that killing it could leave behind."""
+        return any(not f.done or self.cfg.dst_dirs for f in self.flights.values())
+
+    def _over(self) -> bool:
+        finished = not self.listing.busy and self.plan.empty()
+        return not self._waiting() and (finished or bool(self.stopping))
+
+    def cancel(self) -> None:
+        """Stop the units still out: after a run, only ones whose twin has finished."""
+        for ref in self.flights:
+            ray.cancel(ref, force=True)
+        self.flights.clear()
 
     def close(self) -> None:
         """Stop whatever still runs on the cluster, however the run ended."""
-        for running in (self.flights, self.listing.running):
-            for ref in running:
-                ray.cancel(ref, force=True)
-            running.clear()
+        self.cancel()
+        for ref in self.listing.running:
+            ray.cancel(ref, force=True)
+        self.listing.running.clear()
         for probe in [*(n.probe for n in self.nodes.values()),
                       *(probe for _, probe, _ in self.joining.values())]:
             ray.kill(probe)

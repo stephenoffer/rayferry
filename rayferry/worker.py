@@ -156,8 +156,10 @@ class Meter:
         return result
 
     def failed(self, err: PhaseError) -> None:
+        """A throttle is the store's answer to the whole cluster, which slows down for it. It
+        says nothing about this node, so it must not count toward pausing the node."""
         with self.lock:
-            if err.classified.kind is Kind.THROTTLED:  # which is about the store, not this node
+            if err.classified.kind is Kind.THROTTLED:
                 self.throttled[err.endpoint, err.side] = time.monotonic()
             else:
                 self.transient += 1
