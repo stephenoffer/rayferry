@@ -77,8 +77,9 @@ OVERDUE = 300.0  # seconds a unit runs before it may be reported as stuck
 GIVEN_UP, HOPELESS = 20, 300.0
 DENIED = 60.0  # seconds without working credentials before a node is given up: the service that
 # issues them may be away for a moment, and for every node at once
-# Benchmark baselines only: "adapt" fixes num_cpus at 1 and every estimate at its prior;
-# "pack" drains the queues in size order instead of mixing them.
+# Benchmark baselines only: "adapt" fixes num_cpus at 1 and every estimate where it started, the
+# operations' costs, the units' lengths and what nodes and stores can do, except that a node which
+# ran out of memory is still given less; "pack" drains the queues in size order, unmixed.
 ABLATE = frozenset(filter(None, os.environ.get("RAYFERRY_ABLATE", "").split(",")))
 
 
@@ -476,8 +477,9 @@ class Dispatcher:
         flight.done = True
         self.ledger.unit_done(QUEUE_NAMES[flight.unit.queue], flight.unit.predicted,
                               result.duration, time.monotonic() - flight.sent, result.peak)
-        self.model.unit_done(flight.unit.queue, flight.unit.predicted / (
-            flight.scale * flight.cand.slowed), result.duration - result.paced)
+        if "adapt" not in ABLATE:
+            self.model.unit_done(flight.unit.queue, flight.unit.predicted / (
+                flight.scale * flight.cand.slowed), result.duration - result.paced)
         for other in flight.refs:
             ray.cancel(other)  # the twin stops between ops; its writes are atomic
         inside = sum(st.s for (_, side, _), st in result.stats.items() if side == "c") if (

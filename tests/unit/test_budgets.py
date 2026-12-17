@@ -16,7 +16,7 @@ from rayferry import cluster, listing, transfer
 from rayferry.backends.base import Caps, GiB, MiB, TiB
 from rayferry.cluster import Node, NodeInfo, new_node
 from rayferry.dispatch import Dispatcher, Flight
-from rayferry.meta import FileMeta, OpResult, Outcome, Spec
+from rayferry.meta import FileMeta, OpResult, Outcome, Spec, Stats, UnitResult
 from rayferry.model import Model
 from rayferry.pack import RANGE, STREAM_CHUNK, Route, memory_for, threads_in
 from rayferry.probe import Preflight
@@ -523,6 +523,36 @@ def test_running_out_of_memory_lowers_the_estimate_at_once(sim: Sim,
     d._tick(2.0)
     assert mem.cap == pytest.approx(0.7 * before)
     assert mem.floor <= 0.5 * GiB
+
+
+@pytest.mark.parametrize("fixed", [True, False])
+def test_a_fixed_baseline_learns_nothing(sim: Sim, monkeypatch: pytest.MonkeyPatch,
+                                         fixed: bool) -> None:
+    """The benchmarks' baseline without adaptation still learned how long units take, so later
+    units were sized by it."""
+    monkeypatch.setattr("rayferry.dispatch.ABLATE", frozenset({"adapt"} if fixed else ()))
+    d, _ = sim()
+    d.plan.add(small(4000))
+
+    def state() -> tuple[Any, ...]:
+        node = d.nodes["0"]
+        return (d.model.to_json(), d.model.unit_scale(0), {k: r.cap for k, r in node.res.items()},
+                {k: r.cap for k, r in d.ep_res.items()})
+
+    d._share()
+    before = state()
+    for now in range(1, 4):
+        d._fill(now)
+        assert d.flights
+        for ref, flight in list(d.flights.items()):
+            slow = UnitResult(flight.unit.uid, 50 * flight.unit.predicted,
+                              [OpResult(i, Outcome.DONE) for i in range(len(flight.unit.ops))],
+                              {("s3://a", "r", ""): Stats(9, 9e5, 90.0, 9e10, 9e6, 9.0, 9e5)},
+                              throttles={("s3://b", "w"): 0.0})
+            monkeypatch.setattr(cluster.ray, "get", lambda _, r=slow: r)
+            d._on_unit(ref)
+        d._tick(float(now))
+    assert (state() == before) is fixed
 
 
 def test_units_stay_within_the_memory_estimate(sim: Sim) -> None:
