@@ -22,7 +22,7 @@ All are keyword-only. Those with a command-line twin behave [the same way](cli.m
 | `overwrite` | `"if-different"` | Or `"never"`, `"always"`. |
 | `verify` | `"size"` | Or `"checksum"`. |
 | `server_side` | `"auto"` | Or `"never"`. |
-| `include`, `exclude` | `()` | Lists of globs. |
+| `include`, `exclude` | `()` | Lists of globs, or a single one. |
 | `min_size`, `max_size` | `0`, `None` | Bytes. |
 | `min_age`, `max_age` | `None` | Seconds. |
 | `files_from` | `None` | An iterable of paths relative to `src`. |
@@ -33,7 +33,7 @@ All are keyword-only. Those with a command-line twin behave [the same way](cli.m
 | `src_options`, `dst_options` | `None` | Dicts of [store options](stores.md), with string values. |
 | `state_dir`, `profile` | `None` | As on the command line. |
 | `dry_run`, `abort_incomplete`, `manifest` | `False` | As on the command line. |
-| `progress` | `None` | A function called about once a second with a dict. |
+| `progress` | `None` | A function called with a dict about once a second, and once more at the end. |
 
 ## The summary
 
@@ -42,8 +42,10 @@ All are keyword-only. Those with a command-line twin behave [the same way](cli.m
 | `status` | `complete`, or `partial` if a file failed or one that holds data was left out. `stopped` in the `summary.json` of a run that ended early. |
 | `stopped` | Why it ended early, or an empty string |
 | `files`, `bytes` | Copied in this run |
+| `verified` | Files whose CRC32C the destination compared with what it received. Not those copied inside a store, or to an fsspec store. |
 | `bytes_resumed` | Parts of large files that an earlier run had already sent |
-| `seconds`, `bytes_per_s` | How long it took, and the average rate |
+| `seconds`, `bytes_per_s` | How long it took once the nodes were checked, and the average rate |
+| `phases` | The seconds each phase took: `start` (finding Ray and checking the nodes), `list` (until everything was listed), `copy` (which overlaps it), `delete` (only for `mirror`) and `save` (writing the state files). `seconds` is `copy` and `delete`. |
 | `files_planned`, `bytes_planned` | What the listing said needed copying |
 | `listed`, `same` | Files seen at the source, and those already at the destination |
 | `failed` | Files that could not be copied, or source files a move could not delete |
@@ -60,9 +62,9 @@ All are keyword-only. Those with a command-line twin behave [the same way](cli.m
 | `units` | For each kind of task: how many ran, the seconds predicted, running and from start to result, and the most memory one used (`peak_mb`) |
 | `first_problems` | The first ten problems, as text |
 
-The progress dict has `t` (seconds so far), `files`, `bytes`, `bytes_resumed`, `bytes_per_s` over
-the last 10 seconds, the two `_planned` totals and the same counters. The planned totals grow while
-the source is still being listed.
+The progress dict has `t` (seconds so far), `listing`, `files`, `bytes`, `bytes_resumed`,
+`bytes_per_s` over the last 10 seconds, the two `_planned` totals and the same counters. While
+`listing` is true the source is still being listed, and the planned totals grow.
 
 ## Errors
 
@@ -70,8 +72,10 @@ the source is still being listed.
 raises:
 
 - `rayferry.TransferError` if the run can't start (the source is missing, or no node can reach both
-  ends) or stops early. Running the same call again resumes.
-- `ValueError` for options that don't make sense, such as `mirror` with `move`, or a source and
-  destination that are the same place.
+  ends) or stops early. If it stopped early, the error's `summary` says what it had done, and running
+  the same call again resumes.
+- `ValueError` for options that don't make sense, such as `mirror` with `move`, a limit of 0, or a
+  source and destination that are the same place. Nearly all are found before Ray starts.
+- `ModuleNotFoundError` if a store's package isn't installed. It says which one to install.
 
 [`examples/report_progress.py`](../examples/report_progress.py) handles all three outcomes.

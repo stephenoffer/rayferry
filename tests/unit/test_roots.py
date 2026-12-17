@@ -59,6 +59,15 @@ def test_a_signed_web_address_is_refused_for_one_file() -> None:
     assert _roots("s3://b/a/what?", "s3://b/to", "file").single == "what?"
 
 
+def test_a_single_file_goes_into_a_folder_or_becomes_the_name_given() -> None:
+    """A folder that had the file's own name was taken for the file, which then failed. And a
+    bucket with that name lost it."""
+    assert _roots("/a/f", "/b/f", "file").dst == "/b"
+    assert _roots("/a/f", "/b/f", "file", folder=True).dst == "/b/f"
+    assert _roots("/a/f", "/b", "file").dst == _roots("/a/f", "/b", "file", True).dst == "/b"
+    assert _roots("/a/data", "s3://data", "file").dst == "s3://data"
+
+
 def test_directories_are_compared_by_identity(tmp_path: Path) -> None:
     (tmp_path / "data" / "sub").mkdir(parents=True)
     os.symlink(tmp_path / "data", tmp_path / "alias")

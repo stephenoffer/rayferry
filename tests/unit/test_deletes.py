@@ -4,6 +4,7 @@ import errno
 import os
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -14,7 +15,7 @@ from rayferry.backends.base import CHANGED, aside
 from rayferry.backends.fsspec_ import Fsspec
 from rayferry.backends.posixfs import Posix
 from rayferry.backends.s3 import S3
-from rayferry.meta import Kind, Spec
+from rayferry.meta import FileMeta, Kind, Spec
 
 
 @pytest.fixture
@@ -313,7 +314,7 @@ def test_a_store_with_its_own_error_for_a_missing_file(
         monkeypatch.setattr(store.fs, name, own(getattr(store.fs, name)))
     assert store.head("none") is None and store.list_dir("none") == ([], [])
     (tmp_path / "incoming").write_text("x")
-    store.place(str(tmp_path / "incoming"), str(tmp_path / "new"), True)
+    store.place(str(tmp_path / "incoming"), str(tmp_path / "new"), 1, True)
     assert names(tmp_path) == ["f", "new"]
     assert store.delete({"f": version, "none": version}) == {} and names(tmp_path) == ["new"]
     assert store.classify(SMBOSError(errno.ENOENT, "no such file")).kind is Kind.NOT_FOUND
@@ -342,10 +343,98 @@ def test_a_rename_that_the_store_refuses_without_saying_so_is_an_error(
     assert store.delete({"f": version}) == {"f": CHANGED}  # at the least, not deleted
     monkeypatch.setattr("rayferry.backends.fsspec_._SILENT", {"local"})
     with pytest.raises(OSError, match="refused") as err:
-        store.place(str(tmp_path / "incoming"), str(tmp_path / "f"), False)
+        store.place(str(tmp_path / "incoming"), str(tmp_path / "f"), 3, False)
     assert store.classify(err.value).kind is Kind.PERMANENT
     assert "refused" in store.delete({"f": version})["f"]
     assert names(tmp_path) == ["f", "incoming"] and (tmp_path / "f").read_text() == "old"
+
+
+def test_a_file_is_replaced_where_a_rename_does_not_replace(
+        sftp: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """On SMB the new version of a file counted as skipped, and the old one stayed."""
+    store, _ = sftp
+    move, meta = store.fs.mv, FileMeta("f", 3)
+
+    def keeps(old: str, new: str) -> None:
+        if os.path.exists(new):
+            raise FileExistsError(new)
+        move(old, new)
+
+    monkeypatch.setattr(store.fs, "mv", keeps)
+    monkeypatch.setattr("rayferry.backends.fsspec_._KEEPS", {"local"})
+    store.write("f", b"new", {}, meta, False, None)
+    assert (tmp_path / "f").read_text() == "new" and names(tmp_path) == ["f"]
+
+    def fails(old: str, new: str) -> None:
+        if new.endswith("f") and Path(old).read_text() == "newer":
+            raise OSError(errno.EIO, "Input/output error")
+        keeps(old, new)
+
+    monkeypatch.setattr(store.fs, "mv", fails)
+    with pytest.raises(OSError, match="Input/output"):
+        store.write("f", b"newer", {}, meta, False, None)
+    assert (tmp_path / "f").read_text() == "new" and names(tmp_path) == ["f"]
+    with pytest.raises(FileExistsError):
+        store.write("f", b"newer", {}, meta, True, None)
+    (tmp_path / "folder").mkdir()
+    with pytest.raises(IsADirectoryError):  # or it would count as a file that is there already
+        store.write("folder", b"newer", {}, meta, True, None)
+    assert names(tmp_path) == ["f", "folder"]
+
+
+def test_a_store_that_takes_part_of_the_data_gets_the_rest_or_an_error(
+        sftp: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    store, _ = sftp
+    writer = store.open_write("g", {}, FileMeta("g", 10))
+    real = writer.handle
+    writer.handle = SimpleNamespace(write=lambda data: real.write(data[:3]), close=real.close)
+    writer.write(b"0123456789")
+    writer.commit(False)
+    assert (tmp_path / "g").read_bytes() == b"0123456789"
+    writer = store.open_write("h", {}, FileMeta("h", 10))
+    real = writer.handle
+    writer.handle = SimpleNamespace(write=lambda data: 0, close=real.close)
+    with pytest.raises(OSError, match="takes no more"):
+        writer.write(b"0123456789")
+    writer.handle = SimpleNamespace(write=len, close=real.close)  # says that it took it all
+    writer.write(b"0123456789")
+    with pytest.raises(OSError, match="0 bytes of 10"):
+        writer.commit(False)
+    writer.abort()
+    pipe = store.fs.pipe_file
+    monkeypatch.setattr(store.fs, "pipe_file", lambda path, data: pipe(path, data[:4]))
+    with pytest.raises(OSError, match="4 bytes of 10"):
+        store.write("h", b"0123456789", {}, FileMeta("h", 10), False, None)
+    assert names(tmp_path) == ["f", "g"]
+
+
+def test_folders_are_made_though_another_task_makes_them_too(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SFTP servers refuse a folder that is there, and two listings can make one at once."""
+    store = open_backend(Spec(f"local://{tmp_path}/new"))
+    assert isinstance(store, Fsspec)
+    real, calls = store.fs.makedirs, list[str]()
+
+    def raced(path: str, exist_ok: bool) -> None:
+        calls.append(path)
+        if len(calls) == 1:
+            (tmp_path / "new" / "a").mkdir(parents=True)
+            raise OSError("Failure")
+        real(path, exist_ok=exist_ok)
+
+    monkeypatch.setattr(store.fs, "makedirs", raced)
+    store.mkdir("a/b/c")
+    assert (tmp_path / "new" / "a" / "b" / "c").is_dir() and len(calls) == 2
+
+    def refused(path: str, exist_ok: bool) -> None:
+        raise OSError("Failure")
+
+    monkeypatch.setattr(store.fs, "makedirs", refused)
+    with pytest.raises(OSError, match="Failure"):
+        store.mkdir("a/d")
+    (tmp_path / "new" / "f").write_text("x")
+    with pytest.raises(NotADirectoryError):
+        store.mkdir("f/g")
 
 
 def test_fsspec_does_not_take_an_error_for_a_free_name(
@@ -358,7 +447,7 @@ def test_fsspec_does_not_take_an_error_for_a_free_name(
 
     monkeypatch.setattr(store.fs, "info", dropped)
     with pytest.raises(ConnectionResetError):
-        store.place(str(tmp_path / "incoming"), str(tmp_path / "f"), True)
+        store.place(str(tmp_path / "incoming"), str(tmp_path / "f"), 3, True)
     assert (tmp_path / "f").read_text() == "old"
 
 

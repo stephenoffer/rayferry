@@ -85,6 +85,8 @@ def _write_all(fd: int, data: bytes | memoryview, offset: int) -> None:
     view = memoryview(data)
     while view:
         n = os.pwrite(fd, view, offset)
+        if not n:
+            raise OSError(errno.EIO, "the filesystem takes no more data, and does not say why")
         view, offset = view[n:], offset + n
 
 
@@ -202,8 +204,8 @@ class Posix:
                 "socket" if stat.S_ISSOCK(st.st_mode) else "device")
         blocks = getattr(st, "st_blocks", None)
         return FileMeta(
-            rel=rel, size=st.st_size, mtime=st.st_mtime, changed=st.st_ctime,
-            version=_version(st), type_key=type_key(rel, None),
+            rel=rel, size=st.st_size, mtime=st.st_mtime, mtime_ns=st.st_mtime_ns,
+            changed=st.st_ctime, version=_version(st), type_key=type_key(rel, None),
             sparse=blocks is not None and blocks * 512 + _BLOCK < st.st_size,
             mode=stat.S_IMODE(st.st_mode), link=link, special=special,
         )
@@ -232,7 +234,7 @@ class Posix:
         except (FileNotFoundError, NotADirectoryError):
             return files, dirs, []
         except PermissionError:  # report the directory rather than fail the listing
-            return [FileMeta(rel_dir or ".", 0, special="permission-denied")], dirs, []
+            return [FileMeta(f"{rel_dir or '.'}/", 0, special="permission-denied")], dirs, []
         with entries:
             some: Iterable[os.DirEntry[str]] = entries
             if rest:
@@ -305,6 +307,8 @@ class Posix:
         try:
             os.link(path, final, follow_symlinks=False)  # fails if final exists: no race
         except OSError as exc:
+            if os.path.isdir(final):  # not a copy of this file, for --overwrite never to keep
+                raise IsADirectoryError(errno.EISDIR, "a folder has this name", final) from exc
             if exc.errno not in _NO_LINK:
                 raise
             if _there(final):
@@ -318,8 +322,8 @@ class Posix:
         setuid and setgid bits: the file belongs to whoever runs this, and would run as them."""
         try:
             os.chmod(tmp, meta.mode & 0o777 if meta.mode is not None else _FILE_MODE)
-            if meta.mtime:
-                ns = int(meta.mtime * 1e9)
+            ns = int(meta.mtime * 1e9) if meta.mtime_ns is None else meta.mtime_ns
+            if ns or meta.mtime_ns is not None:  # 0.0: the store does not say
                 os.utime(tmp, ns=(ns, ns))
             self._publish(tmp, final, no_clobber)
         except BaseException:
@@ -358,16 +362,17 @@ class Posix:
         os.makedirs(self.path(rel_dir), exist_ok=True)
 
     def flush(self) -> None:
-        dirs, self._dirs = self._dirs, set()
-        for d in dirs:
-            fd = os.open(d, os.O_RDONLY)
-            try:
-                os.fsync(fd)
-            except OSError as exc:  # some filesystems refuse fsync on directories
-                if exc.errno not in (errno.EINVAL, errno.EBADF, errno.ENOTSUP):
-                    raise
-            finally:
-                os.close(fd)
+        for d in list(self._dirs):
+            with contextlib.suppress(FileNotFoundError):  # deleted since, with what was in it
+                fd = os.open(d, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                except OSError as exc:  # some filesystems refuse fsync on directories
+                    if exc.errno not in (errno.EINVAL, errno.EBADF, errno.ENOTSUP):
+                        raise
+                finally:
+                    os.close(fd)
+            self._dirs.discard(d)  # one that fails is still to do
 
     def mpu_start(self, rel: str, attrs: Attrs, meta: FileMeta, crc: bool) -> str:
         upload_id = uuid.uuid4().hex[:16]
@@ -494,9 +499,10 @@ class Posix:
         path = self.path(rel)
         if version is None:
             os.unlink(path)
-            return
-        delete_aside(rel, version, path, self._tmp(path, aside(path)),
-                     lambda p: _version(os.stat(p)), os.rename, os.unlink, self._put_back)
+        else:
+            delete_aside(rel, version, path, self._tmp(path, aside(path)),
+                         lambda p: _version(os.stat(p)), os.rename, os.unlink, self._put_back)
+        self._dirs.add(os.path.dirname(path))
 
     def _put_back(self, taken: str, path: str) -> bool:
         """Give a file that a delete took aside its name back. False if there is none."""

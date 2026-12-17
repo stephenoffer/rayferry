@@ -44,7 +44,7 @@ These work with every command, including `scan`.
 | `--exclude GLOB` | Skip paths that match. Repeatable, and it wins over `--include`. |
 | `--min-size SIZE`, `--max-size SIZE` | Only files in this range. Units are binary: `512`, `64K`, `1.5G`, `10MiB`. |
 | `--min-age AGE`, `--max-age AGE` | Only files last modified at least, or at most, this long ago: `30s`, `15m`, `2h`, `7d`, `1w`. |
-| `--files-from FILE` | Only the paths in FILE, one per line, relative to SRC. `-` reads stdin and `#` starts a comment. Only their folders, or in S3 and Google Cloud Storage their names, are looked up, not all of SRC. |
+| `--files-from FILE` | Only the paths in FILE, one per line, relative to SRC. `-` reads stdin and `#` starts a comment: write `./#name` for a name that begins with one. Spaces around a line are dropped. Only their folders, or in S3 and Google Cloud Storage their names, are looked up, not all of SRC. |
 | `--symlinks follow\|skip` | Default `follow`. Links to directories are never followed, so there are no loops. |
 | `--src-opt KEY=VALUE` | An option for the source store. See [stores](stores.md). |
 
@@ -77,8 +77,9 @@ source was modified after the destination was written.
 
 `never` leaves every existing file alone. On S3, Google Cloud Storage, Azure and most filesystems
 the write itself is conditional, so a file that someone else creates during the run isn't replaced
-either. fsspec stores only get a check just before the write, and so do files of 256 MiB or more on
-Google Cloud Storage, which has no conditional way to complete an upload.
+either. fsspec stores only get a check just before the write, and so do S3-compatible stores with
+`conditional=false`, and files of 256 MiB or more on Google Cloud Storage, which has no conditional
+way to complete an upload.
 
 ## What `sync` deletes
 
@@ -89,6 +90,7 @@ at the source finds nothing, and each name is looked up again just before it is 
 - Names the source has but can't copy, such as archived objects, FIFOs and skipped links.
 - Names under a source directory that can't be read or is a link. The directory is reported.
 - Names that differ from one at the source only in case, if the destination ignores case.
+- Files at the destination in an archive storage class or tier.
 - The run's own state directory and profile.
 
 If your filters select no files at the source, nothing is deleted, because an empty source is more
@@ -106,11 +108,11 @@ directory](#state-directory).
 |---|---|
 | `-q`, `--quiet` | No progress lines and no one-line summary. |
 | `-v`, `--verbose` | Log what the controller is doing every 30 seconds, and each estimate it lowers. |
-| `--json-progress` | One JSON progress object per second on stdout, before the summary. |
+| `--json-progress` | One line of JSON per second on stdout. `event` says what a line is: `progress`, or `summary` for the last one. |
 | `--version` | Print the version. |
 
-Progress and logs go to stderr. Stdout carries only JSON. Its fields are described in the
-[Python API](python-api.md#the-summary).
+Progress and logs go to stderr. Stdout carries only JSON: the summary, also when the run stops
+early. Its fields are described in the [Python API](python-api.md#the-summary).
 
 The exit code is 0 if everything was copied, 1 if not, and 2 for a mistake in the command. It is 1
 when a file failed, when the run stopped early, and when a file that holds data was left out: an

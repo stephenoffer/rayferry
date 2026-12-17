@@ -1,4 +1,5 @@
-"""Renames where one step is not to be had, and parts of a file that changes underneath."""
+"""Renames where one step is not to be had, parts of a file that changes underneath, and what a
+filesystem must not be taken at its word for."""
 
 import errno
 import os
@@ -41,6 +42,70 @@ def fail_across(monkeypatch: pytest.MonkeyPatch, names: tuple[str, ...], code: i
             real(a, b, *args, **kw)
 
         monkeypatch.setattr(os, name, call)
+
+
+@pytest.mark.parametrize("ns", [0, 1, -1_500_000_000, 1_700_000_000_123_456_789])
+def test_a_copy_keeps_the_time_to_the_nanosecond(sides: Sides, ns: int) -> None:
+    """A float has room for some 200 ns of today's date, and 1970 was taken for no date."""
+    s, d, src, dst = sides
+    os.utime(src / "f", ns=(ns, ns))
+    kept = (src / "f").stat().st_mtime_ns  # some filesystems are coarser
+    d.copy(s, "f", meta(s), False)
+    d.write("g", b"content", {}, meta(s), False, None)
+    assert [(dst / name).stat().st_mtime_ns for name in "fg"] == [kept, kept]
+    d.write("h", b"", {}, FileMeta("h", 0), False, None)  # from a store that does not say
+    assert (dst / "h").stat().st_mtime > 1e9
+
+
+@pytest.mark.parametrize("no_clobber", [False, True])
+def test_a_folder_in_the_way_is_an_error(sides: Sides, no_clobber: bool) -> None:
+    """With --overwrite never, the file counted as one that was there already."""
+    s, d, _, dst = sides
+    (dst / "f").mkdir()
+    for write in (lambda: d.write("f", b"x", {}, FileMeta("f", 1), no_clobber, None),
+                  lambda: d.rename_from(s, "f", meta(s), no_clobber)):
+        with pytest.raises(IsADirectoryError):
+            write()
+    assert [p.name for p in dst.iterdir()] == ["f"] and meta(s).size == 7
+
+
+def test_a_filesystem_that_takes_nothing_is_an_error(
+        sides: Sides, monkeypatch: pytest.MonkeyPatch) -> None:
+    """It was asked again for ever."""
+    real, d, dst = os.pwrite, sides[1], sides[3]
+    monkeypatch.setattr(os, "pwrite", lambda fd, data, at: real(fd, data[:3], at))
+    d.write("part", b"0123456789", {}, FileMeta("part", 10), False, None)
+    assert (dst / "part").read_bytes() == b"0123456789"
+    monkeypatch.setattr(os, "pwrite", lambda fd, data, at: 0)
+    with pytest.raises(OSError, match="takes no more") as err:
+        d.write("none", b"0123456789", {}, FileMeta("none", 10), False, None)
+    assert d.classify(err.value).retryable and [p.name for p in dst.iterdir()] == ["part"]
+
+
+def test_deletes_are_made_durable_and_a_folder_that_fails_is_tried_again(
+        sides: Sides, monkeypatch: pytest.MonkeyPatch) -> None:
+    s, _, src, _ = sides
+    (src / "sub").mkdir()
+    (src / "sub" / "g").write_text("g")
+    real, synced, fails = os.fsync, list[int](), [True]
+
+    def fsync(fd: int) -> None:
+        if fails.pop() if fails else False:
+            raise OSError(errno.EIO, "Input/output error")
+        synced.append(os.fstat(fd).st_ino)
+        real(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    assert s.delete({rel: meta(s, rel).version for rel in ("f", "sub/g")}) == {}
+    with pytest.raises(OSError, match="Input/output"):
+        s.flush()
+    s.flush()
+    assert sorted(synced) == sorted(p.stat().st_ino for p in (src, src / "sub"))
+    s.flush()  # nothing is left to do
+    assert len(synced) == 2
+    s._dirs.add(str(src / "gone"))  # deleted since
+    s.flush()
+    assert not s._dirs
 
 
 @pytest.mark.parametrize("no_clobber", [False, True])

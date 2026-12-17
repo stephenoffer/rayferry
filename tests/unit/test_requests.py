@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 import requests
+from azure.storage.blob import BlobClient, StandardBlobTier
 from botocore.awsrequest import AWSResponse
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
@@ -18,6 +19,7 @@ from google.cloud import storage
 from requests.adapters import HTTPAdapter
 
 from rayferry.backends import gcs, s3
+from rayferry.backends.azure import Azure
 from rayferry.backends.base import Backend
 from rayferry.backends.gcs import GCS
 from rayferry.backends.posixfs import Posix
@@ -46,6 +48,93 @@ def test_a_copy_names_the_payer_and_both_owners() -> None:
         stub.add_response("upload_part_copy", {"CopyPartResult": {"ETag": '"p"'}}, {
             **both, "UploadId": "u", "PartNumber": 1, "CopySourceRange": "bytes=0-4"})
         assert dst.copy_part(src, "f", "u", 1, 0, 5, '"1"') == '"p"'
+
+
+def test_a_folder_marker_for_the_root_is_not_a_file() -> None:
+    """The console makes an object named "p/" for a folder p. It was listed as a file with no
+    name: a copy to a disk reported it and exited 1, and one to a bucket wrote to a wrong key."""
+    store = S3(Spec("s3://b/p", (REGION,)))
+    asked = {"Bucket": "b", "Prefix": "p/", "OptionalObjectAttributes": ["RestoreStatus"]}
+    with Stubber(store.client) as stub:
+        stub.add_response("list_objects_v2", {"IsTruncated": False}, {**asked, "StartAfter": "p/"})
+        stub.add_response("list_objects_v2", {"IsTruncated": False}, {**asked, "StartAfter": "p/a"})
+        assert store.list_range("", None, 10) == ([], False)
+        assert store.list_range("a", None, 10) == ([], False)
+
+
+def test_an_archived_object_is_copied_while_it_is_restored() -> None:
+    store, soon = bucket("b"), datetime.now(UTC) + timedelta(days=1)
+    told = {"none": None, "under way": {"IsRestoreInProgress": True},
+            "ready": {"IsRestoreInProgress": False, "RestoreExpiryDate": soon}}
+    objects = [{"Key": k, "Size": 1, "ETag": '"e"', "LastModified": soon, "StorageClass": "GLACIER",
+                **({"RestoreStatus": v} if v else {})} for k, v in told.items()]
+    with Stubber(store.client) as stub:
+        stub.add_response("list_objects_v2", {"IsTruncated": False, "Contents": objects})
+        assert {f.rel: f.special for f in store.list_range("", None, 10)[0]} == {
+            "none": "archived", "under way": "archived", "ready": ""}
+        for header, special in ((None, "archived"), ('ongoing-request="true"', "archived"),
+                                ('ongoing-request="false", expiry-date="..."', "")):
+            stub.add_response("head_object", {
+                "ContentLength": 1, "ETag": '"e"', "LastModified": soon, "StorageClass": "GLACIER",
+                **({"Restore": header} if header else {})})
+            found = store.head("f")
+            assert found is not None and found.special == special
+
+
+def test_other_stores_are_not_asked_about_restores() -> None:
+    for store in (bucket("b", ("endpoint_url", "http://ceph")), bucket("b--use1-az4--x-s3")):
+        assert "OptionalObjectAttributes" not in store.list_kw
+
+
+def test_a_store_without_conditional_writes_is_looked_at_first() -> None:
+    """With conditional=false, --overwrite never replaced whatever had turned up since the
+    listing, and did not say so."""
+    src, dst = bucket("s"), bucket("d", ("conditional", "false"))
+    writes = {"put_object": lambda: dst.write("f", b"12345", {}, F, True, None),
+              "copy_object": lambda: dst.copy(src, "f", F, True),
+              "complete_multipart_upload": lambda: dst.mpu_complete(
+                  "f", "u", [(1, '"01"', 5, None)], {}, F, None, True)}
+    for method, write in writes.items():
+        with Stubber(dst.client) as stub:
+            stub.add_client_error("head_object", "404")
+            stub.add_response(method, {})
+            write()
+            sent = {"ContentLength": 5, "ETag": '"2"', "LastModified": datetime.now(UTC)}
+            stub.add_response("head_object", sent)  # there now, and not what we made
+            if method.startswith("complete"):
+                stub.add_response("head_object", sent)
+            with pytest.raises(FileExistsError):
+                write()
+            stub.assert_no_pending_responses()
+
+
+@pytest.fixture
+def azure_copies(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[str, Any]]]:
+    copies: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(BlobClient, "upload_blob_from_url",
+                        lambda self, url, **kw: copies.append((url, kw)))
+    monkeypatch.setenv("SAS", "?sv=1&sig=abc")
+    return copies
+
+
+def test_a_sas_token_is_in_an_address_once(azure_copies: list[Any]) -> None:
+    """The SDK puts it there, and we did so again: Azure then refuses the signature."""
+    store = Azure(Spec("az://c/p", (("account", "acct"), ("sas_token_env", "SAS"))))
+    store.copy(store, "a?b", F, False)
+    [(url, _)] = azure_copies
+    assert url == "https://acct.blob.core.windows.net/c/p/a%3Fb?sv=1&sig=abc"
+
+
+def test_a_tier_is_set_as_the_sdk_takes_it(azure_copies: list[Any]) -> None:
+    """It takes an enum's member and no string: with any tier, every write failed. And copies
+    inside an account went to the account's own."""
+    options = (("account", "acct"), ("sas_token_env", "SAS"))
+    store = Azure(Spec("az://c/p", (*options, ("tier", "cool"))))
+    store.copy(store, "f", F, False)
+    assert azure_copies[0][1]["standard_blob_tier"] is StandardBlobTier.COOL
+    assert store.tier == {"standard_blob_tier": StandardBlobTier.COOL}
+    with pytest.raises(ValueError, match="tier must be one of"):
+        Azure(Spec("az://c/p", (*options, ("tier", "lukewarm"))))
 
 
 def test_tags_are_read_with_a_file_and_written_with_it() -> None:

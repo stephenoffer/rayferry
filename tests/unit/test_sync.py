@@ -219,7 +219,8 @@ class FakeRay:
     def __init__(self, answers: dict[str, Any]) -> None:
         self.answers, self.sent, self.cancelled = answers, [], []
 
-    def wait(self, refs: list[Any], num_returns: int) -> tuple[list[Any], list[Any]]:
+    def wait(self, refs: list[Any], num_returns: int, timeout: float,
+             ) -> tuple[list[Any], list[Any]]:
         return refs[:1], refs[1:]
 
     def get(self, ref: tuple[int, str]) -> Any:
@@ -256,7 +257,7 @@ def mirrored(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answers: dict[str,
 
     store = SimpleNamespace(spec=None, caps=SimpleNamespace(seekable=False))
     sync.mirror(SimpleNamespace(ledger=ledger, nodes=nodes, lost=lost, src=store, dst=store,
-                                max_cpus=None,
+                                max_cpus=None, tell=lambda: None,
                                 cfg=CFG, plan=SimpleNamespace(empty=lambda: True)), None)
     return ray, ledger
 
@@ -274,7 +275,7 @@ def test_a_scan_that_fails_everywhere_deletes_nothing_and_says_so(
         monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: Exception) -> None:
     _, ledger = mirrored(monkeypatch, tmp_path, {N1: error, N2: error})
     assert ledger.counts["failed"] == 1 and ledger.counts["removed"] == 0
-    assert "stopped after deleting 0 files" in ledger.failures[0]["detail"]
+    assert "stopped after deleting 0 files" in ledger.failures.first[0]["detail"]
 
 
 def test_a_sync_into_its_own_source_says_why_it_deleted_nothing(
@@ -282,7 +283,7 @@ def test_a_sync_into_its_own_source_says_why_it_deleted_nothing(
     """Each node that saw it was given up, and the reason said that no usable nodes were left."""
     ray, ledger = mirrored(monkeypatch, tmp_path, {N1: sync.Found(count=1, nested=True)})
     assert ray.sent == [N1] and ledger.counts["removed"] == 0
-    assert "the source is inside the destination" in ledger.failures[0]["detail"]
+    assert "the source is inside the destination" in ledger.failures.first[0]["detail"]
 
 
 def test_half_a_cpu_is_not_enough_for_another_scan(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -291,7 +292,7 @@ def test_half_a_cpu_is_not_enough_for_another_scan(monkeypatch: pytest.MonkeyPat
     nodes = {n: SimpleNamespace(id=n, alive=True) for n in (N1, N2)}
     for max_cpus, at_once in ((1.5, 1), (2, 2), (None, 4)):
         ray.sent.clear()
-        disp = SimpleNamespace(nodes=nodes, max_cpus=max_cpus)
+        disp = SimpleNamespace(nodes=nodes, max_cpus=max_cpus, tell=lambda: None)
         next(sync._everywhere(disp, ray, list(range(9)), ()))
         assert len(ray.sent) == at_once
 

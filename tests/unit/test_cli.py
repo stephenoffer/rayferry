@@ -3,11 +3,12 @@
 import argparse
 import json
 import os
+from pathlib import Path
 from typing import Any
 
 import pytest
 
-from rayferry import cli
+from rayferry import TransferError, cli
 from rayferry.cli import describe, duration, eta, size
 
 
@@ -37,6 +38,8 @@ def test_one_line_summary() -> None:
                            "30 same, 2 failed; see /tmp/st/failures.parquet")
     assert describe({**s, "failed": 0, "special": 4}).endswith(
         "30 same, 4 left out; see /tmp/st/failures.parquet")
+    assert describe({**s, "failed": 0, "vanished": 1}).endswith(
+        "30 same, 1 vanished; see /tmp/st/failures.parquet")
     assert describe({**s, "dry_run": True, "failed": 0}) == (
         "rayferry: would copy 1,200 files, 5.0 GB; 30 same")
     assert describe({**s, "failed": 0, "removed": 3}).endswith(
@@ -59,12 +62,13 @@ def test_a_mistake_in_an_option_exits_2_and_says_so(
 
 
 def test_time_left_follows_whichever_of_bytes_and_files_is_slower() -> None:
-    p = {"bytes": 8e9, "bytes_resumed": 90e9, "bytes_planned": 100e9,
+    p = {"listing": False, "bytes": 8e9, "bytes_resumed": 90e9, "bytes_planned": 100e9,
          "bytes_per_s": 1e9,  # bytes: 2 s left, as an earlier attempt sent 90 GB
          "files": 400_000, "files_planned": 1_000_000}  # files at 2,000/s: 300 s left
     assert eta(p, 2000.0) == "  ~5 min left"
     assert eta(p, 0.0) == "  ~2 s left"
     assert eta({**p, "files": 1_000_000}, 2000.0) == ""
+    assert eta({**p, "listing": True}, 2000.0) == "  still listing"  # the totals still grow
 
 
 def test_only_the_summary_reaches_stdout(monkeypatch: pytest.MonkeyPatch,
@@ -95,6 +99,67 @@ def test_the_exit_code_says_whether_everything_was_copied(
     assert cli.main(["copy", "/a", "/b", "-q"]) == code
     assert cli.main(["copy", "/a", "/b", "-q", "--dry-run"]) == code
     assert cli.main(["scan", "/a", "-q"]) == 0  # nothing was to be copied
+
+
+DONE = {"files": 1, "bytes": 1, "seconds": 1.0, "bytes_per_s": 1.0, "failed": 0,
+        "files_planned": 1, "bytes_planned": 1, "state_dir": "/tmp/st", "status": "complete"}
+
+
+def test_every_line_of_json_progress_says_what_it_is(
+        monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]) -> None:
+    """The summary came last in many lines, so a program could not read the output by line."""
+    def fake(src: str, dst: str, progress: Any, **kw: Any) -> dict[str, Any]:
+        progress({"t": 1.0, "files": 0})
+        return DONE
+
+    monkeypatch.setattr(cli, "transfer", fake)
+    assert cli.main(["copy", "/a", "/b", "--json-progress"]) == 0
+    assert [json.loads(line) for line in capfd.readouterr().out.splitlines()] == [
+        {"event": "progress", "t": 1.0, "files": 0}, {"event": "summary", **DONE}]
+
+
+@pytest.mark.parametrize("as_json", [False, True])
+@pytest.mark.parametrize("terminated", [False, True])
+def test_a_run_that_stops_still_prints_its_summary(
+        as_json: bool, terminated: bool, monkeypatch: pytest.MonkeyPatch,
+        capfd: pytest.CaptureFixture[str]) -> None:
+    stopped = {**DONE, "status": "stopped"}
+
+    def fake(src: str, dst: str, **kw: Any) -> dict[str, Any]:
+        error = TransferError("stopped: interrupted", stopped)
+        if terminated:
+            raise SystemExit(15) from error
+        raise error
+
+    monkeypatch.setattr(cli, "transfer", fake)
+    args = ["copy", "/a", "/b", *(["--json-progress"] if as_json else [])]
+    if terminated:
+        with pytest.raises(SystemExit):
+            cli.main(args)
+    else:
+        assert cli.main(args) == 1
+    out, err = capfd.readouterr()
+    assert json.loads(out) == ({"event": "summary", **stopped} if as_json else stopped)
+    assert "copied 1 files" in err
+
+
+def test_a_missing_package_is_no_traceback(monkeypatch: pytest.MonkeyPatch,
+                                           capfd: pytest.CaptureFixture[str]) -> None:
+    def fake(src: str, dst: str, **kw: Any) -> dict[str, Any]:
+        raise ModuleNotFoundError("boto3 is not installed")
+
+    monkeypatch.setattr(cli, "transfer", fake)
+    assert cli.main(["copy", "s3://a", "/b"]) == 1
+    assert capfd.readouterr().err == "rayferry: boto3 is not installed\n"
+
+
+def test_a_list_of_files_has_one_to_a_line(monkeypatch: pytest.MonkeyPatch,
+                                           tmp_path: Path) -> None:
+    given: dict[str, Any] = {}
+    monkeypatch.setattr(cli, "transfer", lambda src, dst, **kw: given.update(kw) or DONE)
+    (tmp_path / "list").write_bytes("# wanted\r\n a b \r\n\n./#c\nd\u2028e\n".encode())
+    cli.main(["copy", "/a", "/b", "--files-from", str(tmp_path / "list")])
+    assert given["files_from"] == ["a b", "./#c", "d\u2028e"]
 
 
 def test_limits_reach_the_transfer(monkeypatch: pytest.MonkeyPatch) -> None:

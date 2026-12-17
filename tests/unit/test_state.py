@@ -258,6 +258,26 @@ def test_a_killed_run_has_listed_all_but_the_last_minutes(
     assert len(list((tmp_path / "state").glob("copied-*.parquet"))) == 1  # before save()
 
 
+def test_a_run_in_which_everything_fails_does_not_fill_the_driver(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ledger, "PACKED", 100)
+    book = Ledger(State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {}))
+    for i in range(250):
+        book.record(f"f{i}", "failed", "denied")
+        assert len(book.failures.latest) < 100
+    book.removed.add(*({"rel": f"r{i}"} for i in range(30)))
+    s = book.summary(1.0)
+    assert s["first_problems"] == [f"failed: f{i}: denied" for i in range(10)]
+    assert s["first_removed"] == [f"r{i}" for i in range(10)] and s["failed"] == 250
+    book.save()
+    assert pq.read_table(tmp_path / "state" / "failures.parquet").to_pylist() == [
+        {"rel": f"f{i}", "outcome": "failed", "detail": "denied"} for i in range(250)]
+    assert pq.read_table(tmp_path / "state" / "removed.parquet")["rel"].to_pylist() == [
+        f"r{i}" for i in range(30)]
+    Ledger(State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {})).save()
+    assert not list((tmp_path / "state").glob("*.parquet"))  # nothing failed in this one
+
+
 @pytest.mark.parametrize(("error", "kept"), [
     ("gone: https://me:s3cret@host/f", "gone: https://me@host/f"),
     ("gone: https://me@corp.com:s3cret@host/f", "gone: https://me@corp.com@host/f"),
@@ -269,7 +289,7 @@ def test_errors_are_written_down_without_passwords(error: str, kept: str) -> Non
     """fsspec's "not found" for a web address is the whole address."""
     book = scanned()
     book.record("f", "failed", error)
-    assert book.failures[0]["detail"] == kept
+    assert book.failures.first[0]["detail"] == kept
     assert "s3cret" not in str(book.summary(1.0, stopped="sftp://me:s3cret@host is gone"))
 
 

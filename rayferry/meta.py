@@ -88,6 +88,7 @@ class FileMeta:
     rel: str  # path relative to the root, '/'-separated
     size: int
     mtime: float = 0.0  # source modification time (POSIX mtime, object LastModified)
+    mtime_ns: int | None = None  # the same to the nanosecond, where the store keeps it so
     changed: float = 0.0  # when this entry was last written (POSIX ctime, LastModified)
     version: str | None = None  # etag, generation, or "ino:mtime_ns:size" for POSIX
     type_key: str = "binary||"

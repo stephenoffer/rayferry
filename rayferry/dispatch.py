@@ -60,7 +60,7 @@ from rayferry.pack import (
 from rayferry.plan import Plan
 from rayferry.probe import Preflight
 from rayferry.roots import RootLost
-from rayferry.scan import ScanConfig, Work, covers
+from rayferry.scan import ScanConfig, Work, covers, refused
 from rayferry.state import State
 from rayferry.worker import run_unit
 
@@ -105,7 +105,7 @@ class Dispatcher:
         self.model, self.verify, self.progress = model, verify, progress
         self.ledger = Ledger(state, manifest)
         self.plan = Plan(route, src, state, self.ledger, move, verify,
-                         lambda rel, size: covers(rel, size, cfg))
+                         lambda rel, size: covers(rel, size, cfg), lambda f: refused(f, cfg))
         self.nodes: dict[str, cluster.Node] = {}
         self.flights: dict[Any, Flight] = {}
         self.ep_res: dict[str, Resource] = {}
@@ -120,6 +120,8 @@ class Dispatcher:
         self.rejected: dict[str, float] = {}  # node id -> when to check it again
         self.uid = self.rotation = 0
         self.started = self.ticked = time.monotonic()
+        self.told = 0.0  # when progress was last reported
+        self.phases: dict[str, float] = {}  # seconds each took; some overlap
         self.given_up, self.failing = 0, 0.0  # ops, since one last worked, and since when
         self.dropped = ""  # why the last node was given no more work
         self.explore_until = self.next_discover = self.next_report = 0.0
@@ -577,8 +579,14 @@ class Dispatcher:
         self.state.flush(now)
         self.ledger.timeline(now - self.started, self.nodes, self.ep_res, self.ep_used,
                              self.ep_users)
-        if self.progress:
-            self.progress(self.ledger.progress(now - self.started))
+        self.tell()
+
+    def tell(self, last: bool = False) -> None:
+        """Report progress, about once a second, and the last word when all is done."""
+        now = time.monotonic()
+        if self.progress and (last or now - self.told > 0.9):
+            self.told = now
+            self.progress(self.ledger.progress(now - self.started, self.listing.open))
 
     def _report(self, now: float) -> None:
         """Log the controller's state every 30 s (-v); warn if work waits but nothing runs."""
@@ -675,6 +683,8 @@ class Dispatcher:
                 self._tick(now)
                 self._speculate(now)
                 self._overdue(now)
+            if not self.listing.open:
+                self.phases.setdefault("list", now - self.started)
             if not self.stopping:
                 self._list()
                 if not self.cfg.dry_run:
@@ -696,6 +706,7 @@ class Dispatcher:
                 elif ref in self.flights:
                     self._on_unit(ref)
         self.cancel()
+        self.phases["copy"] = time.monotonic() - self.started
 
     def _waiting(self) -> bool:
         """Whether a unit is out that must be waited for. Not one whose twin has finished its
@@ -726,5 +737,10 @@ class Dispatcher:
         self.joining.clear()
 
     def summary(self, **extra: Any) -> dict[str, Any]:
-        return self.ledger.summary(time.monotonic() - self.started, nodes=len(self.nodes),
-                                   stopped=self.stopping, **self.plan.summary(), **extra)
+        t = time.monotonic() - self.started
+        copied = self.phases.setdefault("copy", t)
+        if self.cfg.mirror:
+            self.phases["delete"] = t - copied
+        return self.ledger.summary(t, nodes=len(self.nodes), stopped=self.stopping,
+                                   phases={k: round(v, 2) for k, v in self.phases.items()},
+                                   **self.plan.summary(), **extra)

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import re
 import time
 from bisect import bisect_right
 from collections.abc import Iterator
@@ -21,7 +22,7 @@ import pyarrow as pa
 import ray
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import Backend, shown, unsafe
+from rayferry.backends.base import Backend, ours, shown, unsafe
 from rayferry.meta import FileMeta, Spec
 from rayferry.pack import LIMITS, queue_of
 from rayferry.roots import confirm, leads_inside, local_root
@@ -33,6 +34,7 @@ WALK_CHUNK = 16  # directories handed to one follow-up task
 SPLIT = 100_000  # entries of one directory from which several tasks list it
 FEW = 8  # files looked up singly in a folder, rather than by listing it
 NAMES = 1_000  # names one task looks for, of a list of files to copy
+FILTERED = "it changed during the run, and the filters leave it out now"
 LOW, BASE, WIDTH = 0x20, 0x7E - 0x20 + 3, 6  # printable ASCII digits for range boundaries
 
 
@@ -63,7 +65,6 @@ class ScanConfig:
     move: bool = False
     mirror: bool = False
     case_insensitive: bool = False
-    dst_posix: bool = False
     dst_dirs: bool = False  # the destination's names are paths through directories
     max_key: int = 1024
     dst_prefix_bytes: int = 0
@@ -136,6 +137,7 @@ def to_table(files: list[FileMeta]) -> pa.Table:
         "rel": [f.rel for f in files],
         "size": pa.array([f.size for f in files], pa.int64()),
         "mtime": [f.mtime for f in files],
+        "mtime_ns": pa.array([f.mtime_ns for f in files], pa.int64()),
         "changed": [f.changed for f in files],
         "version": [f.version for f in files],
         "type_key": [f.type_key for f in files],
@@ -149,9 +151,9 @@ def to_table(files: list[FileMeta]) -> pa.Table:
 
 def from_table(table: pa.Table) -> list[FileMeta]:
     return [
-        FileMeta(rel=r["rel"], size=r["size"], mtime=r["mtime"], changed=r["changed"],
-                 version=r["version"], type_key=r["type_key"], crc32c=r["crc32c"],
-                 sparse=r["sparse"], mode=r["mode"], link=r["link"],
+        FileMeta(rel=r["rel"], size=r["size"], mtime=r["mtime"], mtime_ns=r["mtime_ns"],
+                 changed=r["changed"], version=r["version"], type_key=r["type_key"],
+                 crc32c=r["crc32c"], sparse=r["sparse"], mode=r["mode"], link=r["link"],
                  attrs=tuple(tuple(a) for a in json.loads(r["attrs"])) if r["attrs"] else ())
         for r in table.to_pylist()
     ]
@@ -159,7 +161,7 @@ def from_table(table: pa.Table) -> list[FileMeta]:
 
 def needs_copy(src: FileMeta, dst: FileMeta | None, cfg: ScanConfig) -> bool:
     """Whether the overwrite policy wants this file sent."""
-    if dst is None or dst.special:
+    if dst is None or dst.special not in ("", "archived"):  # that one is there, in its own class
         return True
     if cfg.overwrite == "never":
         return False
@@ -178,8 +180,12 @@ def needs_copy(src: FileMeta, dst: FileMeta | None, cfg: ScanConfig) -> bool:
 
 def _ours(rel: str) -> bool:
     """rayferry's own marker and temporary files, which are never copied."""
-    base = rel.rpartition("/")[2]
-    return base.startswith(".") and ".rayferry-" in base
+    return ours(rel.rpartition("/")[2])
+
+
+def _key(rel: str, cfg: ScanConfig) -> str:
+    """A name as the destination tells it from others."""
+    return rel.lower() if cfg.case_insensitive else rel
 
 
 def _under(rel: str, tops: tuple[str, ...], cfg: ScanConfig) -> bool:
@@ -208,6 +214,24 @@ def fits(f: FileMeta, cfg: ScanConfig) -> bool:
             and (cfg.modified_before is None or f.mtime <= cfg.modified_before))
 
 
+def reaches(rel_dir: str, cfg: ScanConfig) -> bool:
+    """Whether the filters could select a file below a folder that cannot be listed to see."""
+    if rel_dir == ".":  # the root
+        return True
+    if _under(rel_dir, cfg.skip, cfg) or (cfg.folders is not None and rel_dir not in cfg.folders):
+        return False
+    if any(fnmatch.fnmatchcase(f"{rel_dir}/\0", p) for p in cfg.exclude):  # all that is in it
+        return False
+    begin = [re.split(r"[*?[]", p, maxsplit=1)[0] for p in cfg.include]
+    return not begin or any(b.startswith(f"{rel_dir}/") or f"{rel_dir}/".startswith(b)
+                            for b in begin)
+
+
+def refused(f: FileMeta, cfg: ScanConfig) -> str:
+    """Why a file that has changed since it was listed is not to be copied any more, or ""."""
+    return _problem(f, cfg, set()) or ("" if fits(f, cfg) else FILTERED)
+
+
 def covers(rel: str, size: int, cfg: ScanConfig) -> bool:
     """Whether the filters take in a file known only by name and size. Not if they ask its age."""
     return (wanted(rel, cfg) and cfg.min_size <= size
@@ -227,11 +251,11 @@ def _problem(f: FileMeta, cfg: ScanConfig, dirs: set[str]) -> str:
     if f.size > cfg.max_object:
         return "too-large"
     if cfg.dst_prefix_bytes + len(f.rel.encode()) > cfg.max_key or (
-            (cfg.dst_posix or cfg.dst_dirs) and any(
-                len(part.encode()) > 255 for part in f.rel.split("/"))):
+            cfg.dst_dirs and any(len(part.encode()) > 255 for part in f.rel.split("/"))):
         return "name-too-long"
-    if cfg.dst_posix and f.rel in dirs:
-        return "file-dir-conflict"  # a key that is also a prefix ("a" and "a/b")
+    if cfg.dst_dirs and (f.rel.endswith("/") or _key(f.rel, cfg) in dirs):
+        return "file-dir-conflict"  # a key that is also a prefix ("a" and "a/b"), or is named
+        # like one and holds data
     return ""
 
 
@@ -243,24 +267,27 @@ class _Collector:
     def __init__(self) -> None:
         self.small: list[FileMeta] = []
         self.info = ScanInfo()
-        self.hist = [[0, 0] for _ in LIMITS]
         self.parents: set[str] = set()
 
     def decide(self, src: list[FileMeta], dst: list[FileMeta], cfg: ScanConfig,
                subdirs: tuple[str, ...] = ()) -> None:
         existing = {f.rel: f for f in dst}
-        dirs = set(subdirs)
-        if cfg.dst_posix:
+        dirs = {_key(d, cfg) for d in subdirs}
+        if cfg.dst_dirs:
             for f in src:
-                parts = f.rel.split("/")
+                parts = _key(f.rel, cfg).split("/")
                 dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
         lowered: set[str] = set()
         self.info.listed += sum(not _ours(f.rel) for f in src)
         for f in sorted(src, key=lambda m: m.rel):
+            if f.special and f.rel.endswith("/"):  # a folder whose files are not listed
+                if reaches(f.rel.rstrip("/"), cfg):
+                    self.info.special.append((f.rel, f.special))
+                continue
             if not wanted(f.rel, cfg):
                 continue
-            if cfg.dst_posix and f.rel.endswith("/") and not unsafe(f.rel):  # a directory marker
-                self.parents.add(f.rel.rstrip("/"))
+            if cfg.dst_dirs and f.rel.endswith("/") and not f.size and not unsafe(f.rel):
+                self.parents.add(f.rel.rstrip("/"))  # a folder's marker
                 continue
             if not fits(f, cfg):
                 continue
@@ -279,16 +306,29 @@ class _Collector:
                     self.info.large.append(f)
                 else:
                     self.small.append(f)
-                    q = queue_of(f.size)
-                    self.hist[q][0] += 1
-                    self.hist[q][1] += f.size
 
     def result(self, dst: Backend, cfg: ScanConfig) -> tuple[pa.Table, ScanInfo]:
-        if cfg.dst_posix and not cfg.dry_run:
+        info, blocked = self.info, dict[str, str]()
+        if cfg.dst_dirs and not cfg.dry_run:
             for rel_dir in sorted(self.parents):
-                dst.mkdir(rel_dir)
-        self.info.hist = [(c, b) for c, b in self.hist]
-        return to_table(self.small), self.info
+                try:
+                    dst.mkdir(rel_dir)
+                except (FileExistsError, NotADirectoryError):  # a file has its name, or one above:
+                    blocked[rel_dir] = "file-dir-conflict"  # listed elsewhere, or there before
+                except PermissionError:
+                    blocked[rel_dir] = "cannot-make-folder"
+        if blocked:
+            info.special += [(f.rel, blocked[parent(f.rel)]) for f in (*self.small, *info.large)
+                             if parent(f.rel) in blocked]
+            self.small = [f for f in self.small if parent(f.rel) not in blocked]
+            info.large = [f for f in info.large if parent(f.rel) not in blocked]
+        hist = [[0, 0] for _ in LIMITS]
+        for f in self.small:
+            q = queue_of(f.size)
+            hist[q][0] += 1
+            hist[q][1] += f.size
+        info.hist = [(c, b) for c, b in hist]
+        return to_table(self.small), info
 
 
 class Page(NamedTuple):
@@ -300,7 +340,9 @@ class Page(NamedTuple):
 
 def starts(b: Backend, cfg: ScanConfig) -> list[Work]:
     """Where to begin listing a store, for what the filters can select in it."""
-    if not b.caps.seekable:
+    # A folder at a time, too, where case does not count: two names that differ only in case, or
+    # folders above them that do, are then found side by side.
+    if not b.caps.seekable or cfg.case_insensitive:
         return [Work(dirs=("",))]
     if cfg.single:  # just the keys around that name
         return [Work(lo=cfg.single[:-1], hi=cfg.single, ranged=True)]
@@ -338,6 +380,11 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
         left += [Work(dirs=(at,), budget=work.budget, rest=part) for part in more]
         dirs = [d for d in dirs if not _under(d, cfg.skip, cfg)
                 and (cfg.folders is None or d in cfg.folders)]
+        if cfg.case_insensitive:
+            first: dict[str, str] = {}
+            twins = {d for d in sorted(dirs) if first.setdefault(d.lower(), d) != d}
+            files = files + [FileMeta(f"{d}/", 0, special="case-conflict") for d in sorted(twins)]
+            dirs = [d for d in dirs if d not in twins]
         yield Page(files, dirs, at, part=bool(rest or more))
         rest = ()
         listed += len(files)
@@ -417,7 +464,7 @@ def scan_task(src: Spec, dst: Spec, work: Work, cfg: ScanConfig) -> tuple[pa.Tab
     root = local_root(src)
     # Where only pages in turn can be asked for at both ends, as between two Azure containers,
     # to look each file up would take longer than to list all of the directory at each.
-    split = s.caps.dirs or d.caps.dirs or d.caps.seekable
+    split = (s.caps.dirs or d.caps.dirs or d.caps.seekable) and not cfg.case_insensitive
     for page in pages(s, work, cfg, out.info.work, split):
         files = page.files
         if cfg.move and root is not None:  # moving its target away would break the link
