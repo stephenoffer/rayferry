@@ -254,12 +254,18 @@ class S3:
         root, base = self._base(), self._base(rel_dir)
         files: list[FileMeta] = []
         dirs: list[str] = []
-        pages = self.client.get_paginator("list_objects_v2").paginate(
-            Bucket=self.bucket, Prefix=base, Delimiter="/", **self.read_kw)
-        for page in pages:
+        pages = self.client.get_paginator("list_objects_v2").paginate
+        for page in pages(Bucket=self.bucket, Prefix=base, Delimiter="/", **self.read_kw):
             files += [self._meta(o["Key"][len(root):], o) for o in page.get("Contents", [])
                       if o["Key"] != base]
-            dirs += [p["Prefix"][len(root):].rstrip("/") for p in page.get("CommonPrefixes", [])]
+            for prefix in (p["Prefix"] for p in page.get("CommonPrefixes", [])):
+                if prefix != f"{base}/":
+                    dirs.append(prefix[len(root):].rstrip("/"))
+                    continue
+                # Names such as "a//b": no folder has an empty name, so take all of them now.
+                for below in pages(Bucket=self.bucket, Prefix=prefix, **self.read_kw):
+                    files += [self._meta(o["Key"][len(root):], o)
+                              for o in below.get("Contents", [])]
         return files, dirs
 
     def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:

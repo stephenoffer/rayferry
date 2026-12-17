@@ -43,7 +43,8 @@ def default_dir(src: Spec, dst: Spec) -> str:
     A new password does not make it another place."""
     places = [f"{side}{k}={v}" for side, spec in (("src.", src), ("dst.", dst))
               for k, v in spec.options if k in PLACE_OPTIONS]
-    key = hashlib.sha256("\n".join([redact(src.uri), redact(dst.uri), *places]).encode())
+    key = hashlib.sha256("\n".join([redact(src.uri), redact(dst.uri), *places]).encode(
+        "utf-8", "surrogateescape"))
     return os.path.join(os.path.expanduser("~"), ".rayferry", key.hexdigest()[:16])
 
 

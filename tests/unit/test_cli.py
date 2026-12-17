@@ -93,6 +93,8 @@ def test_the_exit_code_says_whether_everything_was_copied(
          "files_planned": 1, "bytes_planned": 1, "state_dir": "/tmp/st", "status": status}
     monkeypatch.setattr(cli, "transfer", lambda src, dst, **kw: s)
     assert cli.main(["copy", "/a", "/b", "-q"]) == code
+    assert cli.main(["copy", "/a", "/b", "-q", "--dry-run"]) == code
+    assert cli.main(["scan", "/a", "-q"]) == 0  # nothing was to be copied
 
 
 def test_limits_reach_the_transfer(monkeypatch: pytest.MonkeyPatch) -> None:

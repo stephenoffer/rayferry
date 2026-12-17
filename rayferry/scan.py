@@ -20,7 +20,7 @@ import pyarrow as pa
 import ray
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import Backend, unsafe
+from rayferry.backends.base import Backend, shown, unsafe
 from rayferry.meta import FileMeta, Spec
 from rayferry.pack import LIMITS, queue_of
 from rayferry.roots import confirm, leads_inside, local_root
@@ -210,6 +210,8 @@ def covers(rel: str, size: int, cfg: ScanConfig) -> bool:
 def _problem(f: FileMeta, cfg: ScanConfig, dirs: set[str]) -> str:
     if f.special:
         return f.special
+    if shown(f.rel) != f.rel:
+        return "not-utf8"  # Arrow tables cannot hold it, nor can object stores
     if cfg.dst_dirs and unsafe(f.rel):
         return "unsafe-name"
     if _under(f.rel, cfg.reserved, cfg):
