@@ -316,6 +316,20 @@ def test_a_late_unit_larger_than_the_limit_still_has_a_twin(sim: Sim) -> None:
     assert sent == [late, late]
 
 
+def test_a_beaten_unit_that_still_hangs_does_not_hold_up_other_twins(sim: Sim) -> None:
+    """It can hang for two minutes after its twin has done the work, and was counted as busy."""
+    d, sent = sim(nodes=3, copy=True)
+    for _ in range(2):
+        d.plan.add(small(10, MiB))
+        d._share()
+        d._fill(1.0)
+    beaten, late = sent
+    d.ep_res["s3://b|w|ops"].cap = 1.1 * late.cand.demand["s3://b|w|ops"]
+    beaten.done = beaten.twinned = True
+    d._speculate(1e6)
+    assert sent == [beaten, late, late]
+
+
 def test_a_twin_stays_within_max_gbps(sim: Sim) -> None:
     """It ran at the pace of the first, so near its end a run could write at twice the cap."""
     d, sent = sim(nodes=2, max_bps=1e6)

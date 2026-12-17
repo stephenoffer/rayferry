@@ -382,12 +382,12 @@ class Dispatcher:
         return not (any(q.count) or self.plan.waiting or self.plan.streams or any(
             large.remaining for large in q.open.values()))
 
-    def _serves(self, cand: Candidate, late: list[Flight]) -> bool:
-        """Whether the stores have requests to spare for a twin. What late units were to ask
-        for is not counted, as they hang: one could keep its own twin from being sent."""
+    def _serves(self, cand: Candidate, hung: list[Flight]) -> bool:
+        """Whether the stores have requests to spare for a twin. What hung units were to ask
+        for is not counted, as they send nothing: one could keep its own twin waiting."""
         for k, need in cand.demand.items():
             if k.endswith("|ops"):
-                used = self.ep_used.get(k, 0.0) - sum(f.cand.demand.get(k, 0.0) for f in late)
+                used = self.ep_used.get(k, 0.0) - sum(f.cand.demand.get(k, 0.0) for f in hung)
                 if used > 1e-6 and used + need > self.ep_res[k].cap:
                     return False
         return True
@@ -401,14 +401,15 @@ class Dispatcher:
         if self.listing.busy or len(self.nodes) < 2 or self.route.rename or not (
                 self.ledger.remaining_fraction() <= 0.05 or (stores and self._all_sent())):
             return
-        late = [f for f in {id(f): f for f in self.flights.values()}.values()
-                if not f.done and now - f.sent > 2 * f.unit.predicted + 1]
-        for flight in late:
+        # One that is done is here still because its original hangs, and has been beaten.
+        hung = [f for f in {id(f): f for f in self.flights.values()}.values()
+                if f.done or now - f.sent > 2 * f.unit.predicted + 1]
+        for flight in hung:
             parts = flight.unit.queue == RANGE and stores
             files = flight.unit.queue < RANGE and not flight.unit.no_clobber
-            if flight.twinned or not (parts or files) or not self._serves(flight.cand, late) or (
-                    self._excess(flight.cand) > 1):  # over --max-gbps
-                continue
+            if flight.done or flight.twinned or not (parts or files) or (
+                    not self._serves(flight.cand, hung) or self._excess(flight.cand) > 1):
+                continue  # the last: over --max-gbps
             busy = set(map(id, flight.refs.values()))
             spare = [n for n in self.nodes.values() if n.alive and id(n) not in busy
                      and n.running < n.cpu and n.held + flight.unit.num_cpus <= n.limit
