@@ -15,7 +15,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from itertools import islice
 
-from rayferry.backends.base import Caps, MiB
+from rayferry.backends.base import POOL, Caps, MiB
 from rayferry.meta import FileMeta, Op, OpKind
 from rayferry.model import Model
 
@@ -31,6 +31,8 @@ COPY_THREADS = 128  # an op that moves no bytes here only waits on the store's r
 MAX_FILES = 5000
 MAX_META = 16  # one thread each: a slow request holds up no more than 15 others
 OVERHEAD = 160 * MiB  # a worker process before any data: 130-150 MiB measured
+CONNECTION = 1.4 * MiB  # a thread and its connection, where no data passes through it, for
+CONNECTIONS = 220  # so many: threads past that share what the others have allocated
 STREAM_CHUNK = 64 * MiB  # what a STREAM op reads and writes at a time
 _STREAMED = (OpKind.FILE, OpKind.PART, OpKind.STREAM)
 _SERVER = (OpKind.COPY, OpKind.COPY_PART, OpKind.RENAME)
@@ -58,7 +60,8 @@ def footprint(threads: int, held: int) -> int:
     """Memory a unit uses whose threads each hold up to `held` bytes of a file. As measured:
     about half of them have a second copy of their bytes at any moment, to join, checksum or
     read back, and the one at its peak a third."""
-    return OVERHEAD + int(held * (1.5 * threads + 1))
+    return OVERHEAD + int(held * (1.5 * threads + 1) if held else (
+        min(threads, CONNECTIONS) * CONNECTION))
 
 
 def memory_for(threads: int, held: int) -> int:
@@ -67,7 +70,9 @@ def memory_for(threads: int, held: int) -> int:
 
 def threads_in(budget: float, held: int) -> int:
     """The most threads for which that stays within the budget; at least one."""
-    return max(1, int(((budget - OVERHEAD) / held - 1) / 1.5)) if held else COPY_THREADS
+    if not held and budget >= footprint(CONNECTIONS, 0):
+        return POOL
+    return max(1, int((budget - OVERHEAD - held) / (1.5 * held or CONNECTION)))
 
 
 def part_size(remaining: int, used: int, target: int, caps: Caps) -> int:
@@ -131,7 +136,7 @@ def threads_for(cost: tuple[float, float, int, int, int, int], n_ops: int, mem_b
     k = min(0.7 * seconds / max(cpu, 1e-6), threads_in(mem_budget, held))
     if nbytes:
         k = min(k, proc_cap * seconds / nbytes)
-    return int(max(1, min(k, MAX_THREADS if nbytes else COPY_THREADS, n_ops, most)))
+    return int(max(1, min(k, MAX_THREADS if nbytes else most, n_ops, most)))
 
 
 @dataclass

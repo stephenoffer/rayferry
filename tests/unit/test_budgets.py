@@ -102,6 +102,38 @@ def test_max_connections_holds_for_the_whole_cluster(sim: Sim, most: int) -> Non
     assert 0.6 * most < threads <= most
 
 
+@pytest.mark.parametrize("most", [100, 900, 1000, 1500])
+def test_max_connections_is_used_in_full_by_one_machine(sim: Sim, most: int) -> None:
+    """Only whole units go out: in units of 256, a limit of 1,000 would give 768."""
+    d, sent = sim(copy=True, max_connections=most)
+    d.plan.add(small(100_000, 200 * MiB))
+    d._share()
+    d._fill(1.0)
+    assert 0.95 * most <= sum(f.unit.threads for f in sent) <= most
+
+
+@pytest.mark.parametrize(("nodes", "most"), [(1, 256), (2, 256), (4, 136), (8, 128)])
+def test_few_machines_have_more_copies_out_each(sim: Sim, nodes: int, most: int) -> None:
+    """A node runs a unit per CPU. At 128 copies each, one machine asked S3 for a quarter of
+    what it allows and took five times as long as eight, its CPUs idle."""
+    d, sent = sim(nodes=nodes, copy=True)
+    d.plan.add(small(100_000, 200 * MiB))
+    d._share()
+    for now in range(1, 4):
+        d._fill(now)
+    assert max(f.unit.threads for f in sent) == most
+    rate = sum(f.cand.demand["s3://b|w|ops"] for f in sent)
+    assert rate > 0.5 * d.ep_res["s3://b|w|ops"].cap
+    assert all(n.running <= 32 for n in d.nodes.values())  # each is a process
+    d.ep_res["s3://b|w|ops"].cap = math.inf  # as for a disk, whose copies need CPU
+    assert d._most_threads() == 128
+    d.ep_res["s3://b|w|ops"].cap = 3500.0
+    d.dst.caps = replace(S3, pool=50)  # --dst-opt max_pool=50
+    assert d._most_threads() == 50
+    d.nodes.clear()  # all lost: the run ends with a message, not a division by zero
+    d._fill(4.0)
+
+
 def test_a_node_without_room_is_not_asked_again_for_each_unit(
         sim: Sim, monkeypatch: pytest.MonkeyPatch) -> None:
     d, sent = sim(nodes=3)
@@ -288,6 +320,21 @@ def test_the_end_begins_once_everything_is_sent(sim: Sim, copy: bool) -> None:
     assert (len(sent) > first) is copy
 
 
+@pytest.mark.parametrize("copy", [True, False])
+def test_one_machine_sends_stuck_copies_again_itself(sim: Sim, copy: bool) -> None:
+    """It never did, and its last seconds went on waiting for a few slow requests. Through the
+    machine, the second try would take its network from the first."""
+    d, sent = sim(nodes=1, copy=copy)
+    d.plan.add(small(10, MiB))
+    d._share()
+    d._fill(1.0)
+    [late] = sent
+    for _ in range(2):
+        d._speculate(1e6)
+    assert sent == ([late, late] if copy else [late])
+    assert d.nodes["0"].running == len(sent)
+
+
 def test_a_twin_waits_while_the_store_is_at_its_limit(sim: Sim) -> None:
     d, sent = sim(nodes=2, copy=True)
     d.plan.add(small(10, MiB))
@@ -377,8 +424,9 @@ def test_copies_inside_a_store_are_not_paced(sim: Sim) -> None:
 
 
 # Peak memory of one unit in a fresh worker on Linux and macOS: MiB a thread, threads, MiB used.
+# None a thread: copies inside S3.
 MEASURED = [(0.01, 16, 149), (8, 1, 169), (8, 4, 219), (8, 16, 475), (64, 1, 327), (64, 4, 853),
-            (64, 16, 1894)]
+            (64, 16, 1894), (0, 1, 176), (0, 128, 338), (0, 256, 425), (0, 512, 466)]
 
 
 @pytest.mark.parametrize(("size", "threads", "peak"), MEASURED)

@@ -33,6 +33,7 @@ from botocore.exceptions import ConnectionError as BotoConnectionError
 
 from rayferry.backends.base import (
     CHANGED,
+    POOL,
     Attrs,
     Caps,
     GiB,
@@ -177,8 +178,9 @@ class S3:
         if role:
             core.register_component("credential_provider", CredentialResolver(
                 [_Role(core, role, option(spec, "external_id"))]))
+        pool = int(option(spec, "max_pool") or POOL)
         config = Config(
-            max_pool_connections=int(option(spec, "max_pool", "128") or 128),
+            max_pool_connections=pool,
             retries={"max_attempts": 1, "mode": "standard"},  # rayferry owns retries
             connect_timeout=10,
             read_timeout=float(option(spec, "read_timeout", "120") or 120),
@@ -227,7 +229,7 @@ class S3:
             max_object=int(option(spec, "max_object", str(default_max)) or default_max),
             seekable=not express, conditional=flag(spec, "conditional", True),
             native_crc=flag(spec, "checksums", True), key_limit=1024, delete_batch=1000,
-            copy_part=True,
+            copy_part=True, pool=pool,
             # Stores that only resemble S3 may not know the header: there, when asked to.
             always_crc=flag(spec, "checksums", self.aws and not express),
             checks=flag(spec, "checksums", True),

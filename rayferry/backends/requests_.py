@@ -8,6 +8,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from requests.utils import DEFAULT_CA_BUNDLE_PATH
 
+from rayferry.backends.base import POOL
 from rayferry.backends.net import share
 
 
@@ -16,7 +17,7 @@ class Adapter(HTTPAdapter):
     REQUESTS_CA_BUNDLE is set."""
 
     def __init__(self, ca: str | None) -> None:
-        super().__init__(pool_connections=64, pool_maxsize=64, max_retries=0)
+        super().__init__(pool_connections=64, pool_maxsize=POOL, max_retries=0)
         share(self.poolmanager)
         self.ca = ca
 

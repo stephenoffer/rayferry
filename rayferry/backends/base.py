@@ -19,6 +19,8 @@ from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec
 
 Attrs = Mapping[str, str]
 MiB = 1 << 20
+POOL = 256  # connections a worker process keeps open: one for each thread a unit can have. With
+# 512, one machine copied 11 TB inside S3 more slowly, and 1.1 TB no faster.
 GiB = 1 << 30
 TiB = 1 << 40
 
@@ -56,6 +58,7 @@ class Caps:
     dirs: bool = False  # names are paths through real directories, where ".." means something
     always_crc: bool = False  # is sent that CRC32C with every write, --verify checksum or not
     checks: bool = True  # a write that comes with a CRC32C fails if something else arrived
+    pool: int = POOL  # connections kept: a thread without one makes a new one for each request
 
 
 class Writer(Protocol):

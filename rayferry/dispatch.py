@@ -27,7 +27,7 @@ from ray.exceptions import (
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from rayferry import cluster
-from rayferry.backends.base import Backend, hush
+from rayferry.backends.base import POOL, Backend, hush
 from rayferry.control import SHORT, Resource, Signal, step
 from rayferry.ledger import Ledger
 from rayferry.listing import Listing
@@ -183,11 +183,24 @@ class Dispatcher:
             return TARGET
         return min(TARGET, max(0.5, TARGET * self.ledger.remaining_fraction() / 0.1))
 
+    def _most_threads(self) -> int:
+        """Threads one unit may have. A node runs no more units than it has CPUs, and a copy
+        inside a store only waits for a reply: the fewer CPUs there are, the more requests each
+        unit must have out to keep the store busy. One machine ran 32 units of 128, used 3 of its
+        32 CPUs and asked S3 for a fifth of what it allows."""
+        most, ops = COPY_THREADS, self.ep_res.get(f"{self.route.dst_ep}|w|ops")
+        if self.route.copy and ops and math.isfinite(ops.cap):  # a disk has no such limit
+            cpus = sum(n.cpu for n in self.nodes.values()) or 1.0  # all nodes may be lost
+            most = min(POOL, max(most, int(ops.cap * TARGET / cpus)))
+        most = min(most, self.src.caps.pool, self.dst.caps.pool)
+        if self.max_connections is not None:  # a share for each node, in units that fill it
+            share = max(1, self.max_connections // max(1, len(self.nodes)))
+            most = share // math.ceil(share / most)
+        return most
+
     def _candidates(self, node: cluster.Node) -> list[Candidate]:
         q, plan, route, model = self.plan.queues, self.plan, self.route, self.model
-        # With a limit on connections, a share for each node; without, what one unit may use.
-        most = COPY_THREADS if self.max_connections is None else min(
-            COPY_THREADS, max(1, self.max_connections // len(self.nodes)))
+        most = min(self._most_threads(), node.threads)
         out = [meta_candidate(q, route, model, most)] if q.meta else []
         budget, proc, target = node.mem_budget(), node.unit_cap(byte_dims(route)), self._target()
         if self.capped:
@@ -353,9 +366,11 @@ class Dispatcher:
             used[k] = used.get(k, 0.0) + sign * v if users[k] > 0 else 0.0
 
     def _fill(self, now: float) -> None:
-        # Copied inside the store, a unit takes up to COPY_THREADS parts, so several files, and
-        # a node runs many units: what holds it back should be the store, not files to open.
-        self.plan.open_uploads(max(8, (64 if self.route.copy else 2) * len(self.nodes)), max(
+        # Copied inside the store, a unit takes a part for each of its threads, so several files,
+        # and a node runs many units: what holds it back should be the store, not files to open.
+        files = max(64 * len(self.nodes), self._most_threads()) if self.route.copy else max(
+            8, 2 * len(self.nodes))
+        self.plan.open_uploads(files, max(
             (n.ray_mem for n in self.nodes.values() if n.alive), default=math.inf))
         idle = not self.listing.busy and not self._waiting()
         self.plan.flush_deletes(self.src.caps.delete_batch, idle)
@@ -400,7 +415,8 @@ class Dispatcher:
         copies them: it puts the same bytes in the same place of the same upload. There a twin
         costs the nodes next to nothing, so the end begins once everything has been sent."""
         stores = self.route.copy and not self.cfg.dst_dirs
-        if self.listing.busy or len(self.nodes) < 2 or self.route.rename or not (
+        alone = len(self.nodes) < 2  # a twin there has its own process, so its own connections
+        if self.listing.busy or (alone and not stores) or self.route.rename or not (
                 self.ledger.remaining_fraction() <= 0.05 or (stores and self._all_sent())):
             return
         # One that is done is here still because its original hangs, and has been beaten.
@@ -413,10 +429,11 @@ class Dispatcher:
                     not self._serves(flight.cand, hung) or self._excess(flight.cand) > 1):
                 continue  # the last: over --max-gbps
             busy = set(map(id, flight.refs.values()))
-            spare = [n for n in self.nodes.values() if n.alive and id(n) not in busy
+            spare = [n for n in self.nodes.values() if n.alive and (alone or id(n) not in busy)
                      and n.running < n.cpu and n.held + flight.unit.num_cpus <= n.limit
                      and n.mem_held + flight.unit.memory <= n.mem_limit()
                      and flight.unit.num_cpus <= self._left()
+                     and flight.unit.threads <= n.threads
                      and self._connects(flight.unit.threads)]
             if spare:
                 flight.twinned = True

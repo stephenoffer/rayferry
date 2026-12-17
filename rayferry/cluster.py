@@ -18,7 +18,7 @@ import rayferry
 from rayferry.backends.base import GiB
 from rayferry.control import Breaker, Resource, Signal
 from rayferry.meta import Seen, Spec
-from rayferry.probe import Counters, NodeProbe, Preflight
+from rayferry.probe import MANY, Counters, NodeProbe, Preflight
 from rayferry.roots import local_root, sample
 
 RATES = ("rx", "tx", "disk_r", "disk_w")
@@ -122,6 +122,7 @@ class Node:
     probe: Any
     res: dict[str, Resource]
     limit: float  # num_cpus rayferry may hold here; shrinks if others use the node
+    threads: int = MANY  # most that a unit may have here
     sig: Signal = field(default_factory=Signal)
     breaker: Breaker = field(default_factory=Breaker)
     held: float = 0.0
@@ -220,4 +221,7 @@ def new_node(info: NodeInfo, probe: Any, pf: Preflight) -> Node:
                         ceiling=0.9 * pf.mem_limit),
         "proc": Resource(500e6, floor=50e6),
     }
-    return Node(info.id, info.cpu, info.memory, probe, res, limit=info.cpu)
+    # Containers can allow few threads in all. Half are for Ray, which has dozens a worker.
+    threads = min(pf.threads / 2 / max(info.cpu, 1), pf.files - 100)
+    return Node(info.id, info.cpu, info.memory, probe, res, limit=info.cpu,
+                threads=max(1, int(threads)))
