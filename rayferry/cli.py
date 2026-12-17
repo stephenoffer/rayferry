@@ -89,7 +89,7 @@ def _parser() -> argparse.ArgumentParser:
         c.add_argument("--src-opt", type=pair, action="append", default=[],
                        metavar="KEY=VALUE", help="an option for the source store")
         c.add_argument("--json-progress", action="store_true",
-                       help="one JSON object per second on stdout")
+                       help="one line of JSON per second on stdout, and the summary as the last")
         c.add_argument("-q", "--quiet", action="store_true", help="no progress lines")
         c.add_argument("-v", "--verbose", action="store_true")
     return p
@@ -101,7 +101,7 @@ class Progress:
 
     def __call__(self, p: dict[str, Any]) -> None:
         if self.as_json:
-            print(json.dumps(p), file=self.out, flush=True)
+            print(json.dumps({"event": "progress", **p}), file=self.out, flush=True)
             return
         now = time.monotonic()
         if now - self.last < 5.0:
@@ -111,13 +111,16 @@ class Progress:
         print(f"[{p['t']:7.0f}s] {p['files']:,}/{p['files_planned']:,} files  "
               f"{(p['bytes'] + p['bytes_resumed']) / GB:,.1f}/{p['bytes_planned'] / GB:,.1f} GB  "
               f"{p['bytes_per_s'] / GB:.2f} GB/s  {files_per_s:,.0f} files/s  "
-              f"same {p['same']:,}  failed {p['failed']:,}{eta(p, files_per_s)}",
+              f"same {p['same']:,}  failed {p['failed']:,}"
+              + (f"  removed {p['removed']:,}" if p["removed"] else "") + eta(p, files_per_s),
               file=sys.stderr, flush=True)
 
 
 def eta(p: dict[str, Any], files_per_s: float) -> str:
     """Time left at the current rates: whichever of bytes and files will take longer, since
     a run of many small files can have its bytes done long before its files."""
+    if p["listing"]:  # and nobody knows how much there is
+        return "  still listing"
     left = [(p[f"{k}_planned"] - done) / rate for k, done, rate in
             (("bytes", p["bytes"] + p["bytes_resumed"], p["bytes_per_s"]),
              ("files", p["files"], files_per_s)) if rate > 0]
@@ -149,7 +152,8 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
     files = None
     if args.files_from:
         with args.files_from as f:
-            files = [line for line in f.read().splitlines() if not line.lstrip().startswith("#")]
+            lines = (line.strip() for line in f.read().split("\n"))
+            files = [line for line in lines if line and not line.startswith("#")]
     common: dict[str, Any] = {
         "include": args.include, "exclude": args.exclude, "symlinks": args.symlinks,
         "src_options": dict(args.src_opt), "min_size": args.min_size,
@@ -158,6 +162,13 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
         "progress": None if args.quiet and not args.json_progress else Progress(
             args.json_progress, out),
     }
+
+    def report(summary: dict[str, Any]) -> None:
+        if not args.quiet:
+            print(describe(summary), file=sys.stderr)
+        print(json.dumps({"event": "summary", **summary}) if args.json_progress
+              else json.dumps(summary, indent=1), file=out, flush=True)
+
     try:
         if args.command == "scan":  # pair with an empty in-memory destination: everything counts
             summary = transfer(args.src, "memory://rayferry-scan", dry_run=True, **common)
@@ -171,12 +182,16 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
                 max_connections=args.max_connections, manifest=args.manifest,
                 mirror=args.command == "sync", max_delete=getattr(args, "max_delete", None),
                 **common)
-    except (TransferError, ValueError) as exc:  # ValueError: options that make no sense
+    except (TransferError, ValueError, ImportError) as exc:
+        if isinstance(exc, TransferError) and exc.summary:
+            report(exc.summary)
         print(f"rayferry: {exc}", file=sys.stderr)
-        return 2 if isinstance(exc, ValueError) else 1
-    if not args.quiet:
-        print(describe(summary), file=sys.stderr)
-    print(json.dumps(summary, indent=1), file=out, flush=True)
+        return 2 if isinstance(exc, ValueError) else 1  # 2: options that make no sense
+    except SystemExit as exc:  # told to stop, by SIGTERM
+        if isinstance(exc.__cause__, TransferError) and exc.__cause__.summary:
+            report(exc.__cause__.summary)
+        raise
+    report(summary)
     if args.command == "scan":  # it copies nothing, and a real destination may take every name
         return 0
     return 0 if summary["status"] == "complete" else 1
@@ -188,11 +203,11 @@ def describe(s: dict[str, Any]) -> str:
     planned = f"{s['files_planned']:,} files, {s['bytes_planned'] / GB:,.1f} GB"
     done = (f"{s['files']:,} files, {s['bytes'] / GB:,.1f} GB in {s['seconds']:,.0f} s "
             f"({s['bytes_per_s'] * 8 / GB:.2f} Gbit/s)")
-    names = {"same": "same", "skipped": "skipped", "failed": "failed", "special": "left out",
-             "deleted": "deleted", "removed": "removed"}
+    names = {"same": "same", "skipped": "skipped", "vanished": "vanished", "failed": "failed",
+             "special": "left out", "deleted": "deleted", "removed": "removed"}
     rest = ", ".join(f"{s[k]:,} {name}" for k, name in names.items() if s.get(k))
     see = f"{s['state_dir']}/failures.parquet" if (
-        s.get("failed") or s.get("special")) and not s.get("dry_run") else (
+        s.get("failed") or s.get("special") or s.get("vanished")) and not s.get("dry_run") else (
         f"{s['state_dir']}/removed.parquet" if s.get("removed") else "")
     return f"rayferry: {verb} {planned if s.get('dry_run') else done}" + (
         f"; {rest}" if rest else "") + (f"; see {see}" if see else "")

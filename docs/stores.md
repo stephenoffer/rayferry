@@ -50,7 +50,7 @@ rayferry copy /mnt/data az://container/data \
 | `sse`, `kms_key_id` | Server-side encryption, and the KMS key for it |
 | `bucket_key` | `true` uses an S3 Bucket Key, which saves KMS requests |
 | `sse_c_key_env` | Variable holding a customer-provided encryption key |
-| `conditional` | `false` for stores without conditional writes |
+| `conditional` | `false` for stores without conditional writes. `--overwrite never` then looks for the file just before each write. |
 | `checksums` | `false` for stores that reject CRC32C checksums. `true` sends one with every write to a store other than AWS, which AWS gets anyway. |
 | `max_object` | Largest object the store accepts, in bytes |
 | `max_pool`, `read_timeout` | Connections per worker process (128), and seconds to wait for data (120) |
@@ -75,7 +75,7 @@ rayferry copy /mnt/data az://container/data \
 | `account` | Storage account for `az://` addresses. `AZURE_STORAGE_ACCOUNT` works too. |
 | `account_url` | Full address of the account, such as a private one or an emulator |
 | `ca_bundle` | Path to a certificate bundle |
-| `tier` | Access tier for each blob written |
+| `tier` | Access tier for each blob written: `Hot`, `Cool`, `Cold` or `Archive` |
 | `account_key_env`, `sas_token_env`, `connection_string_env` | Variables holding a key, a SAS token or a connection string |
 
 Azure support is tested against the Azurite emulator, not yet against Azure itself.
@@ -107,8 +107,9 @@ file has been replaced since, it stays and is reported.
 
 If a store gives no size for a file, the file stays and is reported.
 
-HDFS and SMB haven't been tested against real servers. A copy to SMB or WebHDFS can't replace a file
-that already exists: it is reported as failed.
+HDFS and SMB haven't been tested against real servers. A rename there doesn't replace a file that
+already exists, so a copy first gives the old file another name, then puts the new one in place, and
+then deletes the old one. For a moment in between, no file has the name.
 
 Three gaps are left:
 
@@ -149,7 +150,7 @@ longer matches. To copy it anyway, set `checksums=false` on the destination.
 | S3, Google Cloud Storage | The store compares the CRC32C with what it stored and rejects a mismatch. |
 | Filesystem | The file is read back and compared. |
 | Azure | Each request carries an MD5 that Azure checks. The CRC32C is kept in the blob's metadata. |
-| fsspec | No check at the destination. |
+| fsspec | No checksum at the destination. Its size is compared, whatever you ask for. |
 
 A copy made inside a store never passes through Rayferry, so there is nothing for it to checksum.
 Add `--server-side never` if you want every byte read and checked.

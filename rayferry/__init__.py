@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -18,7 +19,12 @@ log = logging.getLogger("rayferry")
 
 
 class TransferError(Exception):
-    """The transfer could not start, or stopped before finishing (it can be resumed)."""
+    """The transfer could not start, or stopped before finishing (it can be resumed). Then
+    summary says what it had done."""
+
+    def __init__(self, message: str, summary: dict[str, Any] | None = None) -> None:
+        super().__init__(message)
+        self.summary = summary
 
 
 def _normalize(uri: str) -> str:
@@ -35,8 +41,9 @@ class Roots:
     single: str  # the source was one file: its name
 
 
-def _roots(src: str, dst: str, src_kind: str) -> Roots:
-    """Where to list and write, for a source directory or a single source file."""
+def _roots(src: str, dst: str, src_kind: str, folder: bool = False) -> Roots:
+    """Where to list and write, for a source directory or a single source file, which goes into
+    dst if that is a folder already."""
     from rayferry.backends.base import redact
 
     single = ""
@@ -46,7 +53,7 @@ def _roots(src: str, dst: str, src_kind: str) -> Roots:
     if src_kind == "file":  # copy one file into dst, or onto dst if dst names the same file
         head, _, single = src.rpartition("/")
         src = head or "/"
-        if dst.rpartition("/")[2] == single:
+        if dst.rpartition("/")[2] == single and not folder and not dst.endswith(f"://{single}"):
             dst = dst.rpartition("/")[0] or "/"
     return Roots(src, dst, single)
 
@@ -113,6 +120,7 @@ def transfer(
     max_cpus caps the Ray CPUs held across the cluster, to leave the rest to other work, and
     max_connections the threads that copy, each with a connection to a store.
     manifest writes every file copied to copied-*.parquet in the state directory.
+    progress is called about once a second, and once more at the end.
     The summary's status is complete, or partial if files failed or could not be copied.
     Re-running the same command resumes: the paired listing skips finished files and open
     multipart uploads continue from their recorded parts.
@@ -128,19 +136,28 @@ def transfer(
     from rayferry.scan import ScanConfig, scan_task, starts
     from rayferry.state import State, default_dir, hold
 
-    _check(overwrite, verify, move, mirror, max_cpus, max_connections)
+    begun = time.monotonic()
+    _check(move, mirror, {"overwrite": overwrite, "verify": verify, "server_side": server_side,
+                          "symlinks": symlinks},
+           {"max_cpus": max_cpus, "max_connections": max_connections, "max_gbps": max_gbps,
+            "max_delete": max_delete, "min_size": min_size, "max_size": max_size,
+            "min_age": min_age, "max_age": max_age})
     filters = _filters(include, exclude, min_size, max_size, min_age, max_age, files_from)
+    folder = dst.endswith("/")
     src, dst = _normalize(src), _normalize(dst)
     src_opts = tuple(sorted({**(src_options or {}), "symlinks": symlinks}.items()))
-    mode = cluster.connect()
-    kind = open_backend(Spec(src, src_opts)).stat_root()
+    dst_opts = tuple(sorted((dst_options or {}).items()))
+    # A mistake in an option or a name is found here, before Ray is looked for or started.
+    source, target = open_backend(Spec(src, src_opts)), open_backend(Spec(dst, dst_opts))
+    kind = source.stat_root()
     if kind == "missing":
         raise TransferError(f"source not found: {redact(src)}")
-    roots = _roots(src, dst, kind)
+    roots = _roots(src, dst, kind, folder or (
+        kind == "file" and target.caps.dirs and target.stat_root() == "dir"))
     if mirror and roots.single:
         raise ValueError("mirror needs a source directory, not a single file")
-    src_spec = Spec(roots.src, src_opts)
-    dst_spec = Spec(roots.dst, tuple(sorted((dst_options or {}).items())))
+    mode = cluster.connect()
+    src_spec, dst_spec = Spec(roots.src, src_opts), Spec(roots.dst, dst_opts)
     source, target = open_backend(src_spec), open_backend(dst_spec)
     where = Spec(_normalize(state_dir) if state_dir else default_dir(src_spec, dst_spec))
     own = {"state directory": open_backend(where)}
@@ -171,7 +188,7 @@ def transfer(
             overwrite=overwrite, run_start=state.start, resumed=state.resumed, skip=skip,
             reserved=reserved, single=roots.single, dry_run=dry_run, move=move,
             mirror=mirror,
-            dst_posix=dst_posix, dst_dirs=target.caps.dirs, max_key=target.caps.key_limit,
+            dst_dirs=target.caps.dirs, max_key=target.caps.key_limit,
             dst_prefix_bytes=len(key_prefix.encode("utf-8", "surrogateescape")) + 1,
             max_object=target.caps.max_object,
             **filters)
@@ -186,11 +203,13 @@ def transfer(
         if dst_posix:
             cfg = replace(cfg, case_insensitive=any(
                 pf.case_insensitive for _, _, pf in found.values()))
+            work = starts(source, cfg)
         # Where the store checks what it is sent, send what it needs to: that costs little.
         crc = verify == "checksum" or (target.caps.always_crc and not route.copy)
         disp = Dispatcher(source, target, route, cfg, state, model, crc, move,
                           max_gbps * 1.25e8 if max_gbps else None, progress, max_cpus,
                           max_connections, samples, manifest)
+        disp.phases["start"] = disp.started - begun
         if early:
             disp.listing.adopt(zip(work, early, strict=True))
         try:
@@ -205,6 +224,7 @@ def transfer(
             disp.run([] if early else work)
             if mirror and not disp.stopping:
                 sync.mirror(disp, max_delete)
+            disp.tell(last=True)
         except KeyboardInterrupt:
             disp.stopping = "interrupted"
         except SystemExit as exc:  # what Ray makes of SIGTERM: record the run, then go
@@ -218,38 +238,58 @@ def transfer(
         if held is not None:
             held.close()
     if disp.stopping:
-        error = TransferError(f"stopped: {summary['stopped']}. Re-run the same command to resume. "
-                              f"Summary: {json.dumps(summary)}")
+        error = TransferError(f"stopped: {summary['stopped']}. Re-run the same command to resume",
+                              summary)
         if leaving is None:
             raise error
         log.warning("%s", error)
-        raise leaving
+        raise leaving from error
     return summary
 
 
-def _check(overwrite: str, verify: str, move: bool, mirror: bool, max_cpus: float | None,
-           max_connections: int | None) -> None:
-    if overwrite not in ("never", "if-different", "always"):
-        raise ValueError(f"overwrite must be never, if-different or always, not {overwrite!r}")
-    if verify not in ("size", "checksum"):
-        raise ValueError(f"verify must be size or checksum, not {verify!r}")
+MODES = {"overwrite": ("if-different", "never", "always"), "verify": ("size", "checksum"),
+         "server_side": ("auto", "never"), "symlinks": ("follow", "skip")}
+
+
+def _check(move: bool, mirror: bool, modes: dict[str, str],
+           limits: dict[str, float | None]) -> None:
+    """Refuse options that make no sense. Most would have been taken for the default."""
+    for name, chosen in modes.items():
+        if chosen not in MODES[name]:
+            raise ValueError(f"{name} must be {' or '.join(MODES[name])}, not {chosen!r}")
+    for name, value in limits.items():
+        if value is None:
+            continue
+        if name == "max_gbps":
+            fits, what = value > 0, "more than 0"
+        elif name in ("max_cpus", "max_connections"):  # a listing takes one
+            fits, what = value >= 1, "at least 1"
+        else:
+            fits, what = value >= 0, "at least 0"
+        if not fits or value == math.inf:  # nan is none of these
+            raise ValueError(f"{name} must be a finite number, {what}, not {value:g}")
+    for what in ("size", "age"):
+        low, high = limits[f"min_{what}"], limits[f"max_{what}"]
+        if low is not None and high is not None and low > high:
+            raise ValueError(f"min_{what} is more than max_{what}: no file could be copied")
     if mirror and move:
         raise ValueError("mirror applies to a copy: a move leaves no source to mirror")
-    if max_cpus is not None and max_cpus < 1:
-        raise ValueError(f"max_cpus must be at least 1, not {max_cpus:g}: a listing takes one")
-    if max_connections is not None and max_connections < 1:
-        raise ValueError(f"max_connections must be at least 1, not {max_connections}")
+    if limits["max_delete"] is not None and not mirror:
+        raise ValueError("max_delete needs mirror: nothing else deletes at the destination")
 
 
 def _filters(include: Sequence[str], exclude: Sequence[str], min_size: int,
              max_size: int | None, min_age: float | None, max_age: float | None,
              files_from: Iterable[str] | None) -> dict[str, Any]:
     """The scan's file filters: ages become modification-time bounds from now."""
+    if isinstance(files_from, str):
+        raise ValueError("files_from takes the paths themselves, not the name of a file")
     now = time.time()
     files = None if files_from is None else frozenset(
-        p.strip().lstrip("/").removeprefix("./") for p in files_from if p.strip())
+        p.lstrip("/").removeprefix("./") for p in files_from if p)
+    include, exclude = ((g,) if isinstance(g, str) else tuple(g) for g in (include, exclude))
     return {
-        "include": tuple(include), "exclude": tuple(exclude), "min_size": min_size,
+        "include": include, "exclude": exclude, "min_size": min_size,
         "max_size": max_size, "modified_after": now - max_age if max_age is not None else 0.0,
         "modified_before": now - min_age if min_age is not None else None,
         "files": files, "folders": None if files is None else frozenset(
@@ -306,10 +346,12 @@ def _finish(disp: Any, state: Any, model: Any, target: Any, profile: str | None,
                 log.warning("could not abort the upload of %s: %s", rel, exc)
     summary = disp.summary(dry_run=dry_run, attempt=state.run["attempt"],
                            state_dir=redact(state.store.spec.uri), **extra)
+    begun = time.monotonic()
     disp.ledger.save()
     state.write_json("profile.json", model.to_json())
     if profile and not dry_run:
         with open(profile, "w") as f:
             json.dump(model.to_json(), f)
+    summary["phases"]["save"] = round(time.monotonic() - begun, 2)
     state.finish(summary, complete and not dry_run)
     return summary

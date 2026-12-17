@@ -81,6 +81,14 @@ _ACCESS_POINT = re.compile(  # "/" is part of it: arn:aws:s3:REGION:ACCOUNT:acce
     r"(arn:[^/]+:(?:accesspoint|outpost/[^/]+/accesspoint)[/:][^/]+)(?:/(.*))?")
 
 
+def _restored(obj: dict[str, Any]) -> bool:
+    """Whether an archived object has a copy that can be read for now. A listing says so in one
+    way, and a HEAD in another."""
+    status = obj.get("RestoreStatus", {})
+    return 'ongoing-request="false"' in obj.get("Restore", "") or (
+        "RestoreExpiryDate" in status and not status.get("IsRestoreInProgress"))
+
+
 def _attrs_from(resp: dict[str, Any]) -> dict[str, str]:
     out = {k: resp[v] for k, v in _HEADERS.items() if resp.get(v)}
     out.update({f"meta:{k}": v for k, v in (resp.get("Metadata") or {}).items()})
@@ -208,6 +216,8 @@ class S3:
         if not self.aws:
             self.client.meta.events.register("before-sign.s3.DeleteObjects", _content_md5)
         express = self.bucket.endswith(("--x-s3", "--xa-s3"))  # they list unsorted
+        self.list_kw: dict[str, Any] = {**self.read_kw, **(
+            {"OptionalObjectAttributes": ["RestoreStatus"]} if self.aws and not express else {})}
         # AWS allows 50 TB objects (10,000 parts of up to 5 GiB); compatible stores vary.
         default_max = 50 * 10**12 if not self.endpoint_url else 5 * TiB
         self.caps = Caps(
@@ -218,6 +228,7 @@ class S3:
             copy_part=True,
             # Stores that only resemble S3 may not know the header: there, when asked to.
             always_crc=flag(spec, "checksums", self.aws and not express),
+            checks=flag(spec, "checksums", True),
         )
 
     def key(self, rel: str) -> str:
@@ -231,7 +242,7 @@ class S3:
         storage_class = obj.get("StorageClass", "") or ""
         # A key ending in "/" (a directory marker) is an ordinary empty object between object
         # stores; the scan turns it into a directory for POSIX destinations.
-        special = "archived" if is_archived(storage_class) else ""
+        special = "archived" if is_archived(storage_class) and not _restored(obj) else ""
         modified = obj["LastModified"].timestamp()
         return FileMeta(
             rel=rel, size=obj.get("Size", obj.get("ContentLength", 0)), mtime=modified,
@@ -265,7 +276,7 @@ class S3:
         kw: dict[str, Any] = {"ContinuationToken": rest[0]} if rest else {}
         token, listed = None, 0
         for page in pages(Bucket=self.bucket, Prefix=base, Delimiter="/",
-                          MaxKeys=min(limit, 1000), **kw, **self.read_kw):
+                          MaxKeys=min(limit, 1000), **kw, **self.list_kw):
             files += [self._meta(o["Key"][len(root):], o) for o in page.get("Contents", [])
                       if o["Key"] != base]
             for prefix in (p["Prefix"] for p in page.get("CommonPrefixes", [])):
@@ -273,7 +284,7 @@ class S3:
                     dirs.append(prefix[len(root):].rstrip("/"))
                     continue
                 # Names such as "a//b": no folder has an empty name, so take all of them now.
-                for below in pages(Bucket=self.bucket, Prefix=prefix, **self.read_kw):
+                for below in pages(Bucket=self.bucket, Prefix=prefix, **self.list_kw):
                     files += [self._meta(o["Key"][len(root):], o)
                               for o in below.get("Contents", [])]
             token = page.get("NextContinuationToken")
@@ -284,8 +295,8 @@ class S3:
 
     def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
         root = self._base()
-        kw: dict[str, Any] = {"Bucket": self.bucket, "Prefix": root, **self.read_kw}
-        if lo:
+        kw: dict[str, Any] = {"Bucket": self.bucket, "Prefix": root, **self.list_kw}
+        if root or lo:  # past the root's own folder marker, too, which has no name under it
             kw["StartAfter"] = root + lo
         out: list[FileMeta] = []
         for page in self.client.get_paginator("list_objects_v2").paginate(**kw):
@@ -340,14 +351,21 @@ class S3:
             return SourceChanged(rel)
         return exc
 
+    def _absent(self, rel: str, no_clobber: bool) -> dict[str, str]:
+        """What to send so that a write replaces nothing. A store that cannot see to it gets a
+        look just before."""
+        if not no_clobber:
+            return {}
+        if not self.caps.conditional and self.head(rel) is not None:
+            raise FileExistsError(rel)
+        return {"IfNoneMatch": "*"} if self.caps.conditional else {}
+
     def write(
         self, rel: str, data: bytes, attrs: Attrs, meta: FileMeta, no_clobber: bool,
         crc: int | None,
     ) -> None:
         kw = {"Bucket": self.bucket, "Key": self.key(rel), "Body": data, **_headers(attrs),
-              **self.write_kw}
-        if no_clobber and self.caps.conditional:
-            kw["IfNoneMatch"] = "*"
+              **self.write_kw, **self._absent(rel, no_clobber)}
         if crc is not None and self.caps.native_crc:
             kw["ChecksumCRC32C"] = b64crc(crc)
         try:
@@ -393,15 +411,15 @@ class S3:
               "MultipartUpload": {"Parts": plist}, **self.read_kw, **self.sse_c}
         if checked and crc is not None:
             kw.update(ChecksumCRC32C=b64crc(crc), ChecksumType="FULL_OBJECT")
-        if no_clobber and self.caps.conditional:
-            kw["IfNoneMatch"] = "*"
         try:
-            self.client.complete_multipart_upload(**kw)
-        except ClientError as exc:
-            if self.classify(exc).kind in (Kind.NOT_FOUND, Kind.PRECONDITION) and (
+            self.client.complete_multipart_upload(**kw, **self._absent(rel, no_clobber))
+        except (ClientError, FileExistsError) as exc:
+            if self.classify(exc).kind in (Kind.NOT_FOUND, Kind.PRECONDITION, Kind.EXISTS) and (
                     self._made(rel, parts, meta.size, crc)):
                 self.mpu_abort(rel, upload_id)  # if it is still there, it is not needed
                 return
+            if isinstance(exc, FileExistsError):
+                raise
             raise self._exists_error(exc, rel, no_clobber) from exc
 
     def _made(self, rel: str, parts: Sequence[tuple[int, str, int, int | None]], size: int,
@@ -456,9 +474,8 @@ class S3:
     def copy(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
         assert isinstance(src, S3)
         kw = {"Bucket": self.bucket, "Key": self.key(rel), "MetadataDirective": "COPY",
-              **self._source(src, rel, meta.version), **self.write_kw}
-        if no_clobber and self.caps.conditional:
-            kw["IfNoneMatch"] = "*"
+              **self._source(src, rel, meta.version), **self.write_kw,
+              **self._absent(rel, no_clobber)}
         try:
             self.client.copy_object(**kw)
         except ClientError as exc:

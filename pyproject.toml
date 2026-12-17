@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "rayferry"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Copy, move and sync files between clouds, buckets and disks with every machine in a Ray cluster."
 readme = "README.md"
 license = "Apache-2.0"
@@ -30,6 +30,9 @@ Repository = "https://github.com/stephenoffer/rayferry"
 
 [project.scripts]
 rayferry = "rayferry.cli:main"
+
+[tool.hatch.version]
+path = "rayferry/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["rayferry"]

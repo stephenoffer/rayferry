@@ -150,20 +150,25 @@ class State:
         """Write rows, or remove the table when there are none: a rerun that fixed an earlier
         run's failures must not leave that run's list looking current. A dry run writes only
         tables marked dry, and removes none."""
-        if self.readonly and not (dry and rows):
+        out = io.BytesIO()
+        if rows:
+            # every column any row has: from_pylist would take only the first row's
+            keys = dict.fromkeys(k for row in rows for k in row)
+            pq.write_table(pa.Table.from_pydict({k: [row.get(k) for row in rows] for k in keys}),
+                           out)
+        self.write_parquet(name, out.getvalue(), dry)
+
+    def write_parquet(self, name: str, data: bytes, dry: bool = False) -> None:
+        """The same, of rows that are in Parquet's format already; no data is no rows."""
+        if self.readonly and not (dry and data):
             return
-        if not rows:
+        if not data:
             if patiently(self.store, self.store.delete, {name: None}):
                 log.warning("could not remove an earlier run's %s", name)
             return
-        # every column any row has: from_pylist would take only the first row's
-        keys = dict.fromkeys(k for row in rows for k in row)
-        table = pa.Table.from_pydict({k: [row.get(k) for row in rows] for k in keys})
-        out = io.BytesIO()
-        pq.write_table(table, out)
         if self.readonly and _private(self.store.spec) is None:
             patiently(self.store, self.store.mkdir, "")
-        patiently(self.store, self._write, name, out.getvalue(), dry)
+        patiently(self.store, self._write, name, data, dry)
 
     def upload_opened(self, rel: str, upload_id: str, size: int, version: str | None,
                       attrs: tuple[tuple[str, str], ...], crc: bool = False) -> None:

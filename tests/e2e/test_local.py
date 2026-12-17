@@ -198,6 +198,28 @@ def test_max_gbps_limits_what_is_written(tmp_path: Path, to: str) -> None:
     assert summary["seconds"] >= 4.0  # 40 MB at 10 MB/s
 
 
+def test_a_short_run_reports_its_end_and_how_long_each_phase_took(tmp_path: Path) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "dst").mkdir()
+    (tmp_path / "src" / "f").write_text("x")
+    (tmp_path / "dst" / "old").write_text("x")
+    told: list[dict[str, Any]] = []
+    s = transfer(str(tmp_path / "src"), str(tmp_path / "dst"), mirror=True, progress=told.append,
+                 state_dir=str(tmp_path / "state"))
+    assert (told[-1]["listing"], told[-1]["files"], told[-1]["removed"]) == (False, 1, 1)
+    assert set(s["phases"]) == {"start", "list", "copy", "delete", "save"}
+    assert s["phases"]["list"] <= s["phases"]["copy"] <= s["seconds"]
+    assert s["phases"]["copy"] + s["phases"]["delete"] == pytest.approx(s["seconds"], abs=0.02)
+
+
+def test_a_single_file_goes_into_a_folder_of_its_name(tmp_path: Path) -> None:
+    (tmp_path / "f").write_text("x")
+    (tmp_path / "dst" / "f").mkdir(parents=True)
+    summary = transfer(str(tmp_path / "f"), str(tmp_path / "dst" / "f"),
+                       state_dir=str(tmp_path / "state"))
+    assert summary["files"] == 1 and (tmp_path / "dst" / "f" / "f").read_text() == "x"
+
+
 @pytest.mark.parametrize("how", [KeyboardInterrupt, RuntimeError])
 def test_a_run_that_ends_early_leaves_nothing_running(tmp_path: Path,
                                                       how: type[BaseException]) -> None:
@@ -209,13 +231,40 @@ def test_a_run_that_ends_early_leaves_nothing_running(tmp_path: Path,
         if p["t"] >= 3:
             raise how("stop")
 
-    with pytest.raises((TransferError, RuntimeError), match=r"interrupted|stop"):
+    with pytest.raises((TransferError, RuntimeError), match=r"interrupted|stop") as stopped:
         transfer(str(tmp_path / "src"), str(tmp_path / "dst"), server_side="never",
                  max_gbps=0.04, progress=stop, state_dir=str(tmp_path / "state"))  # 20 s long
+    if isinstance(stopped.value, TransferError):
+        assert stopped.value.summary and stopped.value.summary["status"] == "stopped"
     deadline = time.monotonic() + 8
     while ray.available_resources().get("CPU") != ray.cluster_resources()["CPU"]:
         assert time.monotonic() < deadline
         time.sleep(0.1)
+
+
+def test_folders_are_made_in_a_store_that_needs_them(tmp_path: Path) -> None:
+    """Over SFTP only the files at the top were copied: the rest had no folder to go to."""
+    src, dst = tmp_path / "src", tmp_path / "new" / "dst"
+    for rel in ("top", "a/b/c/leaf", "a/other"):
+        (src / rel).parent.mkdir(parents=True, exist_ok=True)
+        (src / rel).write_text(rel)
+    summary = transfer(str(src), f"local://{dst}", state_dir=str(tmp_path / "state"))
+    assert summary["status"] == "complete" and digest(dst) == digest(src)
+    again = transfer(str(src), f"local://{dst}", state_dir=str(tmp_path / "state"))
+    assert (again["files"], again["same"]) == (0, 3)
+
+
+def test_a_file_and_a_folder_of_one_name_do_not_stop_the_run(tmp_path: Path) -> None:
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    (src / "a").mkdir(parents=True)
+    (src / "a" / "b").write_text("b")
+    (src / "c").write_text("c")
+    (dst / "c").mkdir(parents=True)
+    (dst / "a").write_text("a file")
+    summary = transfer(str(src), str(dst), state_dir=str(tmp_path / "state"))
+    assert summary["status"] == "partial"
+    assert (summary["special"], summary["failed"], summary["files"]) == (1, 1, 0)
+    assert (dst / "a").read_text() == "a file" and (dst / "c").is_dir()
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can read anything")
@@ -250,7 +299,8 @@ def test_a_run_told_to_stop_still_writes_its_summary(tmp_path: Path) -> None:
         if json.loads(line)["t"] >= 3:
             break
     run.send_signal(signal.SIGTERM)
-    run.stdout.read()
+    last = json.loads(run.stdout.read().splitlines()[-1])
+    assert (last["event"], last["status"]) == ("summary", "stopped")
     assert run.wait(60) != 0
     summary = json.loads((tmp_path / "state" / "summary.json").read_text())
     assert (summary["status"], summary["stopped"]) == ("stopped", "terminated")

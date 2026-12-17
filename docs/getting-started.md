@@ -28,7 +28,8 @@ rayferry copy s3://my-bucket/data /mnt/nvme/data
 ```
 
 Everything under the source lands under the destination with the same relative paths. If the source
-is a single file, it keeps its name and goes inside the destination.
+is a single file, it keeps its name and goes inside the destination. If the destination already ends
+in that name, it is taken for the file itself, unless it is an existing folder or ends in `/`.
 
 A progress line appears every 5 seconds, then a one-line summary. The full summary is printed to
 stdout as JSON, so `rayferry copy … | jq .bytes_per_s` works.

@@ -367,13 +367,13 @@ def test_a_file_whose_parts_fit_no_node_fails_and_says_so(sim: Sim) -> None:
     d, _ = sim(mem=8 * GiB)
     d.plan.add([FileMeta("huge", 40 * TiB, version="v"), FileMeta("big", 10 * GiB, version="v")])
     d._fill(1.0)
-    [f] = d.ledger.failures
+    [f] = d.ledger.failures.first
     assert f["rel"] == "huge" and "parts of at least 4.1 GiB" in f["detail"]
     assert list(d.plan.queues.open) == ["big"]
     d, _ = sim(mem=8 * GiB, copy=True)  # a store's own copy holds nothing here
     d.plan.add([FileMeta("huge", 40 * TiB, version="v")])
     d._fill(1.0)
-    assert not d.ledger.failures
+    assert not d.ledger.failures.first
 
 
 def test_a_part_goes_to_a_node_that_has_the_memory(sim: Sim) -> None:

@@ -10,7 +10,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
-from rayferry.backends.base import CHANGED, UNVERSIONED, Backend, GiB
+from rayferry.backends.base import CHANGED, MISREAD, UNVERSIONED, Backend, GiB
 from rayferry.crc import crc32c_combine
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome
@@ -30,8 +30,9 @@ _AGAIN = (Outcome.RETRY, Outcome.LOST, Outcome.DENIED)
 class Plan:
     def __init__(self, route: Route, src: Backend, state: State, ledger: Ledger, move: bool,
                  verify: bool, covers: Callable[[str, int], bool] = lambda rel, size: True,
-                 ) -> None:
+                 refused: Callable[[FileMeta], str] = lambda f: "") -> None:
         self.covers = covers  # whether this run's filters take in a file of this name and size
+        self.refused = refused  # why one that has changed is not to be copied any more, or ""
         self.route, self.src, self.state, self.ledger = route, src, state, ledger
         self.move, self.verify = move, verify
         self.queues = Queues()
@@ -167,8 +168,11 @@ class Plan:
         else:
             assert op.file is not None
             large = self.queues.open.get(op.file.rel)
-            if large is not None and (op.kind is OpKind.START or large.upload_id == op.upload_id):
+            if large is not None and large.upload_id == op.upload_id:  # None until it has started
                 self._large(large, op, r)
+            elif op.kind is OpKind.START and r.etag:  # another has taken its place
+                self.state.aborting(op.file.rel, r.etag)
+                self.queues.meta.append(Op(OpKind.ABORT, op.file, upload_id=r.etag))
 
     def _whole(self, op: Op, r: OpResult) -> None:
         f = op.file
@@ -176,11 +180,11 @@ class Plan:
         o = r.outcome
         if o is Outcome.DONE:
             self.ledger.moved(f.size)
-            self.ledger.finished(f, r.crc32c)
+            self._finished(f, r.crc32c)
             if self.move and op.kind is not OpKind.RENAME:
                 self._spend(f)
         elif o is Outcome.CHANGED:
-            self._refresh(f)
+            self._refresh(f, r.detail)
         elif o in _AGAIN or o is Outcome.FATAL:
             if self._again(f, r.detail, 0, o):
                 (self.streams.appendleft(op) if op.kind is OpKind.STREAM
@@ -192,23 +196,21 @@ class Plan:
         f, o, kind = large.meta, r.outcome, op.kind
         if o is Outcome.DONE:
             if kind is OpKind.START:
-                assert r.etag is not None
                 large.upload_id, large.attrs = r.etag, r.attrs
-                if r.meta is not None and r.meta.size < LIMITS[-1]:  # shrank since the scan
+                fresh = r.meta or f
+                if r.etag is None or self.refused(fresh):  # it shrank, and no upload was opened
                     self._drop(large, "", "")
-                    self.ledger.planned(f, -1)
-                    self.add([r.meta])
+                    self._renew(f, fresh)
                     return
-                if r.meta is not None:
-                    self.ledger.planned(f, -1)
-                    large.meta = r.meta
-                    self.ledger.planned(r.meta)
+                self.ledger.planned(f, -1)
+                large.meta = fresh
+                self.ledger.planned(fresh)
                 self.state.upload_opened(f.rel, r.etag, large.meta.size, large.meta.version,
                                          large.attrs, self.verify)
                 self.queues.reheap(f.rel)
             elif kind is OpKind.FINALIZE:
                 self._close(large)
-                self.ledger.finished(f, op.crc32c)
+                self._finished(f, op.crc32c)
                 if self.move:
                     self._spend(f)
             else:
@@ -226,7 +228,7 @@ class Plan:
                 self.queues.meta.append(op)
         elif o is Outcome.CHANGED:
             self._drop(large, "", r.detail)
-            self._refresh(f)
+            self._refresh(f, r.detail)
         else:
             self._drop(large, o.value, r.detail)
 
@@ -244,8 +246,18 @@ class Plan:
                 crc = part_crc if crc is None else crc32c_combine(crc, part_crc, end - start)
         if any(p[3] is None for p in parts):
             crc = None
+        f = large.meta
+        if crc is not None and f.crc32c is not None and f.version and crc != f.crc32c:
+            self._drop(large, "", "")  # the parts do not say which of them is wrong
+            if self._again(f, MISREAD):
+                self.add([f], count=False)
+            return
         self.queues.meta.append(Op(OpKind.FINALIZE, large.meta, upload_id=large.upload_id,
                                    parts=tuple(parts), crc32c=crc, attrs=large.attrs))
+
+    def _finished(self, f: FileMeta, crc: int | None) -> None:
+        self.ledger.verified += crc is not None and self.route.caps.checks
+        self.ledger.finished(f, crc)
 
     def _close(self, large: Large) -> None:
         del self.queues.open[large.meta.rel]
@@ -282,9 +294,9 @@ class Plan:
         self.ledger.settled(f, "failed", detail)
         return False
 
-    def _refresh(self, f: FileMeta) -> None:
+    def _refresh(self, f: FileMeta, detail: str) -> None:
         """The source changed while it was copied: plan it again from fresh metadata."""
-        if not self._again(f, "unstable: the source kept changing during the copy"):
+        if not self._again(f, f"unstable: the source kept changing during the copy ({detail})"):
             return
         try:
             fresh = self.src.head(f.rel)
@@ -294,8 +306,15 @@ class Plan:
         if fresh is None:
             self.ledger.settled(f, "vanished")
             return
+        self._renew(f, fresh)
+
+    def _renew(self, f: FileMeta, fresh: FileMeta) -> None:
+        """Plan a file again as it is now, if it is still one that this run copies."""
         self.ledger.planned(f, -1)
-        self.add([fresh])
+        if why := self.refused(fresh):
+            self.ledger.leave(f.rel, why)
+        else:
+            self.add([fresh])
 
     def _spend(self, f: FileMeta) -> None:
         """This version of the source has been copied, so a move may delete it."""
