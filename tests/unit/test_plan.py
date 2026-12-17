@@ -1,6 +1,7 @@
 """What happens to each file as results come back: retries, multipart progress, resume."""
 
 import os
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -185,6 +186,39 @@ def test_large_file_lifecycle(setup: Setup) -> None:
     assert [f.rel for f in plan.deletes] == ["big"] and plan.empty() is False
     plan.flush_deletes(1000, final=True)
     assert [(f.rel, f.version) for f in plan.queues.meta[0].spent] == [("big", "v1")]
+
+
+@pytest.mark.parametrize("right", [True, False])
+def test_a_large_file_that_was_misread_is_not_completed(setup: Setup, right: bool) -> None:
+    """The store compares the copy with what was sent, so a wrong byte read from the source went
+    through, with its checksum, although the source lists one of its own."""
+    plan, ledger, state, _ = setup
+    data = os.urandom(257 * MiB)
+    crc = google_crc32c.value(data) if right else 1
+    f = FileMeta("big", len(data), version="v1", crc32c=crc)
+    plan.add([f])
+    for attempt in range(1 if right else MAX_TRIES + 1):
+        plan.open_uploads(8)
+        start = plan.queues.meta.pop()
+        plan.outcome(start, OpResult(0, Outcome.DONE, etag=f"u{attempt}", meta=f))
+        run_parts(plan, data, 64 * MiB)
+        assert plan.queues.meta[-1].kind is (OpKind.FINALIZE if right else OpKind.ABORT)
+        assert ledger.done_bytes == (len(data) if right else 0)
+    if right:
+        plan.outcome(plan.queues.meta[-1], OpResult(0, Outcome.DONE))
+        assert (ledger.done_files, ledger.verified) == (1, 1)
+    else:
+        assert (ledger.counts["failed"], ledger.planned_files) == (1, 0)
+        assert "CRC32C" in ledger.failures[0]["detail"] and not state.uploads and not plan.deletes
+
+
+def test_what_was_verified_is_what_the_destination_compared(setup: Setup) -> None:
+    plan, ledger, _, _ = setup
+    for crc, checks in ((None, True), (7, False), (7, True)):  # the first: copied in the store
+        plan.route = replace(ROUTE, caps=replace(S3, checks=checks))
+        plan.add([FileMeta(f"{crc}{checks}", 10, version="v")])
+        plan.outcome(plan.queues.take(0, 1)[0], OpResult(0, Outcome.DONE, crc32c=crc))
+    assert (ledger.done_files, ledger.verified) == (3, 1)
 
 
 def test_uploads_that_wait_for_their_last_parts_do_not_hold_up_others(setup: Setup) -> None:

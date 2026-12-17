@@ -10,7 +10,7 @@ from collections import deque
 from collections.abc import Callable
 from typing import Any
 
-from rayferry.backends.base import CHANGED, UNVERSIONED, Backend, GiB
+from rayferry.backends.base import CHANGED, MISREAD, UNVERSIONED, Backend, GiB
 from rayferry.crc import crc32c_combine
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome
@@ -176,7 +176,7 @@ class Plan:
         o = r.outcome
         if o is Outcome.DONE:
             self.ledger.moved(f.size)
-            self.ledger.finished(f, r.crc32c)
+            self._finished(f, r.crc32c)
             if self.move and op.kind is not OpKind.RENAME:
                 self._spend(f)
         elif o is Outcome.CHANGED:
@@ -208,7 +208,7 @@ class Plan:
                 self.queues.reheap(f.rel)
             elif kind is OpKind.FINALIZE:
                 self._close(large)
-                self.ledger.finished(f, op.crc32c)
+                self._finished(f, op.crc32c)
                 if self.move:
                     self._spend(f)
             else:
@@ -244,8 +244,18 @@ class Plan:
                 crc = part_crc if crc is None else crc32c_combine(crc, part_crc, end - start)
         if any(p[3] is None for p in parts):
             crc = None
+        f = large.meta
+        if crc is not None and f.crc32c is not None and f.version and crc != f.crc32c:
+            self._drop(large, "", "")  # the parts do not say which of them is wrong
+            if self._again(f, MISREAD):
+                self.add([f], count=False)
+            return
         self.queues.meta.append(Op(OpKind.FINALIZE, large.meta, upload_id=large.upload_id,
                                    parts=tuple(parts), crc32c=crc, attrs=large.attrs))
+
+    def _finished(self, f: FileMeta, crc: int | None) -> None:
+        self.ledger.verified += crc is not None and self.route.caps.checks
+        self.ledger.finished(f, crc)
 
     def _close(self, large: Large) -> None:
         del self.queues.open[large.meta.rel]

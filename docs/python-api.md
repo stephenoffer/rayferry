@@ -42,6 +42,7 @@ All are keyword-only. Those with a command-line twin behave [the same way](cli.m
 | `status` | `complete`, or `partial` if a file failed or one that holds data was left out. `stopped` in the `summary.json` of a run that ended early. |
 | `stopped` | Why it ended early, or an empty string |
 | `files`, `bytes` | Copied in this run |
+| `verified` | Files whose CRC32C the destination compared with what it received. Not those copied inside a store, or to an fsspec store. |
 | `bytes_resumed` | Parts of large files that an earlier run had already sent |
 | `seconds`, `bytes_per_s` | How long it took, and the average rate |
 | `files_planned`, `bytes_planned` | What the listing said needed copying |

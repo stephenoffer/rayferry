@@ -25,6 +25,7 @@ TiB = 1 << 40
 
 CHANGED = "kept: it has changed since it was read"
 UNVERSIONED = "kept: the store gives nothing to tell whether it has changed since it was read"
+MISREAD = "what was read does not match the source's own CRC32C"
 # Azure's clouds: public, US government, China, accounts in DNS zones, and Fabric OneLake
 AZURE_HOST = re.compile(
     r".+\.(blob|dfs)\.(core\.(windows\.net|usgovcloudapi\.net|chinacloudapi\.cn)"
@@ -54,6 +55,7 @@ class Caps:
     copy_part: bool = False  # server-side ranged copy into a multipart part
     dirs: bool = False  # names are paths through real directories, where ".." means something
     always_crc: bool = False  # is sent that CRC32C with every write, --verify checksum or not
+    checks: bool = True  # a write that comes with a CRC32C fails if something else arrived
 
 
 class Writer(Protocol):

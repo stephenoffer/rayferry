@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
 
+import google_crc32c
 import pytest
 
 from rayferry import worker
@@ -231,6 +232,21 @@ def test_an_empty_object_keeps_its_attributes() -> None:
         worker._file(0, Op(OpKind.FILE, f), f, x)
     assert reads == ["bare"]
     assert written == {"bare": {"content_type": "text/csv"}, "listed": {"content_type": "a/b"}}
+
+
+def test_a_stream_that_was_misread_is_not_put_in_place() -> None:
+    ends = list[str]()
+    src = SimpleNamespace(endpoint="gs://s", network=True, read=lambda *_: (b"12345", {}))
+    writer = SimpleNamespace(write=lambda data: None, commit=lambda no_clobber: ends.append("in"),
+                             abort=lambda: ends.append("gone"))
+    dst = SimpleNamespace(endpoint="sftp://d", network=True, open_write=lambda *_: writer)
+    unit = cast(Any, SimpleNamespace(verify=True, no_clobber=False))
+    x = Ctx(unit, cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
+    right = google_crc32c.value(b"12345")
+    assert worker._stream(FileMeta("f", 5, version="v", crc32c=right), x) == right
+    with pytest.raises(PhaseError, match="does not match"):
+        worker._stream(FileMeta("f", 5, version="v", crc32c=right ^ 1), x)
+    assert ends == ["in", "gone"]
 
 
 def test_a_cancelled_unit_stops_between_its_ops(monkeypatch: pytest.MonkeyPatch) -> None:

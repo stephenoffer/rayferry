@@ -141,7 +141,7 @@ class Fsspec:
         self.caps = Caps(
             multipart=False, min_part=1, max_part=1 << 62, max_parts=1, max_object=1 << 62,
             seekable=False, conditional=False, native_crc=False, key_limit=4095, delete_batch=1000,
-            dirs=True,
+            dirs=True, checks=False,
         )
 
     def path(self, rel: str) -> str:

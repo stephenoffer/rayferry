@@ -30,6 +30,7 @@ class Ledger:
         self.every = self.ticks = 1  # how many ticks apart the timeline's rows are
         self.planned_files = self.planned_bytes = 0
         self.done_files = self.done_bytes = 0
+        self.verified = 0  # files done that the destination compared with a CRC32C
         self.resumed_bytes = 0  # sent by earlier attempts, in uploads this one goes on with
         self.selected = 0  # files found that the filters select, copied or not
         self.counts: dict[str, int] = {"same": 0, "skipped": 0, "vanished": 0, "failed": 0,
@@ -141,7 +142,7 @@ class Ledger:
         status = "stopped" if stopped else (
             "partial" if self.counts["failed"] or self.left_out else "complete")
         return {"status": status, "stopped": hush(stopped), "seconds": round(t, 2),
-                "files": self.done_files, "bytes": self.done_bytes,
+                "files": self.done_files, "bytes": self.done_bytes, "verified": self.verified,
                 "bytes_resumed": self.resumed_bytes,
                 "bytes_per_s": self.done_bytes / t if t > 0 else 0.0,
                 "files_planned": self.planned_files, "bytes_planned": self.planned_bytes,

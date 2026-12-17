@@ -18,7 +18,7 @@ import google_crc32c
 import ray
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import Backend
+from rayferry.backends.base import MISREAD, Backend
 from rayferry.meta import (
     Classified,
     FileMeta,
@@ -202,15 +202,19 @@ def _read(x: Ctx, f: FileMeta, start: int = 0, end: int | None = None,
     return data, attrs
 
 
+def _compare(f: FileMeta, crc: int | None, x: Ctx) -> None:
+    """Raise if a whole file that was read is not what the source says it holds."""
+    if crc is not None and f.crc32c is not None and f.version and crc != f.crc32c:
+        raise PhaseError("r", x.src.endpoint, Classified(Kind.TRANSIENT), ValueError(MISREAD))
+
+
 def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     tkey = f.type_key
     # Nothing to read in an empty file, unless its attributes are still to come, as from S3.
     bare = f.size == 0 and f.version and (f.attrs or not (x.src.network and x.dst.network))
     data, attrs = (b"", {}) if bare else _read(x, f)
     crc = _crc(data, x.unit.verify)
-    if crc is not None and f.crc32c is not None and f.version and crc != f.crc32c:
-        raise PhaseError("r", x.src.endpoint, Classified(Kind.TRANSIENT),
-                         ValueError("source CRC32C mismatch"))
+    _compare(f, crc, x)
     x.meter.timed(x.dst, "w", tkey, len(data), x.dst.write, f.rel, data,
                   {**dict(f.attrs), **attrs}, f, x.unit.no_clobber, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc)
@@ -312,6 +316,7 @@ def _stream(f: FileMeta, x: Ctx) -> int | None:
             if crc is not None:
                 crc = google_crc32c.extend(crc, data)
             meter.timed(dst, "w", f.type_key, len(data), writer.write, data)
+        _compare(f, crc, x)
         meter.timed(dst, "m", "", 0, writer.commit, x.unit.no_clobber)
     except BaseException:
         with contextlib.suppress(Exception):
