@@ -224,6 +224,8 @@ def transfer(
             disp.run([] if early else work)
             if mirror and not disp.stopping:
                 sync.mirror(disp, max_delete)
+            if not disp.stopping:  # else there may be more that was never listed
+                disp.listing.report_unseen()
             disp.tell(last=True)
         except KeyboardInterrupt:
             disp.stopping = "interrupted"

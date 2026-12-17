@@ -50,7 +50,7 @@ All are keyword-only. Those with a command-line twin behave [the same way](cli.m
 | `listed`, `same` | Files seen at the source, and those already at the destination |
 | `failed` | Files that could not be copied, or source files a move could not delete |
 | `skipped` | Files that appeared at the destination during an `overwrite="never"` run |
-| `vanished` | Files deleted from the source after they were listed |
+| `vanished` | Files deleted from the source after they were listed, and paths in `files_from` that are not files there |
 | `special` | Files left alone and reported, such as FIFOs, archived objects and unsafe names |
 | `deleted` | Source files deleted by a move. 0 when the files were renamed instead. |
 | `removed` | Destination files deleted by `mirror`, or that a dry run would delete |

@@ -85,6 +85,7 @@ class ScanInfo:
     special: list[tuple[str, str]] = field(default_factory=list)
     listed: int = 0
     same: int = 0
+    found: list[str] = field(default_factory=list)  # of --files-from, copied or not
 
 
 def _digits(s: str, start: int) -> int:
@@ -279,6 +280,8 @@ class _Collector:
                 dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
         lowered: set[str] = set()
         self.info.listed += sum(not _ours(f.rel) for f in src)
+        if cfg.files is not None:
+            self.info.found += [f.rel for f in src if f.rel in cfg.files]
         for f in sorted(src, key=lambda m: m.rel):
             if f.special and f.rel.endswith("/"):  # a folder whose files are not listed
                 if reaches(f.rel.rstrip("/"), cfg):

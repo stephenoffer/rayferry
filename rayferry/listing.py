@@ -45,6 +45,7 @@ class Listing:
         self.shards: list[tuple[pa.Table, list[int]]] = []  # and how many of each size class
         self.full = False  # enough files are ready for now
         self.sent: Any = None  # cfg, as the tasks get it
+        self.unseen = set(cfg.files or ())  # of --files-from, not found so far
         self.turn = 0
 
     @property
@@ -104,6 +105,12 @@ class Listing:
             self.running[info] = (table, work)
             self.early.add(work)
 
+    def report_unseen(self) -> None:
+        """Once everything is listed: the names in --files-from that are not in the source. No
+        failure, as a move that is run again finds none of the files it has moved."""
+        for rel in sorted(self.unseen):
+            self.ledger.record(rel, "vanished", "not found in the source")
+
     def done(self, info_ref: Any) -> str:
         """Take a finished listing into the plan. Returns why the run must stop, or ""."""
         table, work = self.running.pop(info_ref)
@@ -125,6 +132,7 @@ class Listing:
             return ""
         self.todo.extend(info.work)
         self.ledger.scanned(info)
+        self.unseen.difference_update(info.found)
         if not self.cfg.dry_run:  # the counts are all that one reports
             self.plan.add(info.large, count=False)
         if small is not None:
