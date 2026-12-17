@@ -17,7 +17,6 @@ from google.auth import impersonated_credentials
 from google.auth.credentials import AnonymousCredentials
 from google.auth.transport.requests import AuthorizedSession
 from google.cloud import storage
-from requests.adapters import HTTPAdapter
 
 from rayferry.backends.base import (
     Attrs,
@@ -40,6 +39,7 @@ from rayferry.backends.base import (
     retry_after,
     split_uri,
 )
+from rayferry.backends.requests_ import Adapter
 from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec, type_key
 
 _FIELDS = ("content_type", "content_encoding", "cache_control", "content_disposition",
@@ -74,19 +74,6 @@ OPTIONS = frozenset({
 })
 
 
-class _Adapter(HTTPAdapter):
-    """Checks servers against ca_bundle. Set on the session, requests would pass over it wherever
-    REQUESTS_CA_BUNDLE is set."""
-
-    def __init__(self, ca: str | None) -> None:
-        super().__init__(pool_connections=64, pool_maxsize=64, max_retries=0)
-        self.ca = ca
-
-    def send(self, request: Any, stream: bool = False, timeout: Any = None, verify: Any = True,
-             cert: Any = None, proxies: Any = None) -> requests.Response:
-        return super().send(request, stream, timeout, self.ca or verify, cert, proxies)
-
-
 class GCS:
     def __init__(self, spec: Spec) -> None:
         check_options(spec, OPTIONS)
@@ -110,7 +97,7 @@ class GCS:
                     creds, self.identity, [SCOPE + "devstorage.full_control"])
         project = option(spec, "project") or project
         self.session = AuthorizedSession(creds)
-        adapter = _Adapter(option(spec, "ca_bundle"))
+        adapter = Adapter(option(spec, "ca_bundle"))
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
         self.client = storage.Client(project=project, credentials=creds, _http=self.session,
