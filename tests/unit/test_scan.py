@@ -509,13 +509,14 @@ def test_size_age_and_list_filters() -> None:
     """--min-size/--max-size, --min-age/--max-age (as mtime bounds) and --files-from."""
     cfg = ScanConfig(overwrite="always", run_start=0, min_size=10, max_size=100,
                      modified_after=50.0, modified_before=150.0,
-                     files=frozenset({"keep", "small", "big", "old", "new"}))
+                     files=frozenset({"keep", "small", "big", "old", "new", "missing"}))
     src = [meta("keep", 50), meta("small", 9), meta("big", 101), meta("old", 50, mtime=49.0),
            meta("new", 50, mtime=151.0), meta("unlisted", 50)]
     out = _Collector()
     out.decide(src, [], cfg)
     assert [f.rel for f in out.small] == ["keep"]
     assert not out.info.special  # filtered out, not reported as problems
+    assert out.info.found == ["keep", "small", "big", "old", "new"]  # there, if not copied
 
 
 def test_table_round_trip() -> None:

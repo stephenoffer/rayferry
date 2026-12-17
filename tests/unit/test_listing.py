@@ -7,6 +7,7 @@ import pytest
 from ray.exceptions import ObjectLostError, RayTaskError
 
 from rayferry import listing
+from rayferry.backends.base import shown
 from rayferry.ledger import Ledger
 from rayferry.listing import Listing
 from rayferry.meta import FileMeta
@@ -75,6 +76,22 @@ def test_a_listing_whose_files_are_lost_with_their_node_is_made_again(
     lst.running["info"] = ("table", work := Work(ranged=True))
     assert lst.done("info") == ""
     assert lst.todo == [work] and not lst.shards and not ledger.planned_files
+
+
+def test_names_to_copy_that_no_listing_finds_are_reported(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A typing mistake in --files-from went unnoticed: the run was complete without the file.
+    The last of these names no store takes, so that no listing is asked for it."""
+    found = {"one": ["a"], "two": ["b/c"], "two again": ["b/c"]}  # each from a task of its own
+    monkeypatch.setattr(listing.ray, "get", lambda ref: ScanInfo(found=found[ref]))
+    ledger = Ledger(cast(Any, None))
+    cfg = ScanConfig("always", 0, dry_run=True, files=frozenset({"a", "b/c", "b/typo", "z\udcff"}))
+    lst = Listing(cast(Any, None), cast(Any, None), cfg, cast(Any, None), ledger)
+    for ref in found:
+        lst.running[ref] = (None, Work())
+        assert lst.done(ref) == ""
+    lst.report_unseen()
+    assert ledger.counts["vanished"] == 2 and not ledger.counts["failed"]
+    assert [f["rel"] for f in ledger.failures.first] == ["b/typo", shown("z\udcff")]
 
 
 def test_a_listing_started_before_preflight_is_listed_again_if_it_fails(

@@ -44,7 +44,7 @@ These work with every command, including `scan`.
 | `--exclude GLOB` | Skip paths that match. Repeatable, and it wins over `--include`. |
 | `--min-size SIZE`, `--max-size SIZE` | Only files in this range. Units are binary: `512`, `64K`, `1.5G`, `10MiB`. |
 | `--min-age AGE`, `--max-age AGE` | Only files last modified at least, or at most, this long ago: `30s`, `15m`, `2h`, `7d`, `1w`. |
-| `--files-from FILE` | Only the paths in FILE, one per line, relative to SRC. `-` reads stdin and `#` starts a comment: write `./#name` for a name that begins with one. Spaces around a line are dropped. Only their folders, or in S3 and Google Cloud Storage their names, are looked up, not all of SRC. |
+| `--files-from FILE` | Only the paths in FILE, one per line, relative to SRC. `-` reads stdin and `#` starts a comment: write `./#name` for a name that begins with one. Spaces around a line are dropped. Only their folders, or in S3 and Google Cloud Storage their names, are looked up, not all of SRC. A path that is not a file there is named in `failures.parquet` and counted as `vanished` in the summary, and the exit code stays 0. `sync` deletes such a path at DST, if DST has it, and then counts it only as `removed`. |
 | `--symlinks follow\|skip` | Default `follow`. Links to directories are never followed, so there are no loops. |
 | `--src-opt KEY=VALUE` | An option for the source store. See [stores](stores.md). |
 

@@ -144,18 +144,40 @@ def test_destination_inside_source_is_left_out(tmp_path: Path) -> None:
     assert (src / "backup" / "a").read_bytes() == b"1"
 
 
-def test_filters_from_the_command_line(source: Path, tmp_path: Path) -> None:
-    """--files-from, --min-size and --max-size through the CLI, as a user would type them."""
+def test_filters_from_the_command_line(source: Path, tmp_path: Path,
+                                       capfd: pytest.CaptureFixture[str]) -> None:
+    """--files-from, --min-size and --max-size through the CLI, as a user would type them. What
+    the list names and the source has no file at is said, in a dry run too."""
     from rayferry.cli import main
 
     listing = tmp_path / "list.txt"
-    listing.write_text("# wanted\na.txt\nmid.bin\nmany/f00001\nmissing\n")
+    listing.write_text("# wanted\na.txt\nmid.bin\nempty\nmany/f00001\nmany\nno/where\n")
     dst = tmp_path / "dst"
-    assert main(["copy", str(source), str(dst), "--files-from", str(listing), "--min-size",
-                 "2", "--max-size", "30M", "--state-dir", str(tmp_path / "state"), "-q"]) == 0
+    for dry in (["--dry-run"], []):
+        assert main(["copy", str(source), str(dst), "--files-from", str(listing), "--min-size",
+                     "2", "--max-size", "30M", "--state-dir", str(tmp_path / "state"), "-q",
+                     *dry]) == 0
+        summary = json.loads(capfd.readouterr().out)
+        assert summary["status"] == "complete" and summary["vanished"] == 2
+        assert summary["first_problems"] == ["vanished: many: not found in the source",
+                                             "vanished: no/where: not found in the source"]
     copied = set(digest(dst))
     assert "a.txt" in copied and "mid.bin" in copied
     assert copied <= {"a.txt", "mid.bin", "many/f00001"}  # f00001 is copied if 2+ bytes
+
+
+def test_a_sync_of_a_list_says_what_neither_side_has(tmp_path: Path) -> None:
+    """A name that only the destination has is in the list to be deleted: that is no mistake."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    for path in (src / "a", dst / "old", dst / "unlisted"):
+        path.parent.mkdir(exist_ok=True)
+        path.write_text("x")
+    for dry_run in (True, False):
+        s = transfer(str(src), str(dst), mirror=True, files_from=["a", "old", "typo"],
+                     dry_run=dry_run, state_dir=str(tmp_path / "state"))
+        assert s["removed"] == 1 and s["first_removed"] == ["old"] and s["vanished"] == 1
+        assert s["first_problems"] == ["vanished: typo: not found in the source"]
+    assert set(digest(dst)) == {"a", "unlisted"}
 
 
 def test_sync_deletes_only_what_the_source_lacks(tmp_path: Path) -> None:

@@ -84,6 +84,7 @@ def mirror(disp: Any, max_delete: int | None) -> None:
         else:
             for _, (gone, kept) in _everywhere(disp, _delete, tables, args):
                 ledger.counts["removed"] += len(gone)
+                disp.listing.unseen -= {*gone, *kept}  # in --files-from to be deleted
                 ledger.removed.add(*({"rel": rel} for rel in gone))
                 for rel, why in kept.items():
                     ledger.record(rel, "failed", f"at the destination: {why}")
@@ -91,6 +92,7 @@ def mirror(disp: Any, max_delete: int | None) -> None:
         for ref in tables:  # not deleted, but said
             table: Any = ray.get(ref)
             ledger.removed.add(*table.select(["rel"]).to_pylist())
+            disp.listing.unseen.difference_update(table["rel"].to_pylist())
     except (RayError, RootLost) as exc:
         ledger.record("(mirror)", "failed",
                       f"stopped after deleting {ledger.counts['removed']:,} files: {exc}")
