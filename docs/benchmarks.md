@@ -130,7 +130,8 @@ Rayferry ran without any tuning. We raised the other tools' limits where that he
 
 ## Run them yourself
 
-You need a Ray cluster on AWS and a bucket in the same region. From a checkout on the head node:
+You need a Ray cluster on AWS with `rayferry[bench]` installed on every node, and a bucket in the
+same region. From a checkout on the head node:
 
 ```bash
 python benchmarks/gen_dataset.py s3://my-bucket/rayferry/data --scale 0.045 --max-gib 20
@@ -142,3 +143,12 @@ python benchmarks/run_bench.py s3://my-bucket/rayferry/data s3://my-bucket/rayfe
 `--scale 1.0` writes the full 1.2 TB set. In `--methods`, `full-server` is Rayferry with its
 defaults and `full` is its streamed mode. `python benchmarks/charts.py` redraws the charts from the
 tables on this page.
+
+The copies go to a new folder under the second address. The script empties that folder between runs
+and deletes it at the end, and touches nothing else there.
+
+After each run it compares names and sizes with the source. The table it prints keeps complete
+copies apart from partial ones and from those that ran out of time (`--timeout`, an hour unless you
+say otherwise), because the time of half a copy says nothing about a whole one. For results you want
+to publish, add `--crc-from s3://my-bucket/rayferry/data.manifest.parquet`: it reads every byte back
+and checks it. The results file also records the commit, package versions and machine types.

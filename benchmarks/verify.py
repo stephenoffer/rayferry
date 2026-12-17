@@ -11,7 +11,10 @@ from __future__ import annotations
 
 import argparse
 import sys
+from collections import deque
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 import google_crc32c
 import pyarrow.fs as pafs
@@ -34,6 +37,8 @@ def crc_of(fs: pafs.FileSystem, path: str, start: int, length: int) -> int:
         while length > 0 and (chunk := f.read(min(CHUNK, length))):
             crc.update(chunk)
             length -= len(chunk)
+    if length:
+        raise EOFError(f"{path} ends {length} bytes before the size it was listed with")
     return int.from_bytes(crc.digest())
 
 
@@ -45,33 +50,79 @@ def crcs(root_uri: str, pieces: list[Piece]) -> list[int]:
 
 
 def listing(uri: str) -> dict[str, int]:
+    """Every file under uri and its size; nothing if there is no such place."""
     fs, root = pafs.FileSystem.from_uri(uri.rstrip("/"))
-    infos = fs.get_file_info(pafs.FileSelector(root, recursive=True))
+    infos = fs.get_file_info(pafs.FileSelector(root, recursive=True, allow_not_found=True))
     return {i.path[len(root) + 1:]: i.size or 0 for i in infos if i.type == pafs.FileType.File}
 
 
+def batches(files: dict[str, int]) -> Iterator[list[Piece]]:
+    """Pieces of the files, in order, up to BATCH_BYTES or 5,000 of them at a time."""
+    batch: list[Piece] = []
+    held = 0
+    for key, size in sorted(files.items()):
+        for start in range(0, size or 1, PIECE):
+            batch.append((key, start, min(PIECE, size - start)))
+            held += batch[-1][2]
+            if held >= BATCH_BYTES or len(batch) >= 5000:
+                yield batch
+                batch, held = [], 0
+    if batch:
+        yield batch
+
+
 def checksums(*roots: str, files: dict[str, int]) -> list[dict[str, int]]:
-    """CRC32C of the same files under each root, all read at once, in tasks of up to
-    BATCH_BYTES or 5,000 pieces."""
-    pieces = [(key, start, min(PIECE, size - start)) for key, size in sorted(files.items())
-              for start in range(0, size or 1, PIECE)]
-    batches: list[list[Piece]] = [[]]
-    size = 0
-    for piece in pieces:
-        if batches[-1] and (size >= BATCH_BYTES or len(batches[-1]) >= 5000):
-            batches.append([])
-            size = 0
-        batches[-1].append(piece)
-        size += piece[2]
-    refs = [[crcs.remote(root.rstrip("/"), b) for b in batches if b] for root in roots]
-    out = []
-    for side in refs:
-        values = [c for part in ray.get(side) for c in part]
-        crc: dict[str, int] = {}
-        for (key, _, length), value in zip(pieces, values, strict=True):
-            crc[key] = crc32c_combine(crc[key], value, length) if key in crc else value
-        out.append(crc)
+    """CRC32C of the same files under each root, all read at once, by a bounded number of tasks."""
+    out: list[dict[str, int]] = [{} for _ in roots]
+    sent: deque[tuple[list[Piece], list[Any]]] = deque()
+    most = 1 + 2 * int(ray.cluster_resources().get("CPU", 1)) // len(roots)
+
+    def collect() -> None:
+        batch, refs = sent.popleft()
+        for crc, values in zip(out, ray.get(refs), strict=True):
+            for (key, start, length), value in zip(batch, values, strict=True):
+                crc[key] = crc32c_combine(crc[key], value, length) if start else value
+
+    for batch in batches(files):
+        sent.append((batch, [crcs.remote(root.rstrip("/"), batch) for root in roots]))
+        if len(sent) >= most:
+            collect()
+    while sent:
+        collect()
     return out
+
+
+def compare(expected: dict[str, int], there: dict[str, int]) -> dict[str, list[str]]:
+    """What is wrong with a copy, going by names and sizes: equal counts can hide a file that
+    is missing and another that should not be there."""
+    return {"missing": sorted(expected.keys() - there.keys()),
+            "extra": sorted(there.keys() - expected.keys()),
+            "wrong size": sorted(k for k in expected.keys() & there.keys()
+                                 if expected[k] != there[k])}
+
+
+def check(source: str, copy: str) -> tuple[int, int, dict[str, list[str]]]:
+    """How many files there should be and are, and what is wrong with them, every byte read."""
+    manifest: dict[str, int] = {}
+    if source.endswith(".parquet"):
+        fs, path = pafs.FileSystem.from_uri(source)
+        with fs.open_input_file(path) as f:
+            rows = pq.read_table(f).to_pylist()
+        sizes = {r["key"]: r["size"] for r in rows}
+        manifest = {r["key"]: r["crc32c"] for r in rows}
+    else:
+        sizes = listing(source)
+    if not sizes:
+        raise ValueError(f"{source} lists no files, so there is nothing to check")
+    have = listing(copy)
+    wrong = compare(sizes, have)
+    common = {k: size for k, size in sizes.items() if have.get(k) == size}
+    if manifest:
+        [got] = checksums(copy, files=common)
+    else:
+        manifest, got = checksums(source, copy, files=common)
+    wrong["wrong crc32c"] = sorted(k for k in common if got[k] != manifest[k])
+    return len(sizes), len(have), wrong
 
 
 def main() -> int:
@@ -80,32 +131,13 @@ def main() -> int:
     parser.add_argument("copy")
     args = parser.parse_args()
     ray.init(address="auto")
-    manifest: dict[str, int] = {}
-    if args.source.endswith(".parquet"):
-        fs, path = pafs.FileSystem.from_uri(args.source)
-        with fs.open_input_file(path) as f:
-            rows = pq.read_table(f).to_pylist()
-        sizes = {r["key"]: r["size"] for r in rows}
-        manifest = {r["key"]: r["crc32c"] for r in rows}
-    else:
-        sizes = listing(args.source)
-    have = listing(args.copy)
-    missing = sorted(set(sizes) - set(have))
-    extra = sorted(set(have) - set(sizes))
-    wrong_size = sorted(k for k in set(sizes) & set(have) if have[k] != sizes[k])
-    common = {k: sizes[k] for k in set(sizes) & set(have) - set(wrong_size)}
-    if manifest:
-        [got] = checksums(args.copy, files=common)
-    else:
-        manifest, got = checksums(args.source, args.copy, files=common)
-    wrong_crc = sorted(k for k in common if got[k] != manifest[k])
-    print(f"expected {len(sizes)} files; copy {len(have)} files; missing {len(missing)}; "
-          f"extra {len(extra)}; wrong size {len(wrong_size)}; wrong crc32c {len(wrong_crc)}")
-    for name, keys in (("missing", missing), ("extra", extra), ("wrong size", wrong_size),
-                       ("wrong crc32c", wrong_crc)):
+    expected, have, wrong = check(args.source, args.copy)
+    print(f"expected {expected} files; copy {have} files; " + "; ".join(
+        f"{name} {len(keys)}" for name, keys in wrong.items()))
+    for name, keys in wrong.items():
         for key in keys[:20]:
             print(f"  {name}: {key}")
-    return 1 if missing or extra or wrong_size or wrong_crc else 0
+    return 1 if any(wrong.values()) else 0
 
 
 if __name__ == "__main__":
