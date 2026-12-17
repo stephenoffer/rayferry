@@ -387,8 +387,12 @@ def range_candidate(queues: Queues, kind: OpKind, route: Route, model: Model, ta
     size = int(min(max(target / max(beta * model.unit_scale(RANGE), 1e-12), MIN_PART), MAX_PART))
     size = large.next_size(size, route.caps)
     one = op_cost(Op(kind, large.meta, 0, size), route, model)
-    available = sum(-(-lg.remaining // size) for lg in queues.open.values()
-                    if lg.upload_id and not lg.finalizing)
+    available = 0
+    for lg in queues.open.values():  # there can be thousands, and a few fill a unit
+        if lg.upload_id and not lg.finalizing:
+            available += -(-lg.remaining // size)
+            if available >= most:
+                break
     k = threads_for(one, available, mem_budget, proc_cap, most)
     cost = Cost()
     cost.add(one, k)

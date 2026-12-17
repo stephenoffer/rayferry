@@ -36,6 +36,7 @@ class Plan:
         self.move, self.verify = move, verify
         self.queues = Queues()
         self.waiting: list[tuple[int, str, FileMeta]] = []  # large files not yet started
+        self.waiting_bytes = 0
         self.streams: deque[Op] = deque()
         self.deletes: list[FileMeta] = []  # sources whose copies are done
         self.owed = dict(state.deletes) if move else {}  # and those from an earlier attempt
@@ -91,6 +92,7 @@ class Plan:
         if old:
             self._abort(f, old["upload_id"])
         heapq.heappush(self.waiting, (-f.size, f.rel, f))
+        self.waiting_bytes += f.size
 
     def _usable(self, old: dict[str, Any], f: FileMeta) -> bool:
         """Whether an upload left open can go on: it is of this very version of the file, was
@@ -113,6 +115,7 @@ class Plan:
         ready = sum(large.remaining > 0 for large in self.queues.open.values())
         while self.waiting and ready < limit:
             _, rel, f = heapq.heappop(self.waiting)
+            self.waiting_bytes -= f.size
             part = part_size(f.size, 0, 1, self.route.caps)
             if not self.route.copy and footprint(1, part) > memory:
                 self.ledger.settled(f, "failed", (
