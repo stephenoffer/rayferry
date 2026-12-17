@@ -50,8 +50,8 @@ the copy, a task moves no bytes and only waits for replies, so it keeps many req
 enough to give the store its estimated rate for 5 seconds, shared among all the CPUs in the cluster.
 That is 128 to 256 a task. With 128, a single machine left most of its CPUs idle.
 
-A task also stays within the threads and open files its node allows, which can be few in a container,
-within `--max-connections`, and within the connections a store client keeps (`max_pool` for S3).
+A task also keeps to `--max-connections`, to the connections a store's client holds open (`max_pool`
+for S3), and to the threads and open files its node allows. A container can allow few.
 
 The connections of one process share a single look-up of the store's address, renewed every 5
 seconds, and read the trusted certificates once. Opened one by one, thousands of them took seconds of
