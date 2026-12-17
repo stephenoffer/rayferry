@@ -33,7 +33,6 @@ from azure.storage.blob import (
     StandardBlobTier,
     generate_blob_sas,
 )
-from requests.adapters import HTTPAdapter
 
 from rayferry.backends.base import (
     AZURE_HOST,
@@ -55,7 +54,7 @@ from rayferry.backends.base import (
     secret,
     split_uri,
 )
-from rayferry.backends.net import share
+from rayferry.backends.requests_ import Adapter
 from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec, type_key
 
 _CRC_KEY = "rayferry_crc32c"
@@ -147,8 +146,7 @@ class Azure:
             f"https://{account}.{rest.replace('dfs.', 'blob.', 1)}")
         account_url = account_url.rstrip("/")
         self.session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=64, pool_maxsize=64, max_retries=0)
-        share(adapter.poolmanager)
+        adapter = Adapter(option(spec, "ca_bundle"))
         self.session.mount("https://", adapter)
         self.session.mount("http://", adapter)
         transport = _Transport(session=self.session, session_owner=False,

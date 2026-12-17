@@ -18,9 +18,9 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-s3 = ["boto3>=1.40.61"]  # conditional copies and deletes
-gcs = ["google-cloud-storage>=3", "google-auth>=2.20", "requests>=2.31"]
-azure = ["azure-storage-blob>=12.20", "azure-identity>=1.15"]
+s3 = ["boto3>=1.40.61", "urllib3>=1.26"]  # conditional copies and deletes
+gcs = ["google-cloud-storage>=3", "google-auth>=2.20", "requests>=2.31", "urllib3>=1.26"]
+azure = ["azure-storage-blob>=12.20", "azure-identity>=1.15", "requests>=2.31", "urllib3>=1.26"]
 sftp = ["paramiko>=3"]
 all = ["rayferry[s3,gcs,azure,sftp]"]
 test = ["pytest>=8", "hypothesis>=6.100"]
