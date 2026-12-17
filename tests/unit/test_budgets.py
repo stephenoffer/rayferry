@@ -269,6 +269,67 @@ def test_a_twin_needs_room_too(sim: Sim) -> None:
     assert math.isinf(d._left())
 
 
+@pytest.mark.parametrize("copy", [True, False])
+def test_the_end_begins_once_everything_is_sent(sim: Sim, copy: bool) -> None:
+    """Six units of 128 copies each waited 20 s for one hung request, with eight nodes idle:
+    they held 6.6% of the files, and only the last 5% could be sent again. Through the nodes
+    it stays 5%: until then the network is busy with the first try."""
+    d, sent = sim(nodes=2, copy=copy)
+    d.plan.add(small(10, MiB))
+    d._share()
+    d._fill(1.0)
+    first = len(sent)
+    assert first and d.ledger.remaining_fraction() == 1.0
+    d.plan.add(small(1, 2 * MiB))  # something waits for a node: those go first
+    d._speculate(1e6)
+    assert len(sent) == first
+    d.plan.queues.take(next(q for q, n in enumerate(d.plan.queues.count) if n), 1)
+    d._speculate(1e6)
+    assert (len(sent) > first) is copy
+
+
+def test_a_twin_waits_while_the_store_is_at_its_limit(sim: Sim) -> None:
+    d, sent = sim(nodes=2, copy=True)
+    d.plan.add(small(10, MiB))
+    d._share()
+    d._fill(1.0)
+    [late], key = sent, "s3://b|w|ops"
+    need = late.cand.demand[key]
+    d.ep_res[key].cap = 1.5 * need
+    d.ep_used[key] = 2 * need  # as much again by units that are on time
+    d._speculate(1e6)
+    assert sent == [late]
+    d.ep_used[key] = need  # only its own, and it hangs: it asks for next to nothing
+    d._speculate(1e6)
+    assert sent == [late, late]
+
+
+def test_a_late_unit_larger_than_the_limit_still_has_a_twin(sim: Sim) -> None:
+    """Google Cloud starts at 500 writes a second, and a unit of small files asks for 455."""
+    d, sent = sim(nodes=2, copy=True)
+    d.plan.add(small(10, MiB))
+    d._share()
+    d._fill(1.0)
+    [late], key = sent, "s3://b|w|ops"
+    d.ep_res[key].cap = 0.5 * late.cand.demand[key]
+    d._speculate(1e6)
+    assert sent == [late, late]
+
+
+def test_a_beaten_unit_that_still_hangs_does_not_hold_up_other_twins(sim: Sim) -> None:
+    """It can hang for two minutes after its twin has done the work, and was counted as busy."""
+    d, sent = sim(nodes=3, copy=True)
+    for _ in range(2):
+        d.plan.add(small(10, MiB))
+        d._share()
+        d._fill(1.0)
+    beaten, late = sent
+    d.ep_res["s3://b|w|ops"].cap = 1.1 * late.cand.demand["s3://b|w|ops"]
+    beaten.done = beaten.twinned = True
+    d._speculate(1e6)
+    assert sent == [beaten, late, late]
+
+
 def test_a_twin_stays_within_max_gbps(sim: Sim) -> None:
     """It ran at the pace of the first, so near its end a run could write at twice the cap."""
     d, sent = sim(nodes=2, max_bps=1e6)
