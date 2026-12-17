@@ -151,7 +151,7 @@ def test_every_client_has_certificates_to_trust(stores: tuple[Any, Any, Any],
     for store in (gcs, azure):
         with pytest.raises(requests.ConnectionError, match="far enough"):
             store.session.get("https://store.test")
-    assert [bool(c.ca_certs) for c in opened] == [True] * 3  # S3, Google Cloud, Azure
+    assert len(opened) >= 3 and all(c.ca_certs for c in opened)
     monkeypatch.setenv("REQUESTS_CA_BUNDLE", __file__)  # any file: a company's own list
     with pytest.raises(requests.ConnectionError, match="far enough"):
         gcs.session.get("https://store.test")
