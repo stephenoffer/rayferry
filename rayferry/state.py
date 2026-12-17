@@ -40,7 +40,8 @@ def default_dir(src: Spec, dst: Spec) -> str:
     """One directory for each pair of places: one URI may name a bucket on several services."""
     places = [f"{side}{k}={v}" for side, spec in (("src.", src), ("dst.", dst))
               for k, v in spec.options if k in PLACE_OPTIONS]
-    key = hashlib.sha256("\n".join([src.uri, dst.uri, *places]).encode()).hexdigest()[:16]
+    key = hashlib.sha256("\n".join([src.uri, dst.uri, *places]).encode(
+        "utf-8", "surrogateescape")).hexdigest()[:16]
     return os.path.join(os.path.expanduser("~"), ".rayferry", key)
 
 

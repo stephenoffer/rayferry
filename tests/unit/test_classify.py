@@ -46,6 +46,8 @@ def s3_error(code: str, status: int, headers: dict[str, str] | None = None) -> C
     (s3_error("NoSuchBucket", 404), P, Scope.RUN),
     (s3_error("InternalError", 500), T, Scope.OP),
     (s3_error("Weird", 502), T, Scope.OP),
+    (s3_error("400", 400), T, Scope.OP),  # a HEAD: 1 file of 640 was once given up for it
+    (s3_error("InvalidArgument", 400), P, Scope.OP),
     (EndpointConnectionError(endpoint_url="https://x"), T, Scope.OP),
     # Preflight proved the credentials: losing them later is a lookup that timed out.
     (NoCredentialsError(), T, Scope.NODE),

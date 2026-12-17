@@ -2,13 +2,17 @@ import itertools
 import random
 from dataclasses import replace
 from pathlib import Path
+from typing import Any, cast
 
+import pyarrow as pa
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from rayferry.backends.base import shown
 from rayferry.backends.fsspec_ import Fsspec
 from rayferry.backends.posixfs import Posix
+from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Spec
 from rayferry.scan import (
     LIMITS,
@@ -175,6 +179,20 @@ def test_a_name_that_cannot_be_written_is_not_looked_for(rel: str, tmp_path: Pat
     walked = Fsspec(Spec(f"local://{tmp_path}"))
     found = _beside(walked, Page(src, []), Work(ranged=True), replace(cfg, dst_posix=False))
     assert [f.rel for f in found] == ["a/f"]
+
+
+def test_a_name_that_is_not_utf8_is_reported_in_a_form_that_is() -> None:
+    """Names from old file servers, in Latin-1 for example: one stopped the whole run."""
+    odd = b"caf\xe9.txt".decode("utf-8", "surrogateescape")
+    out = _Collector()
+    out.decide([meta(odd), meta("caf\u00e9.txt")], [], CFG)
+    assert out.info.special == [(odd, "not-utf8")]
+    assert [f.rel for f in out.small] == ["caf\u00e9.txt"]
+    ledger = Ledger(cast(Any, None))
+    ledger.record(odd, "special", f"cannot read {odd}")
+    assert pa.Table.from_pylist(ledger.failures).to_pylist() == [
+        {"rel": "caf\\xe9.txt", "outcome": "special", "detail": "cannot read caf\\xe9.txt"}]
+    assert shown("half \ud83d") == "half \\ud83d" and shown("caf\u00e9") == "caf\u00e9"
 
 
 def test_filters_and_own_files() -> None:
