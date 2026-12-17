@@ -78,6 +78,19 @@ def test_late_throttle_reports_cut_once() -> None:
     assert statistics.mean(rates[60:]) >= 0.75 * 500
 
 
+def test_lost_packets_do_not_cut_below_what_was_just_carried() -> None:
+    """A link that always lost 3% was cut every few seconds, to a third of its speed."""
+    res, sig = Resource(1000.0, floor=1.0), Signal()
+    for _ in range(60):
+        sig.add(100, 100, 100)
+        sig.tick()
+        res.tick(900.0, sig, 0.85, measured=900.0)
+    assert res.cap >= 900.0
+    throttled = Resource(1000.0, floor=1.0)  # a store gives no such counter: cut as before
+    throttled.tick(900.0, sig, 0.7)
+    assert throttled.cap == 700.0
+
+
 def test_burst_credits_running_out() -> None:
     caps, rates, _ = simulate(lambda t: 1000.0 if t < 120 else 500.0, 300, 300.0)
     assert max(caps[150:]) <= 1.35 * 500
@@ -133,6 +146,28 @@ def test_breaker_opens_on_errors_then_half_opens() -> None:
     assert not b.allows(6.0, 1)
     b.record(20.0, 100, 0)
     assert b.level == 0 and b.allows(20.0, 3)
+
+
+def test_a_node_gets_more_than_a_trial_only_once_one_has_succeeded() -> None:
+    """Ten seconds after a pause it got a full load again, whatever the trial had shown, or if
+    there had been none."""
+    b = Breaker()
+    b.record(0.0, 100, 50)
+    assert b.allows(60.0, 0) and not b.allows(60.0, 1)
+    b.record(60.0, 0, 0)  # a tick with nothing to report
+    assert not b.allows(61.0, 1)
+    b.record(61.0, 3, 3)  # the trial fails, small as it was: pause for twice as long
+    assert not b.allows(70.0, 0) and b.allows(72.0, 0)
+    b.record(80.0, 3, 0)
+    assert b.allows(80.0, 5)
+
+
+def test_a_node_on_trial_that_does_well_is_not_kept_on_trial() -> None:
+    """Put on trial between two ticks in which nearly everything went well, it had no level to
+    come down from, and got one unit at a time from then on."""
+    b = Breaker(trial=True)
+    b.record(0.0, 100, 1)
+    assert b.allows(0.0, 5)
 
 
 def congested_signal() -> Signal:

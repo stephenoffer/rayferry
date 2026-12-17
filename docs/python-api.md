@@ -27,11 +27,12 @@ All are keyword-only. Those with a command-line twin behave [the same way](cli.m
 | `min_age`, `max_age` | `None` | Seconds. |
 | `files_from` | `None` | An iterable of paths relative to `src`. |
 | `symlinks` | `"follow"` | Or `"skip"`. |
-| `max_cpus` | `None` | Ray CPUs to hold across the cluster. |
-| `max_gbps` | `None` | Gbit/s into the destination. |
+| `max_cpus` | `None` | The most Ray CPUs to hold across the cluster, at least 1. |
+| `max_connections` | `None` | The most connections to copy with, across the cluster. |
+| `max_gbps` | `None` | The most Gbit/s into the destination, except for copies made inside an object store. |
 | `src_options`, `dst_options` | `None` | Dicts of [store options](stores.md), with string values. |
 | `state_dir`, `profile` | `None` | As on the command line. |
-| `dry_run`, `abort_incomplete` | `False` | As on the command line. |
+| `dry_run`, `abort_incomplete`, `manifest` | `False` | As on the command line. |
 | `progress` | `None` | A function called about once a second with a dict. |
 
 ## The summary
@@ -41,6 +42,7 @@ All are keyword-only. Those with a command-line twin behave [the same way](cli.m
 | `status` | `complete`, or `partial` if a file failed or one that holds data was left out. `stopped` in the `summary.json` of a run that ended early. |
 | `stopped` | Why it ended early, or an empty string |
 | `files`, `bytes` | Copied in this run |
+| `bytes_resumed` | Parts of large files that an earlier run had already sent |
 | `seconds`, `bytes_per_s` | How long it took, and the average rate |
 | `files_planned`, `bytes_planned` | What the listing said needed copying |
 | `listed`, `same` | Files seen at the source, and those already at the destination |
@@ -55,11 +57,12 @@ All are keyword-only. Those with a command-line twin behave [the same way](cli.m
 | `nodes`, `ray` | Nodes used, and whether Ray was `existing`, a `cluster` or `local` |
 | `attempt` | 1 for a new run, more for a resumed one |
 | `state_dir` | Where the [state files](cli.md#state-directory) are |
+| `units` | For each kind of task: how many ran, the seconds predicted, running and from start to result, and the most memory one used (`peak_mb`) |
 | `first_problems` | The first ten problems, as text |
 
-The progress dict has `t` (seconds so far), `files`, `bytes`, `bytes_per_s` over the last 10
-seconds, the two `_planned` totals and the same counters. The planned totals grow while the source
-is still being listed.
+The progress dict has `t` (seconds so far), `files`, `bytes`, `bytes_resumed`, `bytes_per_s` over
+the last 10 seconds, the two `_planned` totals and the same counters. The planned totals grow while
+the source is still being listed.
 
 ## Errors
 

@@ -3,15 +3,17 @@
 import os
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
+from rayferry import _roots
 from rayferry.backends import open_backend
 from rayferry.cluster import Markers
 from rayferry.meta import FileMeta, Op, OpKind, Spec, Unit
 from rayferry.probe import NodeProbe, folds_case
-from rayferry.roots import RootLost, confirm, sees, within
+from rayferry.roots import RootLost, confirm, may_be_one, sees, within
 from rayferry.scan import ScanConfig, Work, scan_task
 from rayferry.worker import run_unit
 
@@ -19,6 +21,42 @@ from rayferry.worker import run_unit
 def inside(child: str, parent: str, **options: str) -> str | None:
     opts = tuple(sorted(options.items()))
     return within(open_backend(Spec(child, opts)), open_backend(Spec(parent)))
+
+
+ARN = "s3://arn:aws:s3:us-east-1:123456789012:accesspoint/mine"
+
+
+@pytest.mark.parametrize(("a", "b", "unsure"), [
+    ((ARN, ""), ("s3://bucket", "a"), True),
+    ((ARN, "a"), ("s3://bucket", "a/b"), True),
+    ((ARN, "a"), ("s3://bucket", "ab"), False),  # apart, whichever bucket it is
+    (("s3://bucket", ""), ("s3://mine-abc123-s3alias", ""), True),
+    ((ARN, ""), (ARN.replace("mine", "other"), ""), True),
+    *(((f"s3://mine{end}", ""), ("s3://bucket", ""), True)
+      for end in ("--use1-az4--xa-s3", "--op-s3", "--ol-s3", ".mrap")),
+    ((ARN, "a"), (ARN, ""), False),  # within() compares these
+    (("s3://bucket", ""), ("s3://other", ""), False),
+    (("s3://minio:9000/b", "a"), ("s3://10.0.0.5:9000/b", ""), True),
+    (("s3://minio:9000/b", "a"), ("s3://minio:9000/c", ""), False),
+    ((ARN, ""), ("gs://bucket", ""), False),
+    (("az://acct/c", "a"), ("az://files.corp.example/c", ""), True),
+    (("az://acct/c", "a"), ("az://other/c", ""), False),
+])
+def test_one_bucket_can_have_two_names(
+        a: tuple[str, str], b: tuple[str, str], unsure: bool) -> None:
+    """Nothing in an access point's name tells which bucket it is, so a sync could delete its
+    own source. Two access points, and two host names of one server, went unnoticed."""
+    one, two = (cast(Any, SimpleNamespace(endpoint=e, prefix=p)) for e, p in (a, b))
+    assert may_be_one(one, two) is may_be_one(two, one) is unsure
+
+
+def test_a_signed_web_address_is_refused_for_one_file() -> None:
+    """Its signature became part of the copy's name, and so of the manifest and the logs."""
+    for uri in ("https://h/x?sig=s3cret", "simplecache::https://h/x?sig=a/s3cret"):
+        with pytest.raises(ValueError, match="came with a query") as refused:
+            _roots(uri, "s3://b/to", "file")
+        assert "s3cret" not in str(refused.value)
+    assert _roots("s3://b/a/what?", "s3://b/to", "file").single == "what?"
 
 
 def test_directories_are_compared_by_identity(tmp_path: Path) -> None:
@@ -107,6 +145,7 @@ def test_a_mount_lost_during_a_unit_is_noticed_at_its_end(
         body(run_unit)(unit)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read and write anything")
 def test_a_read_only_source_is_recognized_by_its_entries(tmp_path: Path) -> None:
     src, other = tmp_path / "src", tmp_path / "other"
     for root in (src, other):
@@ -136,6 +175,7 @@ def test_case_folding_is_found_without_writing(tmp_path: Path) -> None:
     assert not folds_case(None)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read and write anything")
 def test_an_empty_root_is_recognized_only_while_it_is_empty(tmp_path: Path) -> None:
     (tmp_path / "src").mkdir(mode=0o555)
     spec = Markers().stamp(Spec(str(tmp_path / "src")))

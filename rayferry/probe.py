@@ -7,22 +7,28 @@ report their own limits), then /proc, then psutil. The driver differences succes
 from __future__ import annotations
 
 import contextlib
+import glob
 import os
+import posixpath
 import shutil
 import time
 import uuid
+from collections.abc import Iterable, Sequence
+from copy import copy
 from dataclasses import dataclass, field, replace
 
+import google_crc32c
 import psutil
 import ray
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import MiB
-from rayferry.meta import FileMeta, Spec
-from rayferry.roots import local_root, sees
+from rayferry.backends.base import Backend, MiB, redact
+from rayferry.meta import FileMeta, Kind, Scope, Spec
+from rayferry.roots import local_root, may_be_one, paths_overlap, sees, within
 from rayferry.worker import patiently
 
 CGROUP = "/sys/fs/cgroup"
+SYS_NET = "/sys/class/net"
 
 
 def _read(path: str) -> str | None:
@@ -78,6 +84,17 @@ def _memory() -> tuple[int, int]:
     return vm.total - vm.available, vm.total
 
 
+def counted(names: Iterable[str]) -> set[str]:
+    """The interfaces that between them see each byte once. A bond, a bridge or a VLAN passes on
+    what the cards below it also count: adding them all up made 524 MB look like 1,575."""
+    found = {n for n in names if n != "lo"}
+    cards = {n for n in found if os.path.exists(f"{SYS_NET}/{n}/device")}
+    if cards:  # but not one that is itself the fast path of another, as on Azure
+        return {n for n in cards
+                if os.path.basename(os.path.realpath(f"{SYS_NET}/{n}/master")) not in cards}
+    return {n for n in found if not glob.glob(f"{SYS_NET}/{glob.escape(n)}/lower_*")}
+
+
 def _retransmits() -> tuple[int, int]:
     """(TCP segments retransmitted, segments sent), or zeros where /proc/net/snmp is absent."""
     lines = [line.split() for line in (_read("/proc/net/snmp") or "").splitlines()
@@ -113,6 +130,7 @@ class Preflight:
     free: int | None = None
     disk_w_bps: float | None = None  # measured write speed of a local destination
     case_insensitive: bool = False
+    overlaps: bool = False  # with the source, under another name
     notes: list[str] = field(default_factory=list)  # worth a warning, not exclusion
 
 
@@ -134,6 +152,62 @@ def write_speed(root: str) -> float:
     return 64 * MiB / max(time.monotonic() - started, 1e-3)
 
 
+def readable(s: Backend, samples: Sequence[FileMeta]) -> None:
+    """Raise if not one of these files can be read. Listing a bucket takes another permission
+    than reading from it, and decrypting a third: without them every file would fail by itself."""
+    for i, f in enumerate(samples):
+        try:
+            patiently(s, s.read, f.rel, 0, 1, None)
+            patiently(s, s.head, f.rel)  # which also asks for tags, where they are wanted
+            return
+        except Exception as exc:
+            if s.classify(exc).kind is Kind.NOT_FOUND:  # deleted since: that says nothing
+                return
+            if i + 1 == len(samples):
+                raise PermissionError(
+                    f"can be listed but not read, as with {f.rel} ({type(exc).__name__}: {exc}). "
+                    "If only some of it is closed to you, leave that out with --exclude") from exc
+
+
+def overlap(src: Backend, dst: Backend, name: str) -> tuple[bool, str]:
+    """Whether what was just written to dst as `name` turns up in src's store. Then they are one
+    place under two names, such as a bucket and its access point or a directory it is mounted
+    on, and a sync or move would delete its own source. Also why that cannot be told, if their
+    names leave it open."""
+    if within(src, dst) is not None or within(dst, src) is not None:
+        return False, ""  # the driver saw that by their names
+    kind, other = (b.endpoint.partition(":")[0] for b in (src, dst))
+    local = local_root(src.spec)
+    root = src.prefix if local is None else os.path.realpath(local)
+    if kind == other and kind in ("s3", "gs", "az"):  # both write a path the same way
+        look = [(dst.prefix, name)] if paths_overlap(src, dst) else []
+    else:  # dst may be src's root, one below it by some part of dst's path, or one above it
+        there = local_root(dst.spec)
+        below = dst.prefix if there is None else os.path.realpath(there)
+        parts, top = [part for part in below.split("/") if part], root
+        look = [(root, "/".join([*parts[i:], name])) for i in range(len(parts), -1, -1)]
+        while (up := posixpath.dirname(top)) != top and not (
+                up.endswith(":") and root.startswith(f"{up}//")):  # https: is no directory
+            look.append((up, name))
+            top = up
+    at, unsure, doubt = copy(src), may_be_one(src, dst), ""
+    for path, rel in look:
+        for attr in {"prefix", "root"} & vars(at).keys():
+            setattr(at, attr, path.rstrip("/") or ("" if local is None else "/"))
+        try:
+            if patiently(at, at.head, rel) is not None:
+                return True, ""
+        except Exception as exc:  # not a no, though one to be expected above the source
+            c = at.classify(exc)
+            if unsure or (c.retryable and c.scope is not Scope.NODE):
+                doubt = f"{type(exc).__name__}: {exc}"[:200]
+            elif c.scope is Scope.NODE:  # credentials for the source only: no use further up
+                break
+    if unsure and any(e.endswith(".mrap") for e in (src.endpoint, dst.endpoint)):
+        doubt = doubt or "a multi-region access point may answer from a copy that lags"
+    return False, doubt
+
+
 def folds_case(root: str | None) -> bool:
     """Whether the filesystem holding a directory, or that will hold it, ignores case: whether
     the nearest name that exists and has letters is also found with its case swapped."""
@@ -149,8 +223,8 @@ def folds_case(root: str | None) -> bool:
 class NodeProbe:
     def counters(self) -> Counters:
         net = psutil.net_io_counters(pernic=True)
-        rx = sum(c.bytes_recv for name, c in net.items() if name != "lo")
-        tx = sum(c.bytes_sent for name, c in net.items() if name != "lo")
+        cards = [net[name] for name in counted(net)]
+        rx, tx = sum(c.bytes_recv for c in cards), sum(c.bytes_sent for c in cards)
         disk = psutil.disk_io_counters()
         cpu, throttled = _cpu_seconds()
         mem, mem_limit = _memory()
@@ -159,20 +233,24 @@ class NodeProbe:
                         disk.write_bytes if disk else 0, cpu, throttled, mem, mem_limit,
                         retrans, segments)
 
-    def preflight(self, src: Spec, dst: Spec, write: bool) -> Preflight:
-        """Check this node against both stores; write=False (a dry run) changes neither."""
+    def preflight(self, src: Spec, dst: Spec, write: bool,
+                  samples: Sequence[FileMeta] = (), deletes: bool = False) -> Preflight:
+        """Check this node against both stores; write=False (a dry run) changes neither. samples:
+        files of the source to try to read. deletes: for a sync or a move."""
         out = Preflight(ok=True, cpu_limit=_cpu_limit(), mem_limit=_memory()[1])
         speeds = [s.speed for name, s in psutil.net_if_stats().items() if s.isup and
                   name != "lo" and s.speed > 0]
         out.nic_bps = max(speeds, default=0) * 1e6 / 8
         probe = f".rayferry-probe-{uuid.uuid4().hex[:12]}"
+        s = None
         try:
             s = open_backend(src)
             kind = patiently(s, s.stat_root)
             if kind == "missing":
-                out.errors.append(f"source not found: {src.uri}")
+                out.errors.append(f"source not found: {redact(src.uri)}")
             elif kind == "dir":
-                patiently(s, s.list_dir, "")
+                patiently(s, s.peek)
+                readable(s, samples)
             if not sees(src):
                 out.errors.append("source directory is not shared with this node")
         except Exception as exc:
@@ -187,12 +265,20 @@ class NodeProbe:
                 out.case_insensitive = folds_case(local_root(dst))
                 return replace(out, ok=not out.errors)
             patiently(d, d.mkdir, "")
-            meta = FileMeta(rel=probe, size=1)
-            patiently(d, d.write, probe, b"x", {}, meta, False, None)
+            meta, crc = FileMeta(rel=probe, size=1), d.caps.always_crc
+            patiently(d, d.write, probe, b"x", {}, meta, False,
+                      google_crc32c.value(b"x") if crc else None)
+            if deletes and s is not None:
+                out.overlaps, doubt = overlap(s, d, probe)
+                if doubt:
+                    out.errors.append(
+                        "source and destination may be one place under two names, and this "
+                        f"cannot be checked ({doubt}). Use one name for both, or allow this run "
+                        "to list the source's whole bucket")
             upper = probe.upper().replace("PROBE", "Probe")
             out.case_insensitive = upper != probe and patiently(d, d.head, upper) is not None
             if d.caps.multipart:
-                upload = patiently(d, d.mpu_start, probe, {}, meta, False)
+                upload = patiently(d, d.mpu_start, probe, {}, meta, crc)
                 patiently(d, d.mpu_abort, probe, upload)
             if patiently(d, d.delete, {probe: None}):  # allowed to write but not to delete
                 out.notes.append(f"could not delete the preflight object {probe} on the "

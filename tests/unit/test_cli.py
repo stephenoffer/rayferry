@@ -59,7 +59,8 @@ def test_a_mistake_in_an_option_exits_2_and_says_so(
 
 
 def test_time_left_follows_whichever_of_bytes_and_files_is_slower() -> None:
-    p = {"bytes": 98e9, "bytes_planned": 100e9, "bytes_per_s": 1e9,  # bytes: 2 s left
+    p = {"bytes": 8e9, "bytes_resumed": 90e9, "bytes_planned": 100e9,
+         "bytes_per_s": 1e9,  # bytes: 2 s left, as an earlier attempt sent 90 GB
          "files": 400_000, "files_planned": 1_000_000}  # files at 2,000/s: 300 s left
     assert eta(p, 2000.0) == "  ~5 min left"
     assert eta(p, 0.0) == "  ~2 s left"
@@ -94,3 +95,15 @@ def test_the_exit_code_says_whether_everything_was_copied(
     assert cli.main(["copy", "/a", "/b", "-q"]) == code
     assert cli.main(["copy", "/a", "/b", "-q", "--dry-run"]) == code
     assert cli.main(["scan", "/a", "-q"]) == 0  # nothing was to be copied
+
+
+def test_limits_reach_the_transfer(monkeypatch: pytest.MonkeyPatch) -> None:
+    given: dict[str, Any] = {}
+
+    def fake(src: str, dst: str, **kw: Any) -> dict[str, Any]:
+        given.update(kw)
+        raise ValueError("enough")
+
+    monkeypatch.setattr(cli, "transfer", fake)
+    cli.main(["copy", "/a", "/b", "--max-connections", "7", "--manifest"])
+    assert given["max_connections"] == 7 and given["manifest"] is True

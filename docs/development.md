@@ -25,7 +25,8 @@ RAYFERRY_TEST_S3=s3://my-bucket/rayferry-tests .venv/bin/python -m pytest tests/
 ```
 
 The others are `RAYFERRY_TEST_GCS`, `RAYFERRY_TEST_AZURE` and `RAYFERRY_TEST_SFTP`.
-[`ci.yml`](../.github/workflows/ci.yml) shows how each is set.
+[`ci.yml`](../.github/workflows/ci.yml) shows how each is set. The SFTP server's key has to be in your
+`known_hosts`.
 
 Larger copies have also been run end to end on AWS, Google Cloud and Kubernetes, each one compared
 with a CRC32C manifest of its source. [Benchmarks](benchmarks.md) explains how to repeat the

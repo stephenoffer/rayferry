@@ -20,11 +20,13 @@ import time
 from collections.abc import Sequence
 from typing import IO, Any
 
+import google_crc32c
 import pyarrow as pa
 import pyarrow.parquet as pq
 
 from rayferry import TransferError
 from rayferry.backends import open_backend
+from rayferry.backends.base import redact
 from rayferry.meta import FileMeta, Kind, Spec
 from rayferry.roots import local_root
 from rayferry.scan import CLOCK_SLACK
@@ -37,21 +39,30 @@ PLACE_OPTIONS = ("endpoint", "endpoint_url", "account", "account_url")  # which 
 
 
 def default_dir(src: Spec, dst: Spec) -> str:
-    """One directory for each pair of places: one URI may name a bucket on several services."""
+    """One directory for each pair of places: one URI may name a bucket on several services.
+    A new password does not make it another place."""
     places = [f"{side}{k}={v}" for side, spec in (("src.", src), ("dst.", dst))
               for k, v in spec.options if k in PLACE_OPTIONS]
-    key = hashlib.sha256("\n".join([src.uri, dst.uri, *places]).encode(
-        "utf-8", "surrogateescape")).hexdigest()[:16]
-    return os.path.join(os.path.expanduser("~"), ".rayferry", key)
+    key = hashlib.sha256("\n".join([redact(src.uri), redact(dst.uri), *places]).encode(
+        "utf-8", "surrogateescape"))
+    return os.path.join(os.path.expanduser("~"), ".rayferry", key.hexdigest()[:16])
+
+
+def _private(where: Spec) -> str | None:
+    """Make a local state directory, for its owner only as it lists every file that could not be
+    copied. None if the state is in a store."""
+    root = local_root(where)
+    if root is not None:
+        os.makedirs(root, mode=0o700, exist_ok=True)
+    return root
 
 
 def hold(where: Spec) -> IO[str] | None:
     """Keep other runs out of a local state directory until the file returned is closed, or
     this process ends. None if the state is in a store: those have no locks."""
-    root = local_root(where)
+    root = _private(where)
     if root is None:
         return None
-    os.makedirs(root, exist_ok=True)
     lock = open(os.path.join(root, "lock"), "w")  # noqa: SIM115
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -122,14 +133,15 @@ class State:
                 log.warning("ignoring %s in the state directory: %s", name, exc)
                 return None
             raise TransferError(
-                f"{name} in the state directory {self.store.spec.uri} is damaged ({exc}). Restore "
-                "it, or delete the directory to start afresh: finished files are still skipped, "
-                "but uploads left open there are no longer known") from exc
+                f"{name} in the state directory {redact(self.store.spec.uri)} is damaged ({exc}). "
+                "Restore it, or delete the directory to start afresh: finished files are still "
+                "skipped, but uploads left open there are no longer known") from exc
 
     def _write(self, name: str, data: bytes, dry: bool = False) -> None:
         if self.readonly and not dry:
             return
-        self.store.write(name, data, {}, FileMeta(name, len(data)), False, None)
+        crc = google_crc32c.value(data) if self.store.caps.always_crc else None
+        self.store.write(name, data, {}, FileMeta(name, len(data), mode=0o600), False, crc)
 
     def write_json(self, name: str, data: Any) -> None:
         patiently(self.store, self._write, name, _json(data))
@@ -149,7 +161,7 @@ class State:
         table = pa.Table.from_pydict({k: [row.get(k) for row in rows] for k in keys})
         out = io.BytesIO()
         pq.write_table(table, out)
-        if self.readonly:
+        if self.readonly and _private(self.store.spec) is None:
             patiently(self.store, self.store.mkdir, "")
         patiently(self.store, self._write, name, out.getvalue(), dry)
 

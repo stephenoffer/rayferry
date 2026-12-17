@@ -4,6 +4,7 @@
 #   examples/ray_job.sh http://HEAD_NODE:8265 s3://source/data s3://dest/data [options]
 #
 # The options are those of `rayferry copy`. Needs `pip install "ray[default]"` where you run it.
+# To run the same code every time, name a commit: PACKAGE="rayferry[all] @ git+https://...@COMMIT".
 set -euo pipefail
 address=$1
 shift

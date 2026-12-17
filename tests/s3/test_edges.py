@@ -14,9 +14,12 @@ from typing import Any
 
 import boto3
 import pytest
+from botocore.exceptions import ClientError
 
 from rayferry import transfer
 from rayferry.backends.base import MiB
+from rayferry.backends.s3 import S3
+from rayferry.meta import Kind, Spec
 
 LONG = "/".join(["k" * 200] * 4) + "/" + "x" * 150  # ~960 bytes, no component over 255
 OVERLONG = "y" * 300  # one 300-byte component: fine as a key, too long for a file name
@@ -91,3 +94,29 @@ def test_s3_to_local_to_s3(bucket: tuple[Any, str, str], source: tuple[str, dict
     up = transfer(str(local), f"s3://{name}/{prefix}/back", verify="checksum")
     assert up["failed"] == 0 and up["special"] == 0, up
     assert read_back(s3, name, f"{prefix}/back") == expected
+
+
+def test_s3_to_s3_streamed_keeps_tags_types_and_checksums(bucket: tuple[Any, str, str]) -> None:
+    """Only the real service checks the right to read tags, and the checksum that was sent."""
+    s3, name, prefix = bucket
+    for key, data in {"full": b"a,b\n", "empty": b""}.items():
+        s3.put_object(Bucket=name, Key=f"{prefix}/tagged/{key}", Body=data,
+                      ContentType="text/csv", Metadata={"owner": "us"}, Tagging="team=a%20b&x=1")
+    summary = transfer(f"s3://{name}/{prefix}/tagged", f"s3://{name}/{prefix}/kept",
+                       server_side="never", src_options={"tags": "true"})
+    assert summary["status"] == "complete" and summary["files"] == 2, summary
+    for key in ("full", "empty"):
+        where = {"Bucket": name, "Key": f"{prefix}/kept/{key}"}
+        head = s3.head_object(**where, ChecksumMode="ENABLED")
+        assert (head["ContentType"], head["Metadata"]) == ("text/csv", {"owner": "us"}), key
+        assert head["ChecksumCRC32C"], key
+        assert {t["Key"]: t["Value"] for t in s3.get_object_tagging(**where)["TagSet"]} == {
+            "team": "a b", "x": "1"}, key
+
+
+def test_a_bucket_in_another_account_is_refused(bucket: tuple[Any, str, str]) -> None:
+    _, name, prefix = bucket
+    store = S3(Spec(f"s3://{name}/{prefix}", (("bucket_owner", "000000000000"),)))
+    with pytest.raises(ClientError) as err:
+        store.head("anything")
+    assert store.classify(err.value).kind is Kind.PERMANENT

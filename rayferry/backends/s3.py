@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
+import re
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import boto3
 import botocore.session
 from botocore import UNSIGNED
 from botocore.config import Config
+from botocore.credentials import (
+    AssumeRoleCredentialFetcher,
+    CredentialProvider,
+    CredentialResolver,
+    DeferredRefreshableCredentials,
+)
 from botocore.exceptions import (
     ClientError,
     CredentialRetrievalError,
@@ -52,7 +60,8 @@ _THROTTLE = {
 }
 _NODE = {"ExpiredToken", "ExpiredTokenException", "RequestTimeTooSkewed", "TokenRefreshRequired"}
 _RUN = {"NoSuchBucket", "InvalidAccessKeyId", "AccountProblem", "AllAccessDisabled",
-        "InvalidBucketName", "QuotaExceeded"}
+        "InvalidBucketName", "QuotaExceeded", "InsufficientStorage", "XMinioStorageFull",
+        "XMinioAdminBucketQuotaExceeded"}
 _NOT_FOUND = {"NoSuchKey", "NoSuchUpload", "NotFound", "404"}
 _PRECONDITION = {"PreconditionFailed", "InvalidPart", "InvalidPartOrder", "412"}
 # "400" is a HEAD's: its answer has no body to say why, and S3 gives it to a request it timed
@@ -66,7 +75,10 @@ _HEADERS = {  # our attr name -> boto3 parameter / response field
     "cache_control": "CacheControl",
     "content_disposition": "ContentDisposition",
     "content_language": "ContentLanguage",
+    "tags": "Tagging",
 }
+_ACCESS_POINT = re.compile(  # "/" is part of it: arn:aws:s3:REGION:ACCOUNT:accesspoint/NAME
+    r"(arn:[^/]+:(?:accesspoint|outpost/[^/]+/accesspoint)[/:][^/]+)(?:/(.*))?")
 
 
 def _attrs_from(resp: dict[str, Any]) -> dict[str, str]:
@@ -95,10 +107,43 @@ def _patient_session() -> botocore.session.Session:
     return session
 
 
+class _Role(CredentialProvider):
+    """Credentials of another role, taken with the ones this session finds and renewed as they
+    expire. For a bucket in another account; a role in a named profile works without this."""
+
+    METHOD = CANONICAL_NAME = "rayferry-role"
+
+    def __init__(self, session: botocore.session.Session, role: str, external_id: str | None):
+        super().__init__(session)
+        self.create_client = session.create_client
+        self.own = session.get_component("credential_provider")
+        self.role, self.args = role, {"RoleSessionName": "rayferry"}
+        if external_id:
+            self.args["ExternalId"] = external_id
+
+    def load(self) -> Any:
+        return DeferredRefreshableCredentials(self._fetch, self.METHOD)
+
+    def _fetch(self) -> dict[str, str]:
+        own = self.own.load_credentials()
+        if own is None:
+            raise NoCredentialsError
+        return AssumeRoleCredentialFetcher(self.create_client, own, self.role,
+                                           self.args).fetch_credentials()
+
+
+def _content_md5(request: Any, **_: Any) -> None:
+    """Deletes of many objects must say how the list was checksummed. AWS takes the CRC32 that
+    botocore adds; older stores with S3's API know only the MD5 it used to add."""
+    md5 = hashlib.md5(request.body, usedforsecurity=False).digest()
+    request.headers["Content-MD5"] = base64.b64encode(md5).decode()
+
+
 OPTIONS = frozenset({
-    "acl", "addressing_style", "anonymous", "ca_bundle", "checksums", "conditional", "dualstack",
-    "endpoint_url", "fips", "kms_key_id", "max_object", "max_pool", "profile", "read_timeout",
-    "region", "requester_pays", "sse", "sse_c_key_env", "storage_class",
+    "acl", "addressing_style", "anonymous", "bucket_key", "bucket_owner", "ca_bundle", "checksums",
+    "conditional", "dualstack", "endpoint_url", "external_id", "fips", "kms_key_id", "max_object",
+    "max_pool", "profile", "read_timeout", "region", "requester_pays", "role_arn", "sse",
+    "sse_c_key_env", "storage_class", "tags",
 })
 
 
@@ -107,12 +152,22 @@ class S3:
         check_options(spec, OPTIONS)
         _, netloc, self.prefix = split_uri(spec.uri)
         user, _, self.bucket = netloc.rpartition("@")  # s3://anonymous@bucket, as in pyarrow
+        if self.bucket.startswith("arn:"):
+            arn = _ACCESS_POINT.fullmatch(join(self.bucket, self.prefix))
+            if arn is None:
+                raise ValueError(f"not the ARN of an access point: {self.bucket}")
+            self.bucket, self.prefix = arn[1], arn[2] or ""
         self.spec = spec
         self.endpoint_url = option(spec, "endpoint_url")
-        self.profile = option(spec, "profile")
+        self.identity = option(spec, "profile"), option(spec, "role_arn")
+        self.tags = flag(spec, "tags")
         self.anonymous = user == "anonymous" or flag(spec, "anonymous")
-        session = boto3.Session(botocore_session=_patient_session(), profile_name=self.profile,
+        core, (profile, role) = _patient_session(), self.identity
+        session = boto3.Session(botocore_session=core, profile_name=profile,
                                 region_name=option(spec, "region"))
+        if role:
+            core.register_component("credential_provider", CredentialResolver(
+                [_Role(core, role, option(spec, "external_id"))]))
         config = Config(
             max_pool_connections=int(option(spec, "max_pool", "128") or 128),
             retries={"max_attempts": 1, "mode": "standard"},  # rayferry owns retries
@@ -138,6 +193,8 @@ class S3:
         self.read_kw: dict[str, Any] = {}
         if flag(spec, "requester_pays"):
             self.read_kw["RequestPayer"] = "requester"
+        if owner := option(spec, "bucket_owner"):  # refuse a bucket of that name elsewhere
+            self.read_kw["ExpectedBucketOwner"] = owner
         sse_c = secret(spec, "sse_c_key")
         self.sse_c: dict[str, Any] = (
             {"SSECustomerAlgorithm": "AES256", "SSECustomerKey": sse_c} if sse_c else {})
@@ -146,7 +203,11 @@ class S3:
                            ("kms_key_id", "SSEKMSKeyId"), ("acl", "ACL")):
             if value := option(spec, opt):
                 self.write_kw[param] = value
-        express = self.bucket.endswith("--x-s3")  # directory buckets list unsorted
+        if flag(spec, "bucket_key"):
+            self.write_kw["BucketKeyEnabled"] = True
+        if not self.aws:
+            self.client.meta.events.register("before-sign.s3.DeleteObjects", _content_md5)
+        express = self.bucket.endswith(("--x-s3", "--xa-s3"))  # they list unsorted
         # AWS allows 50 TB objects (10,000 parts of up to 5 GiB); compatible stores vary.
         default_max = 50 * 10**12 if not self.endpoint_url else 5 * TiB
         self.caps = Caps(
@@ -155,6 +216,8 @@ class S3:
             seekable=not express, conditional=flag(spec, "conditional", True),
             native_crc=flag(spec, "checksums", True), key_limit=1024, delete_batch=1000,
             copy_part=True,
+            # Stores that only resemble S3 may not know the header: there, when asked to.
+            always_crc=flag(spec, "checksums", self.aws and not express),
         )
 
     def key(self, rel: str) -> str:
@@ -186,6 +249,9 @@ class S3:
         if children.get("KeyCount", 0):
             return "dir"
         return "file" if self.head("") is not None else "missing"
+
+    def peek(self) -> list[FileMeta]:
+        return self.list_range("", None, 1000)[0]
 
     def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
         root, base = self._base(), self._base(rel_dir)
@@ -229,7 +295,13 @@ class S3:
             if self.classify(exc).kind is Kind.NOT_FOUND:
                 return None
             raise
-        return replace(self._meta(rel, resp), attrs=tuple(sorted(_attrs_from(resp).items())))
+        attrs = _attrs_from(resp) | (self._tags(rel) if self.tags else {})
+        return replace(self._meta(rel, resp), attrs=tuple(sorted(attrs.items())))
+
+    def _tags(self, rel: str) -> dict[str, str]:
+        found = self.client.get_object_tagging(Bucket=self.bucket, Key=self.key(rel),
+                                               **self.read_kw)["TagSet"]
+        return {"tags": urlencode([(t["Key"], t["Value"]) for t in found])} if found else {}
 
     def read(
         self, rel: str, start: int, end: int | None, version: str | None,
@@ -244,7 +316,10 @@ class S3:
         data = resp["Body"].read()
         if end is not None and len(data) != end - start:
             raise SourceChanged(f"{rel}: expected {end - start} bytes, got {len(data)}")
-        return data, _attrs_from(resp)
+        # Not only if it says that there are tags: without the permission it says nothing. The
+        # attributes of a file read in parts come from head().
+        tags = self._tags(rel) if self.tags and end is None else {}
+        return data, _attrs_from(resp) | tags
 
     def _exists_error(self, exc: ClientError, rel: str, no_clobber: bool) -> BaseException:
         """A 412 on a no-clobber write means the destination exists, not that the source moved."""
@@ -351,11 +426,15 @@ class S3:
     def can_copy_from(self, src: object) -> bool:
         # Only an anonymous read of a public source is known to work, not our identity's.
         return (isinstance(src, S3) and src.endpoint_url == self.endpoint_url
-                and src.profile == self.profile and src.sse_c == self.sse_c
+                and src.identity == self.identity and src.sse_c == self.sse_c
                 and not src.anonymous)
 
     def _source(self, src: S3, rel: str, version: str | None) -> dict[str, Any]:
         kw: dict[str, Any] = {"CopySource": {"Bucket": src.bucket, "Key": src.key(rel)}}
+        if payer := src.read_kw.get("RequestPayer"):
+            kw["RequestPayer"] = payer
+        if owner := src.read_kw.get("ExpectedBucketOwner"):
+            kw["ExpectedSourceBucketOwner"] = owner
         if version:
             kw["CopySourceIfMatch"] = version
         if src.sse_c:
@@ -379,10 +458,10 @@ class S3:
         version: str | None,
     ) -> str:
         assert isinstance(src, S3)
+        kw = {**self._source(src, rel, version), **self.read_kw, **self.sse_c}
         resp = self.client.upload_part_copy(
             Bucket=self.bucket, Key=self.key(rel), UploadId=upload_id, PartNumber=number,
-            CopySourceRange=f"bytes={start}-{end - 1}", **self._source(src, rel, version),
-            **self.read_kw, **self.sse_c)
+            CopySourceRange=f"bytes={start}-{end - 1}", **kw)
         if not self.aws:
             confirm_version(src, rel, version)  # compatible stores may ignore the condition
         return resp["CopyPartResult"]["ETag"]

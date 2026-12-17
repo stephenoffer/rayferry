@@ -54,6 +54,7 @@ class ScanConfig:
     single: str = ""  # copy only this relative path (the source root was a file)
     dry_run: bool = False
     move: bool = False
+    mirror: bool = False
     case_insensitive: bool = False
     dst_posix: bool = False
     dst_dirs: bool = False  # the destination's names are paths through directories
