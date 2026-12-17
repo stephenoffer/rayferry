@@ -286,15 +286,17 @@ class Dispatcher:
                 return
 
     def _speculate(self, now: float) -> None:
-        """Near the end, give whole-file units running far past their prediction a twin: one,
-        and only if doing the work twice gives what doing it once does."""
+        """Near the end, give units running far past their prediction a twin: one, and only if
+        doing the work twice gives what doing it once does. Parts may have one where the store
+        copies them: it puts the same bytes in the same place of the same upload."""
         if self.listing.busy or self.ledger.remaining_fraction() > 0.05 or (
                 len(self.nodes) < 2 or self.route.rename):
             return
         for flight in {id(f): f for f in self.flights.values()}.values():
             slow = now - flight.sent > 2 * flight.unit.predicted + 1
-            if flight.done or flight.twinned or not slow or flight.unit.queue >= RANGE or (
-                    flight.unit.no_clobber):
+            parts = flight.unit.queue == RANGE and self.route.copy and not self.cfg.dst_dirs
+            files = flight.unit.queue < RANGE and not flight.unit.no_clobber
+            if flight.done or flight.twinned or not slow or not (parts or files):
                 continue
             busy = set(map(id, flight.refs.values()))
             spare = [n for n in self.nodes.values() if n.alive and id(n) not in busy
