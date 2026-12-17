@@ -52,6 +52,7 @@ from rayferry.backends.base import (
     secret,
     split_uri,
 )
+from rayferry.backends.net import share
 from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec, is_archived, type_key
 
 _THROTTLE = {
@@ -192,6 +193,7 @@ class S3:
         )
         self.client = session.client("s3", endpoint_url=self.endpoint_url, config=config,
                                      verify=option(spec, "ca_bundle") or None)
+        share(self.client._endpoint.http_session._manager)
         # As resolved: an option and AWS_ENDPOINT_URL name one store, and AWS has one namespace.
         host = urlparse(self.client.meta.endpoint_url).netloc
         self.aws = ".amazonaws.com" in host

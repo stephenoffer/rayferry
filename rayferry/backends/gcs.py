@@ -40,6 +40,7 @@ from rayferry.backends.base import (
     retry_after,
     split_uri,
 )
+from rayferry.backends.net import share
 from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec, type_key
 
 _FIELDS = ("content_type", "content_encoding", "cache_control", "content_disposition",
@@ -80,6 +81,7 @@ class _Adapter(HTTPAdapter):
 
     def __init__(self, ca: str | None) -> None:
         super().__init__(pool_connections=64, pool_maxsize=64, max_retries=0)
+        share(self.poolmanager)
         self.ca = ca
 
     def send(self, request: Any, stream: bool = False, timeout: Any = None, verify: Any = True,
