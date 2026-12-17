@@ -55,6 +55,13 @@ matched its CRC32C, and no uploads were left open. The second run found 192,298 
 and 100 GB of parts already uploaded, and sent neither again. We have run this once, in December
 2026.
 
+The script has since learned to check every byte itself, and to say so when a fault never happened,
+because such a run proves nothing. We have not repeated the run with it.
+
+The tests do the same on a small scale. They make up histories in which files change during a copy
+or a move, results get lost, tasks run twice and Rayferry is killed and restarted, and check after
+every step that the newest version of each file still exists.
+
 ## Moves
 
 `move` deletes a source file only after its copy has been written. With `--verify checksum` the copy
