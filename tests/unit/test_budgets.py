@@ -115,6 +115,9 @@ def test_few_machines_ask_a_store_for_as_much_as_many_do(sim: Sim, nodes: int, m
     rate = sum(f.cand.demand["s3://b|w|ops"] for f in sent)
     assert rate > 0.8 * d.ep_res["s3://b|w|ops"].cap
     assert all(n.running <= 32 for n in d.nodes.values())  # each is a process
+    d.ep_res["s3://b|w|ops"].cap = math.inf  # as for a disk, whose copies need CPU
+    assert d._most_threads() == 128
+    d.ep_res["s3://b|w|ops"].cap = 3500.0
     d.nodes.clear()  # all lost: the run ends with a message, not a division by zero
     d._fill(4.0)
 
