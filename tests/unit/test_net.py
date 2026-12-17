@@ -16,7 +16,7 @@ from urllib3.util.ssl_ import create_urllib3_context
 
 from rayferry.backends.azure import Azure
 from rayferry.backends.gcs import GCS
-from rayferry.backends.net import SharedLookups, share, share_botocore
+from rayferry.backends.net import SharedLookups, _Host, share, share_botocore
 from rayferry.backends.s3 import S3
 from rayferry.meta import Spec
 
@@ -93,6 +93,15 @@ def test_an_address_that_does_not_answer_is_not_the_only_one_tried(port: int, na
         url = f"http://store.two:{port}/together"
         assert list(pool.map(lambda _: get(manager, url), range(MANY))) == [204] * MANY
     assert asked == ["store.two"]
+
+
+def test_no_address_is_tried_twice_while_there_are_others(names: Any) -> None:
+    names("store.four", V4, (socket.AF_INET, "127.0.0.2"), (socket.AF_INET, "127.0.0.3"))
+    for _ in range(20):
+        host, tried = _Host(), list[str]()
+        for _ in range(4):
+            tried.append(host.address("store.four", 1, tried))
+        assert len(set(tried[:3])) == 3 and tried[3] in tried[:3]
 
 
 def test_a_look_up_that_fails_is_not_repeated_by_all_that_wait(names: Any) -> None:

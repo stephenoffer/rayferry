@@ -38,9 +38,9 @@ class _Host:
         self.until = 0.0
         self.error: OSError | None = None
 
-    def address(self, name: str, port: int, attempt: int) -> str:
-        """Any of them, so that connections spread, and of the other family the second time.
-        Once there are some, nobody waits for a new look-up."""
+    def address(self, name: str, port: int, tried: list[str]) -> str:
+        """Any that was not tried, so that connections spread, and of the other family the
+        second time. Once there are some, nobody waits for a new look-up."""
         if time.monotonic() >= self.until and self.lock.acquire(blocking=not self.known):
             try:
                 if time.monotonic() >= self.until:  # not if the one we waited for has looked
@@ -49,7 +49,8 @@ class _Host:
                 self.lock.release()
         if not self.known:
             raise self.error or OSError(f"no address for {name}")
-        return random.choice(self.known[attempt % len(self.known)])
+        family = self.known[len(tried) % len(self.known)]
+        return random.choice([at for at in family if at not in tried] or family)
 
     def _look(self, name: str, port: int) -> None:
         try:
@@ -73,18 +74,19 @@ class SharedLookups:
 
     def _new_conn(self) -> socket.socket:
         name = self._dns_host
-        host = _hosts.setdefault((name, self.port), _Host())
-        for attempt in range(TRIES - 1):
+        host, tried = _hosts.setdefault((name, self.port), _Host()), list[str]()
+        for _ in range(TRIES - 1):
             with contextlib.suppress(HTTPError):
-                return self._connect(name, host, attempt)
-        return self._connect(name, host, TRIES - 1)
+                return self._connect(name, host, tried)
+        return self._connect(name, host, tried)
 
-    def _connect(self, name: str, host: _Host, attempt: int) -> socket.socket:
+    def _connect(self, name: str, host: _Host, tried: list[str]) -> socket.socket:
         try:
-            self._dns_host = host.address(name, self.port, attempt)
+            self._dns_host = host.address(name, self.port, tried)
         except OSError as exc:
             raise NewConnectionError(
                 cast(Any, self), f"Failed to resolve {name!r}: {exc}") from exc
+        tried.append(self._dns_host)
         try:
             return cast(Any, super())._new_conn()
         finally:  # the name is what the server's certificate is checked against
