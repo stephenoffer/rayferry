@@ -25,7 +25,7 @@ class Bucket(GCS):
 
     def __init__(self, now: FileMeta | None, *, reply: int | None = CRC, gone: bool = False,
                  header: bool = True) -> None:
-        super().__init__(Spec("gs://b/p", (("endpoint", "http://gcs"),)))
+        super().__init__(Spec("gs://b/p", (("anonymous", "true"), ("endpoint", "http://gcs"))))
         self.now, self.reply, self.gone, self.header = now, reply, gone, header
         self.sent: list[tuple[str, dict[str, str]]] = []
         self.deleted: list[dict[str, str | None]] = []

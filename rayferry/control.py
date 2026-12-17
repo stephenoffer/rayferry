@@ -101,10 +101,11 @@ class Resource:
         what limits the work. A remote bottleneck gives an endpoint with no estimate yet its
         first one, 85% of the load it carries. Hard signals (throttles, retransmits) multiply
         directly, also once per COOLDOWN: a unit reports throttles when it finishes, up to a
-        unit's run after the load that drew them, and those were answered by the last cut.
+        unit's run after the load that drew them, and those were answered by the last cut. They
+        stop at the 10 s peak where a counter gives one: the hardware did carry that much.
         Returns why the estimate went down, or "".
         """
-        measured = admitted if measured is None else measured
+        counted, measured = measured is not None, admitted if measured is None else measured
         self.peaks.append(measured)
         self.cooldown = max(0, self.cooldown - 1)
         old, unknown = self.cap, math.isinf(self.cap)
@@ -118,7 +119,7 @@ class Resource:
             base = measured if unknown else old
             if base <= 0 or self.cooldown:
                 return ""
-            self.cap, why = base * hard, "hard signal"
+            self.cap, why = max(base * hard, min(base, peak) if counted else 0.0), "hard signal"
         elif cut and binding and peak > 0 and old > 1.5 * peak:
             self.cap, why = peak, f"congested, down to the 10 s peak, {units} units"
         elif cut and binding:
@@ -158,8 +159,8 @@ class Breaker:
         if errors / ops > 0.2:
             self.level += 1
             self.until, self.trial = now + min(5.0 * 2 ** (self.level - 1), 300.0), True
-        elif self.level:
-            self.level, self.trial = self.level - 1, False
+        else:
+            self.level, self.trial = max(self.level - 1, 0), False
 
     def allows(self, now: float, running: int) -> bool:
         return now >= self.until and (not self.trial or running == 0)

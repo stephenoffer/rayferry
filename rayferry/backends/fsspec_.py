@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import os
 import posixpath
+import re
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime
@@ -28,6 +30,7 @@ from rayferry.backends.base import (
 from rayferry.meta import Classified, FileMeta, Kind, Spec, type_key
 
 _NOT_FORWARDED = {"symlinks"}
+_SYSTEM_HOSTS = "/etc/ssh/ssh_known_hosts"
 _RENAMES = {"sftp", "ssh", "hdfs", "webhdfs", "smb"}  # whose mv is one step, not copy and delete
 _SILENT = {"webhdfs"}  # whose mv does not say that the server refused
 
@@ -51,6 +54,39 @@ def _version(info: dict[str, Any]) -> str | None:
     """All that stores of every kind say about a file. None if they do not know its size."""
     size = info.get("size")
     return None if size is None else f"{size}:{_mtime(info)}"
+
+
+def _sftp(uri: str, options: dict[str, Any]) -> tuple[Any, str]:
+    """An SFTP filesystem that knows its server. fsspec's own takes whatever key the server
+    shows, and sends the password to it."""
+    import paramiko
+    from fsspec.implementations.sftp import SFTPFileSystem
+
+    policies = {"reject": paramiko.RejectPolicy, "auto_add": paramiko.AutoAddPolicy}
+    chosen, known = options.pop("host_key_policy", "reject"), options.pop("known_hosts", None)
+    if chosen not in policies:
+        raise ValueError(f"host_key_policy must be reject or auto_add, not {chosen!r}")
+
+    class Sftp(SFTPFileSystem):
+        def _connect(self) -> None:
+            self.client = paramiko.SSHClient()
+            if known is None and os.path.exists(_SYSTEM_HOSTS):
+                self.client.load_system_host_keys(_SYSTEM_HOSTS)
+            self.client.load_system_host_keys(known)  # None: the user's own
+            self.client.set_missing_host_key_policy(policies[chosen]())
+            try:
+                self.client.connect(self.host, **self.ssh_kwargs)
+            except paramiko.SSHException as exc:
+                if isinstance(exc, paramiko.BadHostKeyException) or "known_hosts" in str(exc):
+                    raise ValueError(
+                        f"cannot tell that {self.host} is the right server: {exc}. Put its key in"
+                        " ~/.ssh/known_hosts on every node, or name a file with known_hosts"
+                    ) from exc
+                raise
+            self.ftp = self.client.open_sftp()
+
+    kwargs = {**Sftp._get_kwargs_from_urls(uri), **options}
+    return Sftp(skip_instance_cache=True, **kwargs), Sftp._strip_protocol(uri)
 
 
 @contextlib.contextmanager
@@ -95,7 +131,10 @@ class Fsspec:
             elif key not in _NOT_FORWARDED:
                 kwargs[key] = value
         self.spec = spec
-        self.fs, root = fsspec.core.url_to_fs(spec.uri, **kwargs)
+        if re.search(r"::(sftp|ssh)://", spec.uri.lower()):  # fsspec's own, which trusts anyone
+            raise ValueError("an SFTP server's key cannot be checked in a chained address")
+        self.fs, root = (_sftp(spec.uri, kwargs) if scheme in ("sftp", "ssh")
+                         else fsspec.core.url_to_fs(spec.uri, **kwargs))
         self.root = self.prefix = root.rstrip("/")
         self.endpoint = f"{scheme}://{netloc.rpartition('@')[2]}"
         self.network = True
@@ -142,6 +181,9 @@ class Fsspec:
         if self.fs.isfile(self.root):
             return "file"
         return "dir" if self.fs.isdir(self.root) else "missing"
+
+    def peek(self) -> list[FileMeta]:
+        return self.list_dir("")[0]
 
     def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
         path = self.path(rel_dir)

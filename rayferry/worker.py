@@ -9,9 +9,9 @@ import resource
 import sys
 import threading
 import time
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
 from typing import Any, TypeVar
 
 import google_crc32c
@@ -39,6 +39,10 @@ from rayferry.roots import confirm
 ATTEMPTS = 8
 BACKOFF_BASE, BACKOFF_CAP = 0.1, 20.0
 RETRY_WINDOW = 600.0  # no new attempt this long after an op first started
+# A read may take this many seconds, and one more for each CRAWL bytes. A timeout only notices a
+# connection that has gone silent, not one that delivers a few bytes now and then.
+PATIENCE, CRAWL = 300.0, 10_000
+LOOK = 5.0  # seconds between looks for reads that have taken longer
 T = TypeVar("T")
 
 
@@ -159,6 +163,11 @@ class Meter:
                 self.transient += 1
 
 
+class GivenUp(Exception):
+    """This read took too long, and its op has been reported as one to try again: whatever it
+    still brings must not be written."""
+
+
 def _crc(data: bytes, verify: bool) -> int | None:
     return google_crc32c.value(data) if verify else None
 
@@ -170,14 +179,21 @@ class Ctx:
     dst: Backend
     meter: Meter
     pace: Pace
+    due: dict[int, float] = field(default_factory=dict)  # by thread, when its read is too late
 
 
 def _read(x: Ctx, f: FileMeta, start: int = 0, end: int | None = None,
           ) -> tuple[bytes, dict[str, str]]:
     size = (f.size if end is None else end) - start
     x.pace.pay(size)
-    data, attrs = x.meter.timed(x.src, "r", f.type_key, size, x.src.read, f.rel, start, end,
-                                f.version)
+    me = threading.get_ident()
+    x.due[me] = time.monotonic() + PATIENCE + size / CRAWL
+    try:
+        data, attrs = x.meter.timed(x.src, "r", f.type_key, size, x.src.read, f.rel, start, end,
+                                    f.version)
+    finally:
+        if x.due.pop(me, None) is None:  # taken by _results: only one of the two can get it
+            raise GivenUp
     if len(data) != size and (end is not None or f.version):  # without one, size is a guess
         raise PhaseError("r", x.src.endpoint, Classified(Kind.PRECONDITION),
                          ValueError(f"got {len(data)} bytes, not {size}"))
@@ -186,7 +202,9 @@ def _read(x: Ctx, f: FileMeta, start: int = 0, end: int | None = None,
 
 def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     tkey = f.type_key
-    data, attrs = (b"", {}) if f.size == 0 and f.version else _read(x, f)
+    # Nothing to read in an empty file, unless its attributes are still to come, as from S3.
+    bare = f.size == 0 and f.version and (f.attrs or not (x.src.network and x.dst.network))
+    data, attrs = (b"", {}) if bare else _read(x, f)
     crc = _crc(data, x.unit.verify)
     if crc is not None and f.crc32c is not None and f.version and crc != f.crc32c:
         raise PhaseError("r", x.src.endpoint, Classified(Kind.TRANSIENT),
@@ -206,8 +224,15 @@ def _part(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 
 def _copy(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     x.pace.pay(f.size)
-    x.meter.timed(x.dst, "c", f.type_key, f.size, x.dst.copy, x.src, f.rel, f,
-                  x.unit.no_clobber)
+    try:
+        x.meter.timed(x.dst, "c", f.type_key, f.size, x.dst.copy, x.src, f.rel, f,
+                      x.unit.no_clobber)
+    except PhaseError as err:
+        if err.classified.kind is Kind.NOT_FOUND and x.meter.timed(
+                x.src, "m", "", 0, x.src.head, f.rel) is not None:
+            raise PhaseError("c", x.dst.endpoint, Classified(Kind.TRANSIENT), FileNotFoundError(
+                f"the store did not find the source, which is there: {err}")) from err
+        raise
     return OpResult(i, Outcome.DONE)
 
 
@@ -305,8 +330,8 @@ def _outcome(i: int, op: Op, err: PhaseError, stop: threading.Event) -> OpResult
         return OpResult(i, Outcome.VANISHED if source_side else Outcome.CHANGED, detail)
     if c.kind is Kind.PRECONDITION:
         return OpResult(i, Outcome.CHANGED, detail)
-    if c.retryable:
-        return OpResult(i, Outcome.RETRY, detail)
+    if c.retryable:  # NODE: this node's credentials, which another may still have
+        return OpResult(i, Outcome.DENIED if c.scope is Scope.NODE else Outcome.RETRY, detail)
     return OpResult(i, Outcome.FAILED, detail)
 
 
@@ -328,6 +353,43 @@ def _run_op(i: int, op: Op, x: Ctx, bucket: TokenBucket, stop: threading.Event) 
         except Exception as exc:  # a defect here must not fail the unit's other ops
             return OpResult(i, Outcome.FAILED, f"internal error: {exc!r}"[:1000])
     return OpResult(i, Outcome.RETRY, "attempts exhausted")
+
+
+def _results(ops: Sequence[Op], x: Ctx, run: Callable[[int, Op], OpResult]) -> list[OpResult]:
+    """Every op's result, from a pool of the unit's threads. A thread cannot be interrupted: one
+    whose read takes too long is left behind, and the others go on. Only ops that never started
+    are given back when none is left: one that still runs may yet write."""
+    threads: dict[int, int] = {}  # by op
+
+    def one(i: int, op: Op) -> OpResult:
+        threads[i] = threading.get_ident()
+        return run(i, op)
+
+    results: dict[int, OpResult] = {}
+    pool = ThreadPoolExecutor(x.unit.threads)
+    futures: dict[Future[OpResult], int] = {
+        pool.submit(one, i, op): i for i, op in enumerate(ops)}
+    behind: list[Future[OpResult]] = []  # reads given up, whose threads may still come back
+    try:
+        while futures:
+            for future in wait(futures, timeout=LOOK).done:
+                results[futures.pop(future)] = future.result()
+            for future, i in list(futures.items()):
+                me = threads.get(i, 0)
+                if x.due.get(me, math.inf) < time.monotonic() and x.due.pop(me, None) is not None:
+                    del futures[future]
+                    behind.append(future)
+                    results[i] = OpResult(i, Outcome.RETRY, "gave up on a read that had taken "
+                                          f"over {PATIENCE / 60:.0f} minutes, at under "
+                                          f"{CRAWL:,} bytes/s")
+            if sum(not f.done() for f in behind) >= x.unit.threads:
+                for future, i in list(futures.items()):
+                    if future.cancel():  # not if a thread came back just now and took it
+                        del futures[future]
+                        results[i] = OpResult(i, Outcome.LOST, "every thread of its unit was stuck")
+    finally:  # cancelled, too, as the twin that comes second is: it stops between ops
+        pool.shutdown(wait=all(f.done() for f in behind), cancel_futures=True)
+    return [results[i] for i in range(len(ops))]
 
 
 def _peak_memory(reset: bool = False) -> int:
@@ -356,14 +418,7 @@ def run_unit(unit: Unit) -> UnitResult:
     pace = Pace(unit.bytes_rate)
     ctx = Ctx(unit, src, dst, meter, pace)
 
-    def one(item: tuple[int, Op]) -> OpResult:
-        return _run_op(item[0], item[1], ctx, bucket, stop)
-
-    if unit.threads <= 1:
-        results = [one(item) for item in enumerate(unit.ops)]
-    else:
-        with ThreadPoolExecutor(unit.threads) as pool:
-            results = list(pool.map(one, enumerate(unit.ops)))
+    results = _results(unit.ops, ctx, lambda i, op: _run_op(i, op, ctx, bucket, stop))
     paced = pace.waited / unit.threads  # on average, as they waited side by side
     paced += pace.settle()
     dst.flush()

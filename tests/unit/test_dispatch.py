@@ -13,7 +13,7 @@ from rayferry import _preflight, cluster, dispatch
 from rayferry.cluster import Node
 from rayferry.control import Resource, Signal
 from rayferry.dispatch import Dispatcher, Flight
-from rayferry.meta import Stats
+from rayferry.meta import OpResult, Outcome, Stats
 from rayferry.model import Model
 from rayferry.pack import alignment
 from rayferry.probe import Preflight
@@ -93,7 +93,8 @@ def test_an_estimate_that_holds_work_back_is_binding() -> None:
     key = "s3://src|r|ops"
     d, node = learner()
     d.ep_res, d.ep_used, d.blocked = {key: Resource(560.0)}, {key: 436.0}, set()
-    d._candidates = lambda n: [SimpleNamespace(queue=0, demand={key: 218.0}, memory=1)]
+    d._candidates = lambda n: [SimpleNamespace(queue=0, demand={key: 218.0}, memory=1,
+                                               threads=1)]
     assert d._choose(node, 0.0) is None
     assert d.blocked == {key}
 
@@ -122,6 +123,56 @@ def test_a_lost_node_gets_no_more_work_at_once(monkeypatch: pytest.MonkeyPatch) 
     assert d.nodes == {} and "n" in d.rejected  # checked again later
 
 
+def judge(d: Any, node: Node, *outcomes: Outcome) -> None:
+    d._judge(SimpleNamespace(results=[OpResult(i, o, f"why{i}")
+                                      for i, o in enumerate(outcomes)]), node)
+
+
+def test_a_node_whose_credentials_expired_gets_no_more_work(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Each of 200 files went through all of its retries first: 586 s and 5,780 requests."""
+    d, node = learner()
+    d.nodes, d.rejected, d.given_up, d.stopping, d.dropped = {"n": node}, {}, 0, "", ""
+    clock = SimpleNamespace(now=5000.0)
+    monkeypatch.setattr(dispatch.time, "monotonic", lambda: clock.now)
+    monkeypatch.setattr(dispatch.ray, "kill", lambda probe: None)
+    judge(d, node, Outcome.DENIED, Outcome.DENIED)
+    assert "n" in d.nodes  # what issues them may be away for a moment, and for every node
+    node.breaker.record(clock.now, 8, 8)  # one op's tries, too few to pause a node otherwise
+    assert not node.breaker.allows(clock.now, 0)
+    for works in (Outcome.DONE, Outcome.SKIPPED):  # they are back
+        clock.now += dispatch.DENIED + 1
+        judge(d, node, Outcome.DENIED, works)
+        judge(d, node, Outcome.DENIED, Outcome.DENIED)
+        assert "n" in d.nodes
+    clock.now += dispatch.DENIED + 1
+    judge(d, node, Outcome.DENIED, Outcome.DENIED)
+    assert d.nodes == {} and "n" in d.rejected  # checked again later
+    assert "credentials" in d.dropped and "why0" in d.dropped
+
+
+def test_a_run_in_which_nothing_works_stops(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A store that answered every request with an error was asked 6,400 times over ten minutes,
+    and the run then ended as if it had finished."""
+    d, node = learner()
+    d.nodes, d.given_up, d.failing, d.stopping = {"n": node}, 0, 0.0, ""
+    clock = SimpleNamespace(now=5000.0)  # a long listing came first, and says nothing
+    monkeypatch.setattr(dispatch.time, "monotonic", lambda: clock.now)
+    judge(d, node, *[Outcome.RETRY] * dispatch.GIVEN_UP)
+    clock.now += dispatch.HOPELESS - 1
+    judge(d, node, Outcome.RETRY)
+    assert not d.stopping  # it may be a short outage
+    judge(d, node, Outcome.DONE, Outcome.RETRY)
+    for _ in range(2):  # files closed to us say nothing about the others
+        judge(d, node, *[Outcome.FAILED] * 100)
+        clock.now += dispatch.HOPELESS + 1
+    judge(d, node, *[Outcome.RETRY] * dispatch.GIVEN_UP)
+    assert not d.stopping
+    clock.now += dispatch.HOPELESS + 1
+    judge(d, node, Outcome.RETRY)
+    assert "nothing has worked for 5 minutes" in d.stopping and "why0" in d.stopping
+
+
 def test_max_cpus_caps_each_nodes_share(monkeypatch: pytest.MonkeyPatch) -> None:
     """--max-cpus 16 on two idle 32-CPU nodes: each may hold 8, leaving the rest free."""
     d, _ = learner()
@@ -147,7 +198,7 @@ def learner() -> tuple[Any, Node]:
     d = cast(Any, object.__new__(Dispatcher))
     d.model, d.ep_sig, d.throttled, d.cut_at = Model(), {}, set(), {}
     d.route = SimpleNamespace(dst_ep="s3://dst")
-    d.nodes, d.max_cpus, d.capped = {}, None, ""
+    d.nodes, d.max_cpus, d.max_connections, d.capped = {}, None, None, ""
     d.listing = SimpleNamespace(running={})
     return d, Node(id="n", cpu=8, ray_mem=1e9, probe=None, res={}, limit=8)
 
@@ -173,9 +224,11 @@ def flying(monkeypatch: pytest.MonkeyPatch, rename: bool = False, no_clobber: bo
     d.route, d.plan = SimpleNamespace(rename=rename), SimpleNamespace(failed=[])
     d.plan.unit_failed = lambda ops, why, lost: d.plan.failed.append((ops, lost))
     d.listing, d.max_cpus = SimpleNamespace(busy=False, running={}), None
+    d.max_connections = None
+    d.capped = ""
     d.ledger = SimpleNamespace(remaining_fraction=lambda: 0.0)
     unit = SimpleNamespace(predicted=1.0, queue=queue, num_cpus=1.0, memory=1, ops=["op"],
-                           no_clobber=no_clobber)
+                           no_clobber=no_clobber, threads=1)
     flight = Flight(cast(Any, unit), cast(Any, SimpleNamespace(demand={})), 0.0)
     launched = []
 
@@ -235,6 +288,7 @@ class Nodes:
     def __init__(self, monkeypatch: pytest.MonkeyPatch, answers: dict[str, Any]) -> None:
         self.answers, self.killed = answers, list[str]()
         self.cancelled: list[Any] = []
+        self.asked: list[tuple[Any, ...]] = []
         info = {n: cluster.NodeInfo(n, 8, 1e10, f"ip-{n}") for n in answers}
         monkeypatch.setattr(cluster, "alive_nodes", lambda: info)
         monkeypatch.setattr(cluster, "start_probe", self.probe)
@@ -242,7 +296,11 @@ class Nodes:
             monkeypatch.setattr(dispatch.ray, name, getattr(self, name))
 
     def probe(self, node: str) -> Any:
-        return SimpleNamespace(node=node, preflight=SimpleNamespace(remote=lambda *_: node))
+        def remote(*args: Any) -> str:
+            self.asked.append(args)
+            return node
+
+        return SimpleNamespace(node=node, preflight=SimpleNamespace(remote=remote))
 
     def get(self, ref: str) -> Preflight:
         if isinstance(self.answers[ref], Exception):
@@ -277,7 +335,9 @@ def test_a_node_that_joins_and_never_answers_is_given_up(monkeypatch: pytest.Mon
     nodes = Nodes(monkeypatch, {"good": OK, "dead": NodeDiedError("gone"), "hung": None})
     d, _ = learner()
     d.src = d.dst = SimpleNamespace(spec=None)
-    d.cfg, d.joining, d.rejected = SimpleNamespace(dry_run=False), {}, {}
+    d.cfg = cast(Any, SimpleNamespace(dry_run=False, move=False, mirror=True))
+    d.joining, d.rejected = {}, {}
+    d.samples = ()
     clock = [1000.0]
     monkeypatch.setattr(dispatch.time, "monotonic", lambda: clock[0])
     d._discover()
@@ -289,6 +349,7 @@ def test_a_node_that_joins_and_never_answers_is_given_up(monkeypatch: pytest.Mon
     clock[0] += dispatch.RECHECK + 1
     d._discover()
     assert set(d.nodes) == {"good", "hung"}
+    assert all(args[-1] for args in nodes.asked)  # a sync looks for an overlap from each of them
 
 
 def test_everything_stops_however_the_run_ends(monkeypatch: pytest.MonkeyPatch) -> None:

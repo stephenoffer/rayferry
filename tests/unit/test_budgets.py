@@ -12,7 +12,7 @@ from typing import Any, cast
 import pytest
 from ray.exceptions import OutOfMemoryError
 
-from rayferry import cluster, transfer
+from rayferry import cluster, listing, transfer
 from rayferry.backends.base import Caps, GiB, MiB, TiB
 from rayferry.cluster import Node, NodeInfo, new_node
 from rayferry.dispatch import Dispatcher, Flight
@@ -60,6 +60,15 @@ def sim(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Sim:
     return make
 
 
+@pytest.fixture
+def listings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Listings start without Ray, and never end by themselves."""
+    refs = itertools.count()
+    task = SimpleNamespace(remote=lambda *_: ("table", f"listing{next(refs)}"))
+    monkeypatch.setattr(listing, "scan_task", SimpleNamespace(options=lambda **_: task))
+    monkeypatch.setattr(listing, "NodeAffinitySchedulingStrategy", lambda *_, **__: None)
+
+
 def small(n: int, size: int = 32 * 1024) -> list[FileMeta]:
     return [FileMeta(f"f{i}", size, version="v") for i in range(n)]
 
@@ -81,6 +90,18 @@ def test_max_cpus_holds_for_the_whole_cluster(sim: Sim, max_cpus: float) -> None
     assert held(d) > 0.6 * max_cpus  # and it is used
 
 
+@pytest.mark.parametrize("most", [1, 5, 100])
+def test_max_connections_holds_for_the_whole_cluster(sim: Sim, most: int) -> None:
+    """A thread uses one connection, so what 8 nodes run together may not need more."""
+    d, sent = sim(nodes=8, max_connections=most)
+    d.plan.add(small(200_000))
+    d._share()
+    for now in range(1, 4):
+        d._fill(now)
+    threads = sum(f.unit.threads for f in sent)
+    assert 0.6 * most < threads <= most
+
+
 def test_listings_count_against_max_cpus(sim: Sim) -> None:
     d, sent = sim(nodes=8, max_cpus=4)
     d.plan.add(small(200_000))
@@ -92,8 +113,83 @@ def test_listings_count_against_max_cpus(sim: Sim) -> None:
     for flight in sent:
         d._hold(flight, next(iter(flight.refs.values())), -1)
     sent.clear()
+    d.flights.clear()
     d._fill(2.0)
     assert not sent
+
+
+def test_units_on_a_node_that_left_still_count_against_max_cpus(
+        sim: Sim, monkeypatch: pytest.MonkeyPatch) -> None:
+    """They run on until they end, and the other nodes took their CPUs of --max-cpus as well."""
+    monkeypatch.setattr(cluster.ray, "kill", lambda _: None)
+    d, sent = sim(nodes=2, max_cpus=1)
+    d.plan.add(small(200_000))
+    d._share()
+    d._fill(1.0)
+    before = d._left()
+    assert sent and before < 1
+    for node in list(d.nodes.values()):
+        d._drop(node, "gone")
+    assert d._left() == before
+
+
+@pytest.mark.parametrize("max_cpus", [1, 3, 4])
+def test_copying_does_not_wait_for_the_listing_to_end(sim: Sim, listings: None,
+                                                      max_cpus: int) -> None:
+    """Each listing finds more to list, and they took every CPU of --max-cpus that came free,
+    so a large bucket was listed almost to its end before the first file was copied."""
+    d, sent = sim(nodes=8, max_cpus=max_cpus)
+    d._share()
+    d.listing.todo = [Work() for _ in range(100)]
+    d._list()
+    assert len(d.listing.running) == max_cpus  # there is nothing to copy yet
+    d.plan.add(small(200_000))
+    for now, ref in enumerate(list(d.listing.running), 1):  # they end one by one
+        del d.listing.running[ref]
+        d._list()
+        d._fill(now)
+        assert held(d) + len(d.listing.running) <= max_cpus
+    assert sent and len(d.listing.running) == max_cpus // 2  # and the listing goes on
+
+
+def test_deletes_that_wait_for_a_batch_do_not_hold_up_the_listing(sim: Sim, listings: None
+                                                                  ) -> None:
+    """With --max-cpus 1 neither would go on: less than a batch goes out only after the
+    listing has ended."""
+    d, sent = sim(max_cpus=1)
+    d.plan.deletes, d.listing.todo = small(3), [Work()]
+    d._fill(1.0)
+    assert not sent
+    d._list()
+    assert len(d.listing.running) == 1
+
+
+def test_a_rounding_residue_does_not_stop_the_listing(sim: Sim, listings: None) -> None:
+    """Shares of a CPU, added and taken away again, left 1.1e-16 of one held. A listing then
+    found less than one free, for ever: a run with --max-cpus 1 never ended."""
+    d, _ = sim(max_cpus=1)
+    node = d.nodes["0"]
+    flights = [Flight(cast(Any, SimpleNamespace(num_cpus=share, memory=1)),
+                      cast(Any, SimpleNamespace(demand={})), 0.0)
+               for share in (2**-5.5, 2**-5.5, 0.5)]
+    for sign in (1, -1):
+        for flight in flights:
+            d._hold(flight, node, sign)
+    assert node.held == 0 and node.mem_held == 0
+    d.listing.todo = [Work()]
+    d._list()
+    assert len(d.listing.running) == 1
+
+
+def test_a_run_that_only_has_to_list_says_so_when_it_is_stuck(
+        sim: Sim, caplog: pytest.LogCaptureFixture) -> None:
+    d, _ = sim()
+    d.listing.todo = [Work()]
+    d._report(100.0)
+    assert not caplog.records
+    d._report(131.0)
+    [record] = caplog.records
+    assert "stalled" in record.getMessage() and "to list 1" in record.getMessage()
 
 
 def test_our_own_listings_are_not_someone_elses_work(sim: Sim) -> None:
@@ -116,6 +212,18 @@ def test_a_node_others_use_gets_no_unit_larger_than_our_share(sim: Sim,
     assert sent and held(d) <= 2.0 and all(f.unit.num_cpus <= 2.0 for f in sent)
 
 
+def test_one_node_that_sees_the_overlap_stops_the_run(
+        sim: Sim, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only that node was left out. Where copies lag, another passed and the sync went on."""
+    monkeypatch.setattr(cluster.ray, "kill", lambda _: None)
+    d, _ = sim()
+    info = NodeInfo("late", 4, GiB, "")
+    d.add_nodes({"late": (info, None, Preflight(ok=True))})
+    assert not d.stopping
+    d.add_nodes({"later": (info, None, Preflight(ok=True, overlaps=True))})
+    assert "its own source" in d.stopping
+
+
 def test_a_twin_needs_room_too(sim: Sim) -> None:
     d, sent = sim(nodes=2, max_cpus=1)
     d.plan.add(small(10))
@@ -132,6 +240,22 @@ def test_a_twin_needs_room_too(sim: Sim) -> None:
     d._speculate(1e6)
     assert len(sent) == 2
     assert math.isinf(d._left())
+
+
+def test_a_twin_stays_within_max_gbps(sim: Sim) -> None:
+    """It ran at the pace of the first, so near its end a run could write at twice the cap."""
+    d, sent = sim(nodes=2, max_bps=1e6)
+    d.plan.add(small(10, MiB))
+    d._share()
+    d._fill(1.0)
+    first = len(sent)
+    d.ledger.planned_files, d.ledger.done_files = 100, 99
+    d.ledger.planned_bytes = 0
+    d._speculate(1e6)
+    assert first and len(sent) == first
+    d.capped = ""
+    d._speculate(1e6)
+    assert len(sent) > first
 
 
 def test_a_limit_too_small_for_one_listing_is_refused() -> None:
@@ -223,6 +347,20 @@ def test_a_file_whose_parts_fit_no_node_fails_and_says_so(sim: Sim) -> None:
     d.plan.add([FileMeta("huge", 40 * TiB, version="v")])
     d._fill(1.0)
     assert not d.ledger.failures
+
+
+def test_a_part_goes_to_a_node_that_has_the_memory(sim: Sim) -> None:
+    """An idle node took any unit, so the small nodes of a mixed cluster ran out of memory on
+    parts that only the large ones could hold."""
+    d, sent = sim(nodes=3)
+    d.nodes["0"].ray_mem = d.nodes["1"].ray_mem = 4 * GiB
+    d.plan.add([FileMeta("huge", 40 * TiB, version="v")])
+    d.plan.open_uploads(8)
+    [start] = d.plan.queues.meta
+    d.plan.outcome(start, OpResult(0, Outcome.DONE, etag="u"))
+    d.plan.queues.meta.clear()
+    d._fill(1.0)
+    assert sent and {n.id for f in sent for n in f.refs.values()} == {"2"}
 
 
 def test_running_out_of_memory_lowers_the_estimate_at_once(sim: Sim,

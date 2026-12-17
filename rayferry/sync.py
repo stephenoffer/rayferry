@@ -24,7 +24,7 @@ from ray.exceptions import RayError
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import UNVERSIONED, Backend, join, unsafe
+from rayferry.backends.base import UNVERSIONED, Backend, join, redact, shown, unsafe
 from rayferry.listing import RELIST
 from rayferry.meta import FileMeta, Spec
 from rayferry.roots import RootLost, confirm, local_root, sample
@@ -64,13 +64,17 @@ def mirror(disp: Any, max_delete: int | None) -> None:
     todo: list[Any] = [Work(dirs=("",), ranged=disp.dst.caps.seekable, budget=BUDGET)]
     try:
         for (table, _), found in _everywhere(disp, _compare, todo, args):
+            if found.nested:
+                ledger.record("(mirror)", "failed", "the source is inside the destination, under "
+                              "another name: nothing deleted")
+                return
             todo += found.work
             count += found.count
             unsure |= found.unsure
             if found.count:
                 tables.append(table)  # the names stay in Ray; only their number comes here
         for rel, why in unsure.items():
-            ledger.record(rel, "special", f"{why}: nothing under it deleted at the destination")
+            ledger.record(rel, "special", f"{why}: kept at the destination, with anything under it")
         if max_delete is not None and count > max_delete:
             ledger.record("(mirror)", "failed", f"would delete {count:,} files, more than "
                           f"--max-delete {max_delete:,}: nothing deleted")
@@ -102,7 +106,7 @@ def _everywhere(disp: Any, task: Any, todo: list[Any], args: tuple[Any, ...],
             nodes = [n for n in disp.nodes.values() if n.alive]
             if not nodes:
                 raise RootLost("no usable nodes are left")
-            while todo and len(running) < min(2 * len(nodes), disp.max_cpus or math.inf):
+            while todo and len(running) + 1 <= min(2 * len(nodes), disp.max_cpus or math.inf):
                 item, node, turn = todo.pop(), nodes[turn % len(nodes)], turn + 1
                 refs = task.options(max_retries=0, scheduling_strategy=(
                     NodeAffinitySchedulingStrategy(node.id, soft=False))).remote(*args, item)
@@ -130,6 +134,7 @@ class Found:
     count: int = 0
     work: list[Work] = field(default_factory=list)
     unsure: Unsure = field(default_factory=dict)
+    nested: bool = False  # the source's own marker is in here
 
 
 @ray.remote(num_returns=2)
@@ -140,12 +145,17 @@ def _compare(src: Spec, dst: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Tabl
     found, extra = Found(), list[FileMeta]()
     # Seen from the destination, what to leave out is what lies inside it.
     here = replace(cfg, skip=cfg.reserved)
+    # The driver's marker at a local source, and at a local destination under the same name.
+    mark, own = src.seen.mark if src.seen else "", dst.seen.mark if dst.seen else ""
     for page in pages(d, work, here, found.work):
+        if mark and any(f.rel.rpartition("/")[2] == mark and f.rel != own for f in page.files):
+            return to_table([]), Found(nested=True)
         have = {f.rel: f for f in page.files if not f.special and not f.rel.endswith("/")
                 and wanted(f.rel, here) and fits(f, cfg)}  # folder markers stay
-        gone, unsure = lacking(s, sorted(have), cfg)
+        odd = {rel: "not-utf8" for rel in have if shown(rel) != rel}
+        gone, unsure = lacking(s, sorted(have.keys() - odd.keys()), cfg)
         extra += [have[rel] for rel in gone]
-        found.unsure |= unsure
+        found.unsure |= unsure | odd
     still_there(s, d)
     found.count = len(extra)
     return to_table(extra), found
@@ -182,7 +192,7 @@ def still_there(src: Backend, dst: Backend) -> None:
     else:
         there = patiently(src, src.stat_root) == "dir"
     if not there:
-        raise RootLost(f"finds nothing at {src.spec.uri} any more")
+        raise RootLost(f"finds nothing at {redact(src.spec.uri)} any more")
 
 
 def lacking(src: Backend, rels: list[str], cfg: ScanConfig) -> tuple[list[str], Unsure]:

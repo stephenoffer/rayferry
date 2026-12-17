@@ -34,7 +34,9 @@ def test_one_line_summary() -> None:
     s = {"files": 1200, "bytes": 5e9, "seconds": 10.0, "bytes_per_s": 5e8, "files_planned": 1200,
          "bytes_planned": 5e9, "same": 30, "failed": 2, "skipped": 0, "state_dir": "/tmp/st"}
     assert describe(s) == ("rayferry: copied 1,200 files, 5.0 GB in 10 s (4.00 Gbit/s); "
-                           "30 same, 2 failed; see /tmp/st")
+                           "30 same, 2 failed; see /tmp/st/failures.parquet")
+    assert describe({**s, "failed": 0, "special": 4}).endswith(
+        "30 same, 4 left out; see /tmp/st/failures.parquet")
     assert describe({**s, "dry_run": True, "failed": 0}) == (
         "rayferry: would copy 1,200 files, 5.0 GB; 30 same")
     assert describe({**s, "failed": 0, "removed": 3}).endswith(
@@ -73,10 +75,35 @@ def test_only_the_summary_reaches_stdout(monkeypatch: pytest.MonkeyPatch,
         os.write(1, b"native library chatter\n")
         print("a stray print")
         return {"files": 1, "bytes": 1, "seconds": 1.0, "bytes_per_s": 1.0, "failed": 0,
-                "files_planned": 1, "bytes_planned": 1, "state_dir": "/tmp/st"}
+                "files_planned": 1, "bytes_planned": 1, "state_dir": "/tmp/st",
+                "status": "complete"}
 
     monkeypatch.setattr(cli, "transfer", fake)
     assert cli.main(["copy", "/a", "/b"]) == 0
     out, err = capfd.readouterr()
     assert json.loads(out)["files"] == 1
     assert "native library chatter" in err and "a stray print" in err
+
+
+@pytest.mark.parametrize(("status", "code"), [("complete", 0), ("partial", 1)])
+def test_the_exit_code_says_whether_everything_was_copied(
+        status: str, code: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A folder that could not be read left its files behind, and the command exited 0."""
+    s = {"files": 1, "bytes": 1, "seconds": 1.0, "bytes_per_s": 1.0, "failed": 0, "special": 1,
+         "files_planned": 1, "bytes_planned": 1, "state_dir": "/tmp/st", "status": status}
+    monkeypatch.setattr(cli, "transfer", lambda src, dst, **kw: s)
+    assert cli.main(["copy", "/a", "/b", "-q"]) == code
+    assert cli.main(["copy", "/a", "/b", "-q", "--dry-run"]) == code
+    assert cli.main(["scan", "/a", "-q"]) == 0  # nothing was to be copied
+
+
+def test_limits_reach_the_transfer(monkeypatch: pytest.MonkeyPatch) -> None:
+    given: dict[str, Any] = {}
+
+    def fake(src: str, dst: str, **kw: Any) -> dict[str, Any]:
+        given.update(kw)
+        raise ValueError("enough")
+
+    monkeypatch.setattr(cli, "transfer", fake)
+    cli.main(["copy", "/a", "/b", "--max-connections", "7", "--manifest"])
+    assert given["max_connections"] == 7 and given["manifest"] is True

@@ -3,6 +3,7 @@
 import errno
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
+from typing import Any, cast
 
 import pytest
 from azure.core import exceptions as az
@@ -13,6 +14,7 @@ from botocore.exceptions import (
     PartialCredentialsError,
 )
 from google.api_core import exceptions as gexc
+from google.auth import exceptions as auth_exc
 
 from rayferry.backends.azure import Azure
 from rayferry.backends.base import (
@@ -49,6 +51,9 @@ def s3_error(code: str, status: int, headers: dict[str, str] | None = None) -> C
     (s3_error("NoSuchBucket", 404), P, Scope.RUN),
     (s3_error("InternalError", 500), T, Scope.OP),
     (s3_error("Weird", 502), T, Scope.OP),
+    # Full: 200 files went through 6,400 uploads to find that out.
+    (s3_error("XMinioStorageFull", 507), P, Scope.RUN),
+    (s3_error("Weird", 507), P, Scope.RUN),
     (EndpointConnectionError(endpoint_url="https://x"), T, Scope.OP),
     # Preflight proved the credentials: losing them later is a lookup that timed out.
     (NoCredentialsError(), T, Scope.NODE),
@@ -81,25 +86,36 @@ def test_s3_retry_after() -> None:
     (gexc.PreconditionFailed("x"), PRE, Scope.OP),
     (gexc.Forbidden("x"), P, Scope.OP),
     (gexc.InternalServerError("x"), T, Scope.OP),
+    # One object that is not public stopped a whole run without credentials.
+    (auth_exc.InvalidOperation("Anonymous credentials cannot be refreshed."), P, Scope.OP),
+    (auth_exc.DefaultCredentialsError("none"), P, Scope.RUN),
 ])
 def test_gcs(exc: BaseException, kind: Kind, scope: Scope) -> None:
     c = object.__new__(GCS).classify(exc)
     assert (c.kind, c.scope) == (kind, scope)
 
 
-def az_status(status: int) -> az.HttpResponseError:
-    exc = az.HttpResponseError(message="x")
+def az_status(status: int, code: str = "", kind: type[az.HttpResponseError] = (
+        az.HttpResponseError)) -> az.HttpResponseError:
+    exc = kind(message="x")
     exc.status_code = status
+    cast(Any, exc).error_code = code
     return exc
 
 
 @pytest.mark.parametrize(("exc", "kind", "scope"), [
     (az.ResourceExistsError(message="x"), EX, Scope.OP),
     (az.ResourceNotFoundError(message="x"), NF, Scope.OP),
+    (az_status(404, "BlobNotFound", az.ResourceNotFoundError), NF, Scope.OP),
+    (az_status(403, "CannotVerifyCopySource", az.ResourceNotFoundError), P, Scope.OP),
+    (az_status(500, "CannotVerifyCopySource", az.ResourceNotFoundError), T, Scope.OP),
     (az.ResourceModifiedError(message="x"), PRE, Scope.OP),
     (az_status(503), TH, Scope.ENDPOINT),
     (az_status(500), T, Scope.OP),
     (az_status(403), P, Scope.OP),
+    (az_status(403, "AuthorizationPermissionMismatch"), P, Scope.OP),
+    (az_status(403, "AuthenticationFailed"), T, Scope.NODE),  # a SAS that has expired
+    (az.ClientAuthenticationError(message="no token"), T, Scope.NODE),
     (az.ServiceRequestError("x"), T, Scope.OP),
 ])
 def test_azure(exc: BaseException, kind: Kind, scope: Scope) -> None:

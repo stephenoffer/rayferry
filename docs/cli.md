@@ -63,9 +63,11 @@ These work with `copy`, `move` and `sync`.
 | `--dry-run` | | List both sides and report counts and the first ten problems. Nothing is written, except that `sync` [lists what it would delete](#what-sync-deletes). |
 | `--max-cpus N` | all free CPUs | The most Ray CPUs to hold across the cluster, listing included. At least 1. |
 | `--max-gbps N` | no cap | The most bandwidth into the destination, in Gbit/s. Copies made inside an object store aren't limited: they don't use your network. |
+| `--max-connections N` | no cap | The most connections to copy with, across the cluster. Two things aren't counted. Listing opens up to 16 for each task. Deleting from a store other than AWS, and resuming a `move`, open up to 16 for each connection that is counted. |
 | `--max-delete N` | no cap | `sync` only. If more than N files would be deleted, delete none. |
 | `--state-dir PATH_OR_URI` | `~/.rayferry/<hash>` | Where the run keeps its [state](#state-directory). |
 | `--profile FILE` | | Load what an earlier run learned about speeds from FILE, and save the update there. |
+| `--manifest` | | List every file copied in `copied-*.parquet`, in the state directory. |
 | `--abort-incomplete` | | If the run stops early, abort open multipart uploads instead of keeping them for resume. |
 | `--dst-opt KEY=VALUE` | | An option for the destination store. |
 
@@ -91,7 +93,8 @@ at the source finds nothing, and each name is looked up again just before it is 
 
 If your filters select no files at the source, nothing is deleted, because an empty source is more
 often a mistake than an instruction. If the source disappears partway, the deleting stops. `sync`
-refuses to start when the source is inside the destination: its own files would be deleted.
+refuses to start when the source is inside the destination: its own files would be deleted. If the two
+may be [one bucket under two names](security.md#private-networks), it checks that first.
 
 To see which files would go, run with `--dry-run`. The first ten are in the summary under
 `first_removed`, and all of them are in `removed.parquet` in the [state
@@ -109,8 +112,12 @@ directory](#state-directory).
 Progress and logs go to stderr. Stdout carries only JSON. Its fields are described in the
 [Python API](python-api.md#the-summary).
 
-The exit code is 0 if everything was copied, 1 if any file failed or the run stopped early, and 2
-for a mistake in the command.
+The exit code is 0 if everything was copied, 1 if not, and 2 for a mistake in the command. It is 1
+when a file failed, when the run stopped early, and when a file that holds data was left out: an
+archived object, a folder that can't be read, a name the destination can't take. Links you skip,
+links to folders or to nothing, FIFOs, sockets and devices don't count. Links to folders are never
+followed, so what is behind one isn't copied. Everything left out is in `failures.parquet`. `scan`
+copies nothing, so it exits 0 once the listing is done: check `status` in its summary instead.
 
 ## State directory
 
@@ -124,8 +131,11 @@ is in a bucket, or in a shared folder without file locks, nothing stops it: give
 | `summary.json` | The last run's summary |
 | `failures.parquet` | Every path with a problem, and why: not copied (failed, vanished, kept changing, or not a regular file), or copied but not deleted as `move` or `sync` should. Only present when there is something to list. |
 | `removed.parquet` | Every path `sync` deleted at the destination. After a dry run, or when `--max-delete` stopped it, what it would have deleted. |
+| `copied-*.parquet` | With `--manifest`: every file copied, its size, version, CRC32C if one was computed, and the time. A resumed run adds its own. A run that is killed outright can leave out the last 5 minutes. |
 | `uploads.json` | Open multipart uploads and the parts that have arrived, for resume |
 | `pending.json` | Source files a move has still to delete, and uploads still to abort |
 | `profile.json` | Speeds learned so far, loaded at the next run |
-| `timeline.parquet` | One row per node per second: what it used and what it was estimated to handle |
+| `timeline.parquet` | One row per node per second, and fewer in long runs: what it used and what it was estimated to handle |
 | `run.json` | When the run started, and which attempt it is |
+
+Only you can read a state directory that Rayferry makes.

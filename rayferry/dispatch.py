@@ -11,7 +11,7 @@ import logging
 import math
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -26,13 +26,14 @@ from ray.exceptions import (
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from rayferry import cluster
-from rayferry.backends.base import Backend
+from rayferry.backends.base import Backend, hush
 from rayferry.control import Resource, Signal, step
 from rayferry.ledger import Ledger
 from rayferry.listing import Listing
-from rayferry.meta import OpKind, Outcome, StatKey, Unit, UnitResult
+from rayferry.meta import FileMeta, OpKind, Outcome, StatKey, Unit, UnitResult
 from rayferry.model import Model
 from rayferry.pack import (
+    COPY_THREADS,
     LIMITS,
     META,
     NODE_DIMS,
@@ -68,6 +69,11 @@ OPS_PRIORS = {"s3": (2750.0, 1750.0), "gs": (2500.0, 500.0), "az": (10_000.0, 10
 NO_NODES_GRACE = 300.0
 RECHECK = 300.0  # a node that failed preflight is checked again after this long
 OVERDUE = 300.0  # seconds a unit runs before it may be reported as stuck
+# A run stops when this many ops have been tried to the last of their retries, over this many
+# seconds in which nothing worked: the rest would fare no better.
+GIVEN_UP, HOPELESS = 20, 300.0
+DENIED = 60.0  # seconds without working credentials before a node is given up: the service that
+# issues them may be away for a moment, and for every node at once
 # Benchmark baselines only: "adapt" fixes num_cpus at 1 and every estimate at its prior;
 # "pack" drains the queues in size order instead of mixing them.
 ABLATE = frozenset(filter(None, os.environ.get("RAYFERRY_ABLATE", "").split(",")))
@@ -89,11 +95,12 @@ class Dispatcher:
     def __init__(self, src: Backend, dst: Backend, route: Route, cfg: ScanConfig, state: State,
                  model: Model, verify: bool, move: bool, max_bps: float | None,
                  progress: Callable[[dict[str, Any]], None] | None = None,
-                 max_cpus: float | None = None) -> None:
-        self.max_cpus = max_cpus
+                 max_cpus: float | None = None, max_connections: int | None = None,
+                 samples: Sequence[FileMeta] = (), manifest: bool = False) -> None:
+        self.max_cpus, self.max_connections, self.samples = max_cpus, max_connections, samples
         self.src, self.dst, self.route, self.cfg, self.state = src, dst, route, cfg, state
         self.model, self.verify, self.progress = model, verify, progress
-        self.ledger = Ledger(state)
+        self.ledger = Ledger(state, manifest)
         self.plan = Plan(route, src, state, self.ledger, move, verify,
                          lambda rel, size: covers(rel, size, cfg))
         self.nodes: dict[str, cluster.Node] = {}
@@ -109,7 +116,9 @@ class Dispatcher:
         self.joining: dict[Any, tuple[cluster.NodeInfo, Any, float]] = {}  # and since when
         self.rejected: dict[str, float] = {}  # node id -> when to check it again
         self.uid = self.rotation = 0
-        self.started = time.monotonic()
+        self.started = self.ticked = time.monotonic()
+        self.given_up, self.failing = 0, 0.0  # ops, since one last worked, and since when
+        self.dropped = ""  # why the last node was given no more work
         self.explore_until = self.next_discover = self.next_report = 0.0
         self.idle_since = 0.0
         self.claimed = False
@@ -128,9 +137,13 @@ class Dispatcher:
         problems = []
         for node_id, (info, probe, pf) in found.items():
             for note in pf.notes:
-                log.warning("node %s: %s", info.ip, note)
+                log.warning("node %s: %s", info.ip, hush(note))
+            if pf.overlaps:  # one node is enough: where copies lag, another may not see it yet
+                self.stopping = ("source and destination overlap under two names: what was "
+                                 "written to the destination turned up in the source's store, and "
+                                 "this run would delete its own source")
             if not pf.ok:
-                problems.append(f"node {info.ip}: {'; '.join(pf.errors)}")
+                problems.append(hush(f"node {info.ip}: {'; '.join(pf.errors)}"))
                 self.rejected[node_id] = time.monotonic() + RECHECK
                 ray.kill(probe)
             else:
@@ -141,16 +154,20 @@ class Dispatcher:
         """Whether a task failed because of its node, which then gets no more work. At once:
         tasks may run only on their node, so on a dead one they all fail immediately."""
         if isinstance(exc, RootLost):
-            if self.nodes.pop(node.id, None):
-                log.warning("node %s %s: no more work for it", node.id[:8],
-                            getattr(exc, "cause", exc))
-                self.rejected[node.id] = time.monotonic() + RECHECK
-                ray.kill(node.probe)
+            self._drop(node, str(getattr(exc, "cause", exc)))
             return True
         if isinstance(exc, (NodeDiedError, TaskUnschedulableError, LocalRayletDiedError)):
             node.alive = False
             return True
         return False
+
+    def _drop(self, node: cluster.Node, why: str) -> None:
+        """No more work for this node, until it passes preflight again."""
+        why = hush(why)
+        if self.nodes.pop(node.id, None):
+            log.warning("node %s %s: no more work for it", node.id[:8], why)
+            self.dropped, self.rejected[node.id] = why, time.monotonic() + RECHECK
+            ray.kill(node.probe)
 
     # -- choosing and sending units ----------------------------------------------------------
 
@@ -163,13 +180,16 @@ class Dispatcher:
 
     def _candidates(self, node: cluster.Node) -> list[Candidate]:
         q, plan, route, model = self.plan.queues, self.plan, self.route, self.model
-        out = [meta_candidate(q, route, model)] if q.meta else []
+        # With a limit on connections, a share for each node; without, what one unit may use.
+        most = COPY_THREADS if self.max_connections is None else min(
+            COPY_THREADS, max(1, self.max_connections // len(self.nodes)))
+        out = [meta_candidate(q, route, model, most)] if q.meta else []
         budget, proc, target = node.mem_budget(), node.unit_cap(byte_dims(route)), self._target()
         if self.capped:
             proc = min(proc, self.ep_res[self.capped].cap)
-        out += [files_candidate(q, i, route, model, target, budget, proc)
+        out += [files_candidate(q, i, route, model, target, budget, proc, most)
                 for i in range(len(LIMITS)) if q.count[i]]
-        cand = range_candidate(q, self._range_kind(), route, model, target, budget, proc)
+        cand = range_candidate(q, self._range_kind(), route, model, target, budget, proc, most)
         if cand is None and plan.streams:
             cand = candidate(RANGE, cost_of([plan.streams[0]], route, model), 1, route, model)
         return [*out, cand] if cand else out
@@ -191,14 +211,34 @@ class Dispatcher:
         return max(1.0, need / max(room, 1.0) * (1 + 1e-9))
 
     def _left(self) -> float:
-        """CPUs of --max-cpus, in the whole cluster, that no unit or listing holds."""
-        return (self.max_cpus or math.inf) - len(self.listing.running) - sum(
-            n.held for n in self.nodes.values())
+        """CPUs of --max-cpus, in the whole cluster, that no unit or listing holds. What still
+        runs on a node that gets no more work counts too."""
+        if not self.max_cpus:
+            return math.inf
+        return self.max_cpus - len(self.listing.running) - sum(
+            f.unit.num_cpus for f in self.flights.values())
+
+    def _connects(self, threads: int) -> bool:
+        """Whether --max-connections leaves room for this many more: a thread uses one."""
+        return self.max_connections is None or threads + sum(
+            f.unit.threads for f in self.flights.values()) <= self.max_connections
+
+    def _for_listing(self) -> float:
+        """CPUs of --max-cpus that units leave to listings until everything is listed."""
+        return self.max_cpus // 2 if self.max_cpus and self.listing.busy else 0.0
+
+    def _list(self) -> None:
+        """Start listings. While files wait to be copied, only on their own share: each finds
+        more to list, and they would take every CPU of --max-cpus that comes free."""
+        cpus = self._left()
+        if self.max_cpus and self.plan.waits():
+            cpus = min(cpus, self._for_listing() - len(self.listing.running))
+        self.listing.step([n for n in self.nodes.values() if n.alive], cpus)
 
     def _num_cpus(self, cand: Candidate, node: cluster.Node) -> float:
         """The unit's share of the node, but no more than we may ever hold there."""
         nc = 1.0 if "adapt" in ABLATE else num_cpus(cand, node.cpu, node.caps())
-        most = min(node.limit, self.max_cpus or math.inf)
+        most = min(node.limit, (self.max_cpus or math.inf) - self._for_listing())
         return nc if nc <= most + 1e-9 else rung(most)
 
     def _choose(self, node: cluster.Node, now: float) -> tuple[Candidate, float] | None:
@@ -216,11 +256,14 @@ class Dispatcher:
             if node.held + nc > node.limit + 1e-9:
                 node.blocked.add(tightest(cand, node_caps)[1])  # what set its num_cpus
                 continue
-            if nc > left:
+            if nc > left or not self._connects(cand.threads):
                 continue
             if node.running and node.mem_held + cand.memory > node.mem_limit():
                 node.blocked.add("mem")
                 continue
+            if 0 < node.ray_mem < cand.memory and any(
+                    n.alive and n.ray_mem > node.ray_mem for n in self.nodes.values()):
+                continue  # more than this node has: a larger one takes it
             score = alignment(cand, caps, used)
             if score is not None:
                 scored.append((score, cand, nc))
@@ -294,16 +337,20 @@ class Dispatcher:
         node.held += sign * flight.unit.num_cpus
         node.mem_held += sign * flight.unit.memory
         node.running += sign
+        # Exactly zero once no unit uses it: a rounding residue would look like a unit in flight.
+        # alignment() lets a unit past a full endpoint only when it is idle, and a listing needs
+        # all of the one CPU that --max-cpus 1 allows.
+        if not node.running:
+            node.held = node.mem_held = 0.0
         for k, v in flight.cand.demand.items():
             used, users = (node.demand, node.users) if k in NODE_DIMS else (
                 self.ep_used, self.ep_users)
             users[k] = users.get(k, 0) + sign
-            # Exactly zero once no unit uses it: a rounding residue would look like a unit in
-            # flight, and alignment() lets a unit past a full endpoint only when it is idle.
             used[k] = used.get(k, 0.0) + sign * v if users[k] > 0 else 0.0
 
     def _fill(self, now: float) -> None:
-        self.plan.open_uploads(max(8, 2 * len(self.nodes)), max(
+        # Copied inside the store, a node's unit takes up to COPY_THREADS parts: several files.
+        self.plan.open_uploads(max(8, (8 if self.route.copy else 2) * len(self.nodes)), max(
             (n.ray_mem for n in self.nodes.values() if n.alive), default=math.inf))
         idle = not self.listing.busy and not self.flights
         self.plan.flush_deletes(self.src.caps.delete_batch, idle)
@@ -330,13 +377,14 @@ class Dispatcher:
         for flight in {id(f): f for f in self.flights.values()}.values():
             slow = now - flight.sent > 4 * flight.unit.predicted + 5
             if flight.done or flight.twinned or not slow or flight.unit.queue >= RANGE or (
-                    flight.unit.no_clobber):
+                    flight.unit.no_clobber) or self._excess(flight.cand) > 1:  # over --max-gbps
                 continue
             busy = set(map(id, flight.refs.values()))
             spare = [n for n in self.nodes.values() if n.alive and id(n) not in busy
                      and n.running < n.cpu and n.held + flight.unit.num_cpus <= n.limit
                      and n.mem_held + flight.unit.memory <= n.mem_limit()
-                     and flight.unit.num_cpus <= self._left()]
+                     and flight.unit.num_cpus <= self._left()
+                     and self._connects(flight.unit.threads)]
             if spare:
                 flight.twinned = True
                 self._launch(flight, min(spare, key=lambda n: n.held / n.limit))
@@ -382,6 +430,11 @@ class Dispatcher:
             flight.scale * flight.cand.slowed), result.duration - result.paced)
         for other in flight.refs:
             ray.cancel(other)  # the twin stops between ops; its writes are atomic
+        inside = sum(st.s for (_, side, _), st in result.stats.items() if side == "c") if (
+            self.route.copy_bytes) else 0.0  # what the kernel copied between two filesystems
+        for dim, n in zip(byte_dims(self.route), (result.bytes_read, result.bytes_written),
+                          strict=True):
+            node.carried[dim] = node.carried.get(dim, 0.0) + n + inside
         moved = max(result.bytes_read, result.bytes_written)
         node.peak_unit = max(node.peak_unit, moved / max(result.duration, 1e-3))
         self._learn(result, node, flight.sent)
@@ -389,6 +442,31 @@ class Dispatcher:
             self.plan.outcome(flight.unit.ops[r.index], r)
             if r.outcome is Outcome.FATAL:
                 self.stopping = r.detail
+        self._judge(result, node)
+
+    def _judge(self, result: UnitResult, node: cluster.Node) -> None:
+        """Stop sending a node work when its credentials have stopped working, and stop the run
+        when nothing has for a while: each file would only fail after all of its retries."""
+        ends = [r.outcome for r in result.results]
+        if any(o is Outcome.DONE for o in ends):
+            self.given_up = 0
+        if any(o not in (Outcome.DENIED, Outcome.LOST, Outcome.RETRY) for o in ends):
+            node.denied = 0.0  # the store has answered one
+        if Outcome.DONE in ends:
+            return
+        now = time.monotonic()
+        if ends and all(o is Outcome.DENIED for o in ends):
+            node.breaker.trial = True  # so that the next tick pauses it, for one request too
+            node.denied = node.denied or now
+            if now - node.denied >= DENIED:
+                self._drop(node, f"has no valid credentials any more ({result.results[0].detail})")
+        if not self.given_up:
+            self.failing = now
+        self.given_up += ends.count(Outcome.RETRY)
+        if self.given_up >= GIVEN_UP and now - self.failing > HOPELESS:
+            self.stopping = self.stopping or (
+                f"nothing has worked for {HOPELESS / 60:.0f} minutes, lastly: "
+                f"{result.results[-1].detail}")
 
     def _learn(self, result: UnitResult, node: cluster.Node, sent: float) -> None:
         """Feed the congestion signals, against the model as it was, then the model itself:
@@ -421,6 +499,7 @@ class Dispatcher:
 
     def _tick(self, now: float) -> None:
         self._read_counters()
+        dt, self.ticked = now - self.ticked, now
         binding = False
         for node in self.nodes.values():
             if not node.alive:
@@ -430,13 +509,14 @@ class Dispatcher:
             node.ops, node.errors = 0.0, 0.0
             if "adapt" in ABLATE:
                 continue
-            retrans = 0.85 if node.rates.get("retrans", 0.0) > 0.02 else None
+            retrans, measured = 0.85 if node.losing else None, node.measured(dt)
             for dim in (*cluster.RATES, "cpu"):
                 admitted, r = node.demand.get(dim, 0.0), node.res[dim]
                 binding |= admitted >= 0.85 * r.cap
                 step(f"node {node.id[:8]} {dim}", r, admitted, node.sig,
-                      hard=retrans if dim in ("rx", "tx") else None, blocked=dim in node.blocked,
-                      measured=node.rates.get(dim, 0.0), units=node.users.get(dim, 0))
+                      hard=retrans if dim == "tx" else None,  # what a node resends, it sent
+                      blocked=dim in node.blocked, measured=measured.get(dim, 0.0),
+                      units=node.users.get(dim, 0))
             mem = node.res["mem"]
             if not node.oom and ("mem" in node.blocked or node.mem_held >= 0.85 * mem.cap):
                 mem.cap = min(mem.cap * 1.05, mem.ceiling)
@@ -470,7 +550,8 @@ class Dispatcher:
 
     def _report(self, now: float) -> None:
         """Log the controller's state every 30 s (-v); warn if work waits but nothing runs."""
-        waiting = not self.flights and not self.listing.running and not self.plan.empty()
+        waiting = not self.flights and not self.listing.running and bool(
+            self.listing.todo or not self.plan.empty())
         self.idle_since = (self.idle_since or now) if waiting else 0.0
         stalled = waiting and now - self.idle_since > 30 and not self.stopping
         if now < self.next_report or not (stalled or log.isEnabledFor(logging.INFO)):
@@ -481,8 +562,9 @@ class Dispatcher:
         endpoints = "; ".join(f"{k} cap {r.cap:.3g} used {self.ep_used.get(k, 0.0):.3g} "
                               f"by {self.ep_users.get(k, 0)}" for k, r in self.ep_res.items())
         (log.warning if stalled else log.info)(
-            "%s: queues %s open %d meta %d waiting %d streams %d flights %d | %s | %s",
-            "stalled, work left but nothing running" if stalled else "state", q.count,
+            "%s: to list %d queues %s open %d meta %d waiting %d streams %d flights %d | %s | %s",
+            "stalled, work left but nothing running" if stalled else "state",
+            len(self.listing.todo), q.count,
             len(q.open), len(q.meta), len(self.plan.waiting), len(self.plan.streams),
             len(self.flights), nodes, endpoints)
 
@@ -527,7 +609,8 @@ class Dispatcher:
         for node_id, info in alive.items():
             if node_id not in known and self.rejected.get(node_id, 0.0) <= now:
                 probe = cluster.start_probe(node_id)
-                ref = probe.preflight.remote(self.src.spec, self.dst.spec, not self.cfg.dry_run)
+                ref = probe.preflight.remote(self.src.spec, self.dst.spec, not self.cfg.dry_run,
+                                             self.samples, self.cfg.move or self.cfg.mirror)
                 self.joining[ref] = (info, probe, now)
         ready = ray.wait(list(self.joining), num_returns=len(self.joining), timeout=0)[0] if (
             self.joining) else []
@@ -555,11 +638,11 @@ class Dispatcher:
                 self._speculate(now)
                 self._overdue(now)
             if not self.stopping:
-                self.listing.step([n for n in self.nodes.values() if n.alive], self._left())
+                self._list()
                 if not self.cfg.dry_run:
                     self._fill(now)
             if not self.nodes and not self.stopping:
-                self.stopping = "no usable nodes"
+                self.stopping = f"no usable nodes: the last one {self.dropped}"
             finished = not self.listing.busy and self.plan.empty()
             if not self.flights and (finished or self.stopping):
                 break

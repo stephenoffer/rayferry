@@ -52,7 +52,8 @@ class Listing:
 
         Only nodes that passed preflight list: elsewhere a POSIX root may be another directory.
         """
-        while self.todo and nodes and cpus >= 1 and len(self.running) < max(4, 2 * len(nodes)):
+        while self.todo and nodes and cpus >= 1 - 1e-9 and (
+                len(self.running) < max(4, 2 * len(nodes))):
             work = self.todo.pop()
             cpus -= 1
             self.turn += 1

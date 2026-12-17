@@ -62,6 +62,7 @@ class Outcome(StrEnum):
     FAILED = "failed"  # permanent for this file
     FATAL = "fatal"  # the whole run must stop
     LOST = "lost"  # its node went away or ran out of memory: not the file's fault
+    DENIED = "denied"  # its node has no valid credentials just now, which other nodes may have
 
 
 @dataclass(frozen=True, slots=True)

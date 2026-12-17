@@ -77,6 +77,48 @@ def test_losing_nodes_does_not_use_up_a_files_tries(setup: Setup) -> None:
     assert ledger.counts["failed"] == 1 and plan.empty()
 
 
+DENIED = OpResult(0, Outcome.DENIED, "ExpiredToken")
+
+
+def test_expired_credentials_do_not_use_up_a_files_tries(setup: Setup) -> None:
+    """While every node waited for its credentials, files went from one to the next. Their tries
+    ran out, and uploads whose parts had all arrived were thrown away."""
+    plan, ledger, state, _ = setup
+    f = FileMeta("big", 260 * MiB, version="v1")
+    plan.add([f, FileMeta("small", 10)])
+    plan.open_uploads(8)
+    start = plan.queues.meta.popleft()
+    for _ in range(3 * MAX_LOSSES):
+        plan.outcome(start, DENIED)
+        assert plan.queues.meta.popleft() is start
+        [small] = plan.queues.take(0, 1)
+        plan.outcome(small, DENIED)
+    plan.outcome(start, OpResult(0, Outcome.DONE, etag="u1", meta=f))
+    large = plan.queues.open["big"]
+    number, begin, end = large.carve(64 * MiB, S3)
+    part = Op(OpKind.PART, f, begin, end, number, "u1")
+    last = Op(OpKind.FINALIZE, f, upload_id="u1")
+    delete = Op(OpKind.DELETE, spent=(FileMeta("gone", 10, version="v"),))
+    for _ in range(3 * MAX_LOSSES):
+        for op in (part, last, delete):
+            plan.outcome(op, DENIED)
+    assert "big" in plan.queues.open and "big" in state.uploads
+    assert ledger.counts["failed"] == 0 and ledger.failures == []
+
+
+def test_a_file_that_alone_is_refused_fails(setup: Setup) -> None:
+    """Some servers say of one file what others say of expired credentials."""
+    plan, ledger, _, _ = setup
+    plan.add([FileMeta("a", 10)])
+    for i in range(MAX_LOSSES + 1):
+        assert ledger.counts["failed"] == 0
+        [op] = plan.queues.take(0, 1)
+        plan.outcome(op, DENIED)
+        plan.outcome(Op(OpKind.FILE, FileMeta(f"other{i}", 1, version="v")),
+                     OpResult(0, Outcome.DONE))
+    assert ledger.counts["failed"] == 1 and not queued(plan)
+
+
 def test_retries_then_gives_up(setup: Setup) -> None:
     plan, ledger, _, _ = setup
     plan.add([FileMeta("a", 10)])
@@ -143,6 +185,25 @@ def test_large_file_lifecycle(setup: Setup) -> None:
     assert [f.rel for f in plan.deletes] == ["big"] and plan.empty() is False
     plan.flush_deletes(1000, final=True)
     assert [(f.rel, f.version) for f in plan.queues.meta[0].spent] == [("big", "v1")]
+
+
+def test_uploads_that_wait_for_their_last_parts_do_not_hold_up_others(setup: Setup) -> None:
+    """640 files of 17 GB: the first 16 were handed out in a moment, and then eight nodes
+    waited for all of their parts before a 17th file was started."""
+    plan, _, _, _ = setup
+    plan.add([FileMeta(f"f{i}", GiB, version="v1") for i in range(4)])
+    plan.open_uploads(2)
+    starts = [plan.queues.meta.popleft() for _ in range(2)]
+    assert not plan.queues.meta  # no more than the limit while those have bytes to send
+    for n, op in enumerate(starts):
+        plan.outcome(op, OpResult(0, Outcome.DONE, etag=f"u{n}", meta=op.file))
+    plan.open_uploads(2)
+    assert not plan.queues.meta
+    while (large := plan.queues.largest()) is not None:  # hand out every part of both
+        large.carve(512 * MiB, S3)
+        plan.queues.reheap(large.meta.rel)
+    plan.open_uploads(2)
+    assert [op.kind for op in plan.queues.meta] == [OpKind.START, OpKind.START]
 
 
 def test_a_part_that_keeps_failing_abandons_the_upload(setup: Setup) -> None:

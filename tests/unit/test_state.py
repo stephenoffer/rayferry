@@ -1,15 +1,20 @@
 """Run state and the run's record, written to the state directory."""
 
+import os
+import stat
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
 import pyarrow.parquet as pq
 import pytest
 
-from rayferry import TransferError
+from rayferry import TransferError, ledger
+from rayferry.backends.base import redact
 from rayferry.backends.posixfs import Posix
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Spec
+from rayferry.scan import ScanInfo
 from rayferry.state import State, default_dir, hold
 
 
@@ -99,6 +104,7 @@ def test_one_uri_on_two_services_is_two_runs(tmp_path: Path) -> None:
     to = Spec("/data")
     assert len({default_dir(s, to) for s in (here, there, plain)}) == 3
     assert default_dir(plain, to) == default_dir(Spec("s3://b/x"), to)
+    assert default_dir(Spec("/old\udce9"), to) != default_dir(Spec("/old\udce8"), to)
     where = Spec(str(tmp_path / "state"))
     State(where, "s3://b/x", "/data", {}, stores=("s3://a/b", "file:///data"))
     assert not State(where, "s3://b/x", "/data", {}, stores=("s3://b/b", "file:///data")).resumed
@@ -158,3 +164,148 @@ def test_deletes_and_aborts_still_owed_outlive_the_run(tmp_path: Path) -> None:
     assert second.deletes == {"a": ["v", 3]}
     assert second.aborts == {"u2": "big"}  # u1 is still listed as open, so it may go on
     assert State(where, "s3://a", "s3://c", {}).deletes == {}
+
+
+def test_the_state_directory_is_its_owners(tmp_path: Path) -> None:
+    """It names every file that failed, and anyone on the machine could read it."""
+    where = Spec(str(tmp_path / "state"))
+    lock = hold(where)
+    assert lock is not None
+    State(where, "s3://a", "s3://b", {})
+    lock.close()
+    assert stat.S_IMODE((tmp_path / "state").stat().st_mode) == 0o700
+    assert stat.S_IMODE((tmp_path / "state" / "run.json").stat().st_mode) == 0o600
+    (tmp_path / "shared").mkdir(mode=0o755)
+    lock = hold(Spec(str(tmp_path / "shared")))
+    assert lock is not None
+    lock.close()
+    assert stat.S_IMODE((tmp_path / "shared").stat().st_mode) == 0o755  # someone chose that
+
+
+@pytest.mark.parametrize(("uri", "shown"), [
+    ("sftp://me:s3cret@host:22/data", "sftp://me@host:22/data"),
+    ("https://a.blob.core.windows.net/c/p?sv=1&sig=s3cret", "https://a.blob.core.windows.net/c/p"),
+    ("abfss://c@a.dfs.core.windows.net/p?sig=s3cret", "abfss://c@a.dfs.core.windows.net/p"),
+    ("https://a.blob.core.windows.net?sig=s3cret", "https://a.blob.core.windows.net"),
+    ("s3://anonymous@bucket/a?b", "s3://anonymous@bucket/a?b"),
+    ("abfss://c@a.dfs.core.windows.net/p", "abfss://c@a.dfs.core.windows.net/p"),
+    ("/data/a:b@c", "/data/a:b@c"),
+    ("zip://::https://h/x.zip?X-Amz-Signature=s3cret", "zip://::https://h/x.zip"),
+    ("zip://a.csv::ftp://u:s3cret@h/x.zip", "zip://a.csv::ftp://u@h/x.zip"),
+    ("simplecache::https://h/x?sig=a::s3cret", "simplecache::https://h/x"),
+    ("s3://b/a::b?c", "s3://b/a::b?c"),
+])
+def test_addresses_are_written_down_without_passwords(uri: str, shown: str) -> None:
+    assert redact(uri) == shown
+
+
+def test_a_new_password_finds_the_same_state() -> None:
+    dst = Spec("/data")
+    assert default_dir(Spec("sftp://me:old@host/p"), dst) == (
+        default_dir(Spec("sftp://me:new@host/p"), dst)) != default_dir(
+        Spec("sftp://you:old@host/p"), dst)
+
+
+def scanned(*special: str) -> Ledger:
+    book = Ledger(State(Spec("memory://status"), "s3://a", "s3://b", {}, readonly=True))
+    book.scanned(ScanInfo(special=[(f"f{i}", why) for i, why in enumerate(special)]))
+    return book
+
+
+def test_a_run_that_left_data_behind_is_partial() -> None:
+    """One with an unreadable folder looked like any other run that had finished."""
+    assert scanned("fifo", "broken-symlink", "dir-symlink").summary(1.0)["status"] == "complete"
+    for why in ("permission-denied", "archived", "not-utf8"):
+        assert scanned("fifo", why).summary(1.0)["status"] == "partial"
+    failed = scanned()
+    failed.record("f", "failed")
+    assert failed.summary(1.0)["status"] == "partial"
+    assert failed.summary(1.0, stopped="interrupted")["status"] == "stopped"
+
+
+def test_the_timeline_of_a_long_run_stays_small(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ten rows a second for a week is more than the driver can hold."""
+    monkeypatch.setattr(ledger, "MAX_ROWS", 10)
+    book = scanned()
+    for t in range(200):
+        book.timeline(float(t), {}, {"e": SimpleNamespace(cap=1.0)}, {}, {})
+        assert len(book.rows) <= 11
+    times = [r["t"] for r in book.rows]
+    assert len(times) > 4 and times[0] < 10 and times[-1] > 150  # all of it, less finely
+
+
+def test_the_list_of_copied_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ledger, "COPIED_ROWS", 2)
+    book = Ledger(State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {}), manifest=True)
+    for i in range(5):
+        book.finished(FileMeta(f"f{i}", i, version=f"v{i}", crc32c=7), 255 if i else None)
+    book.save()
+    parts = sorted((tmp_path / "state").glob("copied-*.parquet"))
+    rows = [row for part in parts for row in pq.read_table(part).to_pylist()]
+    assert len(parts) == 3 and [(r["rel"], r["size"], r["version"], r["crc32c"]) for r in rows] == [
+        (f"f{i}", i, f"v{i}", "000000ff" if i else "00000007") for i in range(5)]
+    plain = Ledger(State(Spec(str(tmp_path / "other")), "s3://a", "s3://b", {}))
+    plain.finished(FileMeta("f", 1))
+    plain.save()
+    assert not list((tmp_path / "other").glob("copied-*"))
+
+
+def test_a_killed_run_has_listed_all_but_the_last_minutes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ledger, "COPIED_EVERY", -1.0)
+    book = Ledger(State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {}), manifest=True)
+    book.finished(FileMeta("f", 1))
+    assert len(list((tmp_path / "state").glob("copied-*.parquet"))) == 1  # before save()
+
+
+@pytest.mark.parametrize(("error", "kept"), [
+    ("gone: https://me:s3cret@host/f", "gone: https://me@host/f"),
+    ("gone: https://me@corp.com:s3cret@host/f", "gone: https://me@corp.com@host/f"),
+    ("gone: https://me:s3@cret@host/f", "gone: https://me@host/f"),
+    ("gone: 'https://host/f?X-Amz-Signature=s3cret&x=1' (404)", "gone: 'https://host/f' (404)"),
+    ("gone: http://host:9000/a@b s3://b/what?", "gone: http://host:9000/a@b s3://b/what?"),
+])
+def test_errors_are_written_down_without_passwords(error: str, kept: str) -> None:
+    """fsspec's "not found" for a web address is the whole address."""
+    book = scanned()
+    book.record("f", "failed", error)
+    assert book.failures[0]["detail"] == kept
+    assert "s3cret" not in str(book.summary(1.0, stopped="sftp://me:s3cret@host is gone"))
+
+
+def test_a_dry_run_makes_a_private_state_directory_too(tmp_path: Path) -> None:
+    before = os.umask(0o022)
+    try:
+        state = State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {}, readonly=True)
+        state.write_table("removed.parquet", [{"rel": "f"}], dry=True)
+    finally:
+        os.umask(before)
+    assert stat.S_IMODE((tmp_path / "state").stat().st_mode) == 0o700
+
+
+def test_state_in_a_store_that_checks_writes_has_checksums(tmp_path: Path) -> None:
+    """A bucket with Object Lock refuses a write without one."""
+    state, sent = State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {}), []
+    for wants in (True, False):
+        state.store = cast(Any, SimpleNamespace(
+            caps=SimpleNamespace(always_crc=wants), write=lambda *a: sent.append(a[-1])))
+        state._write("run.json", b"123456789")
+    assert sent == [0xE3069283, None]  # CRC32C's published check value
+
+
+def test_a_list_that_cannot_be_written_yet_is_kept(tmp_path: Path,
+                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ledger, "COPIED_ROWS", 2)
+    book = Ledger(State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {}), manifest=True)
+    write = book.state.write_table
+
+    def down(*_: Any, **__: Any) -> None:
+        raise OSError("no")
+
+    monkeypatch.setattr(book.state, "write_table", down)
+    for i in range(3):
+        book.finished(FileMeta(f"f{i}", i))
+    monkeypatch.setattr(book.state, "write_table", write)
+    book.save()
+    [part] = (tmp_path / "state").glob("copied-*.parquet")
+    assert pq.read_table(part).num_rows == 3
