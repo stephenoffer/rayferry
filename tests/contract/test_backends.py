@@ -262,9 +262,10 @@ def test_ranged_listing(store: Backend) -> None:
 
 @every()
 def test_a_walk_takes_in_names_with_empty_parts(store: Backend) -> None:
-    """On Azure, "a//b/2" made the folder "a" its own subfolder, and the walk never ended."""
-    if store.caps.dirs or store.caps.seekable:
-        pytest.skip("cannot hold such names, or is listed by range")
+    """On Azure and S3 Express, "a//b/2" made the folder "a" its own subfolder, and the walk
+    never ended."""
+    if store.caps.dirs or name_of(store) == "gcs":
+        pytest.skip("cannot hold such names, or is never walked")
     names = ["/c", "a/1", "a//b/2"]
     for rel in names:
         put(store, rel, b"x")

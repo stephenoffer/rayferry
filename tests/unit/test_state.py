@@ -10,6 +10,7 @@ from rayferry import TransferError
 from rayferry.backends.posixfs import Posix
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Spec
+from rayferry.scan import ScanInfo
 from rayferry.state import State, default_dir, hold
 
 
@@ -99,6 +100,7 @@ def test_one_uri_on_two_services_is_two_runs(tmp_path: Path) -> None:
     to = Spec("/data")
     assert len({default_dir(s, to) for s in (here, there, plain)}) == 3
     assert default_dir(plain, to) == default_dir(Spec("s3://b/x"), to)
+    assert default_dir(Spec("/old\udce9"), to) != default_dir(Spec("/old\udce8"), to)
     where = Spec(str(tmp_path / "state"))
     State(where, "s3://b/x", "/data", {}, stores=("s3://a/b", "file:///data"))
     assert not State(where, "s3://b/x", "/data", {}, stores=("s3://b/b", "file:///data")).resumed
@@ -158,3 +160,20 @@ def test_deletes_and_aborts_still_owed_outlive_the_run(tmp_path: Path) -> None:
     assert second.deletes == {"a": ["v", 3]}
     assert second.aborts == {"u2": "big"}  # u1 is still listed as open, so it may go on
     assert State(where, "s3://a", "s3://c", {}).deletes == {}
+
+
+def scanned(*special: str) -> Ledger:
+    book = Ledger(State(Spec("memory://status"), "s3://a", "s3://b", {}, readonly=True))
+    book.scanned(ScanInfo(special=[(f"f{i}", why) for i, why in enumerate(special)]))
+    return book
+
+
+def test_a_run_that_left_data_behind_is_partial() -> None:
+    """One with an unreadable folder looked like any other run that had finished."""
+    assert scanned("fifo", "broken-symlink", "dir-symlink").summary(1.0)["status"] == "complete"
+    for why in ("permission-denied", "archived", "not-utf8"):
+        assert scanned("fifo", why).summary(1.0)["status"] == "partial"
+    failed = scanned()
+    failed.record("f", "failed")
+    assert failed.summary(1.0)["status"] == "partial"
+    assert failed.summary(1.0, stopped="interrupted")["status"] == "stopped"

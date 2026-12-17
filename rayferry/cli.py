@@ -171,7 +171,9 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
     if not args.quiet:
         print(describe(summary), file=sys.stderr)
     print(json.dumps(summary, indent=1), file=out, flush=True)
-    return 1 if summary.get("failed") else 0
+    if args.command == "scan":  # it copies nothing, and a real destination may take every name
+        return 0
+    return 0 if summary["status"] == "complete" else 1
 
 
 def describe(s: dict[str, Any]) -> str:
@@ -180,9 +182,11 @@ def describe(s: dict[str, Any]) -> str:
     planned = f"{s['files_planned']:,} files, {s['bytes_planned'] / GB:,.1f} GB"
     done = (f"{s['files']:,} files, {s['bytes'] / GB:,.1f} GB in {s['seconds']:,.0f} s "
             f"({s['bytes_per_s'] * 8 / GB:.2f} Gbit/s)")
-    rest = ", ".join(f"{s[k]:,} {k}" for k in ("same", "skipped", "failed", "deleted", "removed")
-                     if s.get(k))
-    see = s["state_dir"] if s.get("failed") and not s.get("dry_run") else (
+    names = {"same": "same", "skipped": "skipped", "failed": "failed", "special": "left out",
+             "deleted": "deleted", "removed": "removed"}
+    rest = ", ".join(f"{s[k]:,} {name}" for k, name in names.items() if s.get(k))
+    see = f"{s['state_dir']}/failures.parquet" if (
+        s.get("failed") or s.get("special")) and not s.get("dry_run") else (
         f"{s['state_dir']}/removed.parquet" if s.get("removed") else "")
     return f"rayferry: {verb} {planned if s.get('dry_run') else done}" + (
         f"; {rest}" if rest else "") + (f"; see {see}" if see else "")

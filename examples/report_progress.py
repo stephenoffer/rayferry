@@ -29,7 +29,7 @@ def main() -> int:
         print(f"\n{exc}", file=sys.stderr)
         return 1
     print(f"\ncopied {summary['files']:,} files in {summary['seconds']:.0f} s")
-    if summary["failed"]:
+    if summary["status"] != "complete":
         table = pq.read_table(f"{summary['state_dir']}/failures.parquet")
         for row in table.to_pylist():
             print(f"{row['outcome']}: {row['rel']}: {row['detail']}")

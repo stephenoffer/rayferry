@@ -156,7 +156,8 @@ def transfer(
             overwrite=overwrite, run_start=state.start, resumed=state.resumed, skip=skip,
             reserved=reserved, single=roots.single, dry_run=dry_run, move=move,
             dst_posix=dst_posix, dst_dirs=target.caps.dirs, max_key=target.caps.key_limit,
-            dst_prefix_bytes=len(key_prefix.encode()) + 1, max_object=target.caps.max_object,
+            dst_prefix_bytes=len(key_prefix.encode("utf-8", "surrogateescape")) + 1,
+            max_object=target.caps.max_object,
             **filters)
         if roots.single and source.caps.seekable:  # list just the keys around that name
             work = [Work(lo=roots.single[:-1], hi=roots.single, ranged=True)]

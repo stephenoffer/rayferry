@@ -26,7 +26,7 @@ def main() -> int:
     print(f"copied {done['files']:,} files and deleted {done['removed']:,}")
     for problem in done["first_problems"]:
         print(problem, file=sys.stderr)
-    return 1 if done["failed"] else 0
+    return 0 if done["status"] == "complete" else 1
 
 
 if __name__ == "__main__":
