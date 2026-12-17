@@ -23,7 +23,7 @@ from ray.exceptions import RayError
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import UNVERSIONED, Backend, join, unsafe
+from rayferry.backends.base import UNVERSIONED, Backend, join, shown, unsafe
 from rayferry.listing import RELIST
 from rayferry.meta import FileMeta, Spec
 from rayferry.roots import RootLost, confirm, local_root, sample
@@ -69,7 +69,7 @@ def mirror(disp: Any, max_delete: int | None) -> None:
             if found.count:
                 tables.append(table)  # the names stay in Ray; only their number comes here
         for rel, why in unsure.items():
-            ledger.record(rel, "special", f"{why}: nothing under it deleted at the destination")
+            ledger.record(rel, "special", f"{why}: kept at the destination, with anything under it")
         if max_delete is not None and count > max_delete:
             ledger.record("(mirror)", "failed", f"would delete {count:,} files, more than "
                           f"--max-delete {max_delete:,}: nothing deleted")
@@ -142,9 +142,10 @@ def _compare(src: Spec, dst: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Tabl
     for page in pages(d, work, here, found.work):
         have = {f.rel: f for f in page.files if not f.special and not f.rel.endswith("/")
                 and wanted(f.rel, here) and fits(f, cfg)}  # folder markers stay
-        gone, unsure = lacking(s, sorted(have), cfg)
+        odd = {rel: "not-utf8" for rel in have if shown(rel) != rel}
+        gone, unsure = lacking(s, sorted(have.keys() - odd.keys()), cfg)
         extra += [have[rel] for rel in gone]
-        found.unsure |= unsure
+        found.unsure |= unsure | odd
     still_there(s, d)
     found.count = len(extra)
     return to_table(extra), found

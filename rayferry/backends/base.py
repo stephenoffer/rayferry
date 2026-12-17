@@ -179,6 +179,15 @@ def unsafe(rel: str) -> bool:
     return "\0" in rel or not {"", ".", ".."}.isdisjoint(rel.removesuffix("/").split("/"))
 
 
+def shown(text: str) -> str:
+    """text as UTF-8 can hold it. Linux allows names that are not, which Python keeps as
+    surrogates: a byte such as 0xE9 becomes the four characters \\xe9."""
+    try:
+        return text.encode("utf-8", "surrogateescape").decode("utf-8", "backslashreplace")
+    except UnicodeEncodeError:  # half of a pair, in a server's error message for example
+        return text.encode("utf-8", "backslashreplace").decode()
+
+
 def checked(rel: str) -> str:
     """rel, for joining to a directory; the scan has already reported the unsafe ones."""
     if unsafe(rel):

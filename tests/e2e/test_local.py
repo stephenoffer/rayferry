@@ -58,6 +58,7 @@ def test_copy_then_resync(source: Path, tmp_path: Path, server_side: str) -> Non
                        state_dir=str(tmp_path / "state"))
     assert summary["failed"] == 0, summary
     assert summary["special"] == 2  # the FIFO and the directory link
+    assert summary["status"] == "complete"  # neither holds any data
     assert digest(dst) == digest(source)
     assert not (dst / "fifo").exists() and not (dst / "loop").exists()
     # holes stay holes: skipped zero blocks when streamed, SEEK_DATA extents in kernel copies
