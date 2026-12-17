@@ -284,6 +284,23 @@ def test_ranged_listing(store: Backend) -> None:
 
 
 @every()
+def test_a_folder_can_be_listed_in_parts(store: Backend) -> None:
+    if name_of(store) == "gcs":
+        pytest.skip("is never walked")
+    names = [f"dir/{i}" for i in range(7)]
+    for rel in names:
+        put(store, rel, b"x")
+    put(store, "dir/sub/f", b"x")
+    todo, seen = [()], list[str]()
+    for _ in range(10):
+        if todo:
+            files, dirs, more = store.list_some("dir", todo.pop(), 2)
+            seen += [f.rel for f in files] + dirs
+            todo += more
+    assert not todo and sorted(seen) == [*names, "dir/sub"]
+
+
+@every()
 def test_a_walk_takes_in_names_with_empty_parts(store: Backend) -> None:
     """On Azure and S3 Express, "a//b/2" made the folder "a" its own subfolder, and the walk
     never ended."""

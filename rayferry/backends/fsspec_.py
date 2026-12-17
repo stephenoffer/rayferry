@@ -207,6 +207,11 @@ class Fsspec:
                 files.append(self._meta(rel, info))
         return files, dirs
 
+    def list_some(self, rel_dir: str, rest: tuple[str, ...], limit: int,
+                  ) -> tuple[list[FileMeta], list[str], list[tuple[str, ...]]]:
+        files, dirs = self.list_dir(rel_dir)  # fsspec has no way to ask for less
+        return files, dirs, []
+
     def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
         raise NotImplementedError("fsspec listings are walked, not ranged")
 

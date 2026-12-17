@@ -1,6 +1,7 @@
 import itertools
 import os
 import random
+import tempfile
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +28,7 @@ from rayferry.scan import (
     _before,
     _beside,
     _Collector,
+    _look,
     covers,
     from_table,
     needs_copy,
@@ -261,7 +263,7 @@ def test_one_file_is_looked_up_and_its_folder_not_listed(
         tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "f").write_text("xyz")
     (tmp_path / "link").symlink_to("f")
-    monkeypatch.setattr(Posix, "list_dir", None)
+    monkeypatch.setattr(Posix, "list_some", None)
     for name, options, special in (("f", (), ""), ("link", (), ""),
                                    ("link", (("symlinks", "skip"),), "symlink")):
         store, cfg = Posix(Spec(str(tmp_path), options)), replace(CFG, single=name)
@@ -285,13 +287,62 @@ def test_files_are_looked_up_by_name_in_a_destination_folder(
         return head(self, rel)
 
     monkeypatch.setattr(Posix, "head", counted)
-    monkeypatch.setattr(Posix, "list_dir", None)
+    monkeypatch.setattr(Posix, "list_some", None)
     src = [meta("big/f"), meta("big/g"), meta("file/x"),
            *(meta(f"none/{i}") for i in range(100)), meta("zz")]
     cfg = ScanConfig("if-different", 0, dst_posix=True, dst_dirs=True, max_key=4095)
     found = _beside(Posix(Spec(str(tmp_path))), Page(src, []), Work(ranged=True), cfg)
     assert [(f.rel, f.size) for f in found] == [("big/f", 3)]
     assert len(looked) < 50  # a folder that is not there is not asked about for each file
+
+
+def test_files_are_found_in_a_store_that_has_no_folders() -> None:
+    """Azure has no "a" to find when "a/new" is not there, so "a/old" was taken to be missing
+    too, and copied again."""
+    class Flat:
+        caps = SimpleNamespace(seekable=False, dirs=False)
+
+        def __init__(self, names: list[str]) -> None:
+            self.names, self.looked = names, 0
+
+        def head(self, rel: str) -> FileMeta | None:
+            self.looked += 1
+            return meta(rel) if rel in self.names else None
+
+        def list_some(self, at: str, rest: Any, limit: int) -> Any:
+            self.looked += 1
+            return [meta(n) for n in self.names[:limit]], [], [("more",)] if len(
+                self.names) > limit else []
+
+    few, many = ["a/new", "a/old"], [f"a/{i:04d}" for i in range(50)]
+    for there, asked, looks in ((["a/old"], few, 2), (many[:3], many, 1),
+                                ([f"a/{i:04d}" for i in range(2000)], many, 51)):
+        store = Flat(there)
+        found = _look(cast(Any, store), asked)
+        assert [f.rel for f in found] == [n for n in asked if n in there]
+        assert store.looked == looks
+
+
+@given(st.sets(st.text("abcXYZ019_.", min_size=1, max_size=6).filter(lambda n: n.strip(".")),
+               max_size=60), st.integers(1, 20))
+@settings(max_examples=60, deadline=None)
+def test_a_huge_directory_is_shared_out_and_nothing_is_left_out(
+        names: set[str], split: int) -> None:
+    """Ten million files in one directory were one task's work, and all in its memory."""
+    with tempfile.TemporaryDirectory() as tmp, pytest.MonkeyPatch.context() as patch:
+        have = {n.lower(): n for n in names}.values()  # a Mac's disk ignores case
+        for i, name in enumerate(have):
+            (Path(tmp) / name).mkdir() if i % 5 == 0 else (Path(tmp) / name).touch()
+        patch.setattr("rayferry.scan.SPLIT", split)
+        patch.setattr(posixfs, "SAMPLED", 2)
+        store, cfg = Posix(Spec(tmp)), replace(CFG, dst_dirs=True)
+        todo, seen, parts = [Work(dirs=("",))], list[str](), 0
+        while todo:
+            for page in pages(store, todo.pop(), cfg, todo):
+                seen += [f.rel for f in page.files] + page.dirs
+                parts += page.part
+        assert sorted(seen) == sorted(have)
+        assert bool(parts) == (len(have) > split)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can read and write anything")

@@ -16,6 +16,13 @@ parallel. Other stores are walked directory by directory. When only the source i
 its files are looked up at the destination by name, so a huge folder there isn't listed to find a few
 of them.
 
+A directory with more than 100,000 entries on a filesystem is split by name between several tasks. In
+Azure and S3 Express such a folder is listed in parts, one after another. One task still lists the
+whole folder when neither end can look files up quickly, as between two Azure containers, and in
+every fsspec store. It needs memory for all of that folder's names.
+
+Listing pauses when 500,000 files are waiting, and goes on once half of them have been handed out.
+
 ## Group files by size
 
 Files wait in queues: under 64 KiB, under 1 MiB, under 16 MiB and under 256 MiB. Anything from

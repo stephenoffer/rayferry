@@ -149,7 +149,9 @@ def _compare(src: Spec, dst: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Tabl
     here = replace(cfg, skip=cfg.reserved, folders=None)
     # The driver's marker at a local source, and at a local destination under the same name.
     mark, own = src.seen.mark if src.seen else "", dst.seen.mark if dst.seen else ""
-    for page in pages(d, work, here, found.work):
+    # Names are looked up one by one, or by range, or else by listing their whole directory.
+    split = s.caps.seekable or local_root(src) is not None
+    for page in pages(d, work, here, found.work, split):
         if mark and any(f.rel.rpartition("/")[2] == mark and f.rel != own for f in page.files):
             return to_table([]), Found(nested=True)
         have = {f.rel: f for f in page.files if not f.special and not f.rel.endswith("/")

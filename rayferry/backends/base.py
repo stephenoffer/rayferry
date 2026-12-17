@@ -84,6 +84,12 @@ class Backend(Protocol):
         """Entries directly under rel_dir ('' for the root) and its subdirectories."""
         ...
 
+    def list_some(self, rel_dir: str, rest: tuple[str, ...], limit: int,
+                  ) -> tuple[list[FileMeta], list[str], list[tuple[str, ...]]]:
+        """list_dir, but of a directory with far more than limit entries only some, or none,
+        and what there is besides: each a `rest` to call this with."""
+        ...
+
     def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
         """Keys k with lo < k <= hi in sorted order, at most limit; True if more remain."""
         ...

@@ -7,7 +7,8 @@ import errno
 import os
 import stat
 import uuid
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from itertools import chain, islice, pairwise
 
 import google_crc32c
 import psutil
@@ -40,6 +41,8 @@ NETWORK_FS = {
 _BLOCK = 1 << 16
 _ZEROS = bytes(_BLOCK)
 _CHUNK = 64 << 20
+SAMPLED = 64  # of so many names in a huge directory, one is kept to split it by
+RANGES = 64  # into at most so many parts: the task for each reads all of its names
 _NO_KERNEL_COPY = {errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.EBADF}
 _NO_LINK = {errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EMLINK}
 
@@ -164,6 +167,15 @@ def _copy_range(src_fd: int, dst_fd: int, start: int, end: int, out: int) -> Non
         pos += len(data)
 
 
+def _ranges(names: list[str], limit: int) -> list[tuple[str, ...]]:
+    """Ranges (after, up to) that share a directory out evenly, from one in SAMPLED of its
+    names; "" is no bound."""
+    names.sort()
+    n = min(SAMPLED * len(names) // limit + 1, RANGES)
+    cuts = dict.fromkeys(names[len(names) * i // n] for i in range(1, n))
+    return list(pairwise(["", *cuts, ""]))
+
+
 class Posix:
     def __init__(self, spec: Spec) -> None:
         check_options(spec, frozenset())
@@ -207,16 +219,31 @@ class Posix:
         return []
 
     def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
+        return self.list_some(rel_dir, (), 1 << 62)[:2]
+
+    def list_some(self, rel_dir: str, rest: tuple[str, ...], limit: int,
+                  ) -> tuple[list[FileMeta], list[str], list[tuple[str, ...]]]:
+        """Reading names is fast, looking at each file is not: a huge directory is split by
+        name, into ranges that mean the same to every task that reads the names again."""
         files: list[FileMeta] = []
         dirs: list[str] = []
         try:
             entries = os.scandir(self.path(rel_dir))
         except (FileNotFoundError, NotADirectoryError):
-            return files, dirs
+            return files, dirs, []
         except PermissionError:  # report the directory rather than fail the listing
-            return [FileMeta(rel_dir or ".", 0, special="permission-denied")], dirs
+            return [FileMeta(rel_dir or ".", 0, special="permission-denied")], dirs, []
         with entries:
-            for entry in entries:
+            some: Iterable[os.DirEntry[str]] = entries
+            if rest:
+                lo, hi = rest
+                some = (e for e in entries if lo < e.name and (not hi or e.name <= hi))
+            elif limit < 1 << 62:
+                some = list(islice(entries, limit + 1))
+                if len(some) > limit:
+                    return files, dirs, _ranges(
+                        [e.name for e in islice(chain(some, entries), 0, None, SAMPLED)], limit)
+            for entry in some:
                 rel = join(rel_dir, entry.name)
                 try:
                     if entry.is_symlink():
@@ -234,7 +261,7 @@ class Posix:
                     files.append(FileMeta(rel, 0, special="broken-symlink"))
                 except PermissionError:
                     files.append(FileMeta(rel, 0, special="permission-denied"))
-        return files, dirs
+        return files, dirs, []
 
     def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
         raise NotImplementedError("POSIX listings are walked, not ranged")

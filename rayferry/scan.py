@@ -14,6 +14,7 @@ from bisect import bisect_right
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from itertools import groupby
 from typing import NamedTuple
 
 import pyarrow as pa
@@ -29,6 +30,8 @@ BUDGET = 20_000  # keys one task lists before handing the rest back
 LEAP = 999  # keys listed at a time beside a source page: one request, on S3 and on GCS
 CLOCK_SLACK = 5.0  # seconds that the clocks of two stores, and of the driver, may differ
 WALK_CHUNK = 16  # directories handed to one follow-up task
+SPLIT = 100_000  # entries of one directory from which several tasks list it
+FEW = 8  # files looked up singly in a folder, rather than by listing it
 NAMES = 1_000  # names one task looks for, of a list of files to copy
 LOW, BASE, WIDTH = 0x20, 0x7E - 0x20 + 3, 6  # printable ASCII digits for range boundaries
 
@@ -41,6 +44,7 @@ class Work:
     ranged: bool = False
     budget: int = BUDGET
     names: tuple[str, ...] = ()  # range mode: only these, sorted
+    rest: tuple[str, ...] = ()  # walking: of the one directory in dirs, only this part
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,9 +312,10 @@ def starts(b: Backend, cfg: ScanConfig) -> list[Work]:
             for i in range(0, len(names), NAMES)]
 
 
-def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work]) -> Iterator[Page]:
+def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
+          split: bool = True) -> Iterator[Page]:
     """List a piece of work up to its budget, one directory or one range of keys at a time,
-    and add what remains of it to left."""
+    and add what remains of it to left. split: a huge directory need not come as one page."""
     if work.names:
         yield Page(_among(b, "", list(work.names)), [])
         return
@@ -326,12 +331,15 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work]) -> Iterator
         yield Page(files, [])
         return
     stack, listed, deadline = list(work.dirs), 0, time.monotonic() + 10.0
+    rest = work.rest
     while stack and listed < work.budget and time.monotonic() < deadline:
         at = stack.pop()
-        files, dirs = b.list_dir(at)
+        files, dirs, more = b.list_some(at, rest, SPLIT if split else 1 << 62)
+        left += [Work(dirs=(at,), budget=work.budget, rest=part) for part in more]
         dirs = [d for d in dirs if not _under(d, cfg.skip, cfg)
                 and (cfg.folders is None or d in cfg.folders)]
-        yield Page(files, dirs, at)
+        yield Page(files, dirs, at, part=bool(rest or more))
+        rest = ()
         listed += len(files)
         stack.extend(dirs)
     left += [Work(dirs=tuple(stack[i:i + WALK_CHUNK]), budget=work.budget)
@@ -377,23 +385,27 @@ def _among(dst: Backend, lo: str, rels: list[str]) -> list[FileMeta]:
 
 
 def _look(dst: Backend, rels: list[str]) -> list[FileMeta]:
-    """Which of these files are there, each looked up by name: its folder may hold millions of
-    others. A folder that is not there is looked for once."""
+    """Which of these files, sorted, are there, each looked up by name: its folder may hold
+    millions of others. A folder that is not there is looked for once."""
     out: list[FileMeta] = []
-    there = gone = None
-    for rel in rels:
-        at = parent(rel)
-        if at == gone:
-            continue
-        try:
-            found = dst.head(rel)
-        except PermissionError:
-            found = FileMeta(rel, 0, special="permission-denied")
-        if found is not None:
-            out.append(found)
-            there = at
-        elif at != there:
-            there, gone = (at, gone) if dst.head(at) is not None else (there, at)
+    for at, group in groupby(rels, parent):
+        names, there = list(group), False
+        asked = set(names)
+        if not dst.caps.dirs and len(names) > FEW:  # a folder is no more than what is in it
+            files, _, more = dst.list_some(at, (), LEAP)
+            if not more:
+                out += [f for f in files if f.rel in asked]
+                continue
+        for rel in names:
+            try:
+                found = dst.head(rel)
+            except PermissionError:
+                found = FileMeta(rel, 0, special="permission-denied")
+            if found is not None:
+                out.append(found)
+            elif dst.caps.dirs and not there and dst.head(at) is None:
+                break
+            there = True
     return out
 
 
@@ -403,7 +415,10 @@ def scan_task(src: Spec, dst: Spec, work: Work, cfg: ScanConfig) -> tuple[pa.Tab
     out = _Collector()
     s, d = open_backend(src), open_backend(dst)
     root = local_root(src)
-    for page in pages(s, work, cfg, out.info.work):
+    # Where only pages in turn can be asked for at both ends, as between two Azure containers,
+    # to look each file up would take longer than to list all of the directory at each.
+    split = s.caps.dirs or d.caps.dirs or d.caps.seekable
+    for page in pages(s, work, cfg, out.info.work, split):
         files = page.files
         if cfg.move and root is not None:  # moving its target away would break the link
             files = [replace(f, special="link-into-source") if (
