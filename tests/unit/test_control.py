@@ -43,6 +43,29 @@ def test_nic_settles_near_capacity() -> None:
     assert statistics.pstdev(steady) / statistics.mean(steady) < 0.05
 
 
+def test_an_estimate_stays_near_the_hardware_when_the_model_learns_its_slowness() -> None:
+    """Requests on a full NIC take longer, the model learns it, and the units admitted are then
+    predicted to use exactly what the NIC carries. Nothing looked slow, work was still waiting,
+    and the estimate doubled: twice the work in flight, which took 10 s to drain at the end."""
+    res, sig = Resource(1440.0), Signal()
+    for _ in range(120):
+        sig.add(100, 100, 100)  # exactly as predicted
+        sig.tick()
+        carried = min(res.cap, 1560.0)
+        res.tick(carried, sig, measured=carried, blocked=True)
+    assert 1560.0 <= res.cap <= 1.35 * 1560.0
+
+
+def test_a_fast_nic_is_found_from_a_slow_prior() -> None:
+    res, sig = Resource(1440.0), Signal()
+    for _ in range(60):
+        sig.add(100, 100, 100)
+        sig.tick()
+        carried = min(res.cap, 6250.0)
+        res.tick(carried, sig, measured=carried, blocked=True)
+    assert res.cap >= 6250.0
+
+
 def test_reaches_capacity_quickly_from_a_low_prior() -> None:
     _, rates, _ = simulate(lambda t: 1000.0, 60, 100.0)
     assert rates[-1] >= 0.9 * 1000

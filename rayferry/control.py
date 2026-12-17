@@ -11,6 +11,7 @@ from typing import Any
 SHORT = 1 - math.exp(-1 / 5)  # per-second EWMA weight, ~5 s window
 BASELINE = 60  # ticks the lowest recent average is remembered
 BINDING = 0.85
+HEADROOM = 1.35  # an estimate may exceed the 10 s peak of what a counter saw by this much
 CONGESTED = 1.3
 MIN_OPS = 8.0
 WARMUP = 10  # ticks a signal must be ready before it can report congestion
@@ -93,8 +94,9 @@ class Resource:
         sent: units are coarse, and CPU shares rounded up the ladder fill a node at ~80% of its
         estimates. Grow a binding estimate while the hardware keeps up with what was admitted (85%
         of it, judged on the latest second or the ~5 s mean, as counters are bursty) and nothing
-        is congested: x1.25 in slow start, then +5%. Once the hardware saturates it falls behind,
-        and the estimate stays within ~1.2x of what it delivers.
+        is congested: x1.25 in slow start, then +5%. Never past HEADROOM times the measured 10 s
+        peak: on a full NIC requests slow down, the model learns that, and what is admitted then
+        matches what is delivered at any estimate. One of 1.56 GB/s was taken for 3.1.
 
         Decrease only an estimate that is binding, with `units` (at least two) running
         against it, at most once per COOLDOWN ticks: x0.85 when congested, or down to the
@@ -129,7 +131,8 @@ class Resource:
         elif cut and remote and unknown and admitted > 0:
             self.cap, why = 0.85 * admitted, f"congested elsewhere, {units} units"
         elif binding and delivering and sig.ready and not sig.congested:
-            self.cap = old * (1.25 if self.slow_start else 1.05)
+            grown = old * (1.25 if self.slow_start else 1.05)
+            self.cap = max(old, min(grown, HEADROOM * peak if counted else math.inf))
         else:
             return ""
         if self.cap < old:
