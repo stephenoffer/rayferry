@@ -1,15 +1,21 @@
 """End to end on one machine's Ray: POSIX to POSIX with awkward inputs, resume and move."""
 
 import hashlib
+import json
 import os
 import random
+import signal
+import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
 import pyarrow.parquet as pq
 import pytest
+import ray
 
-from rayferry import transfer
+from rayferry import TransferError, transfer
 from rayferry.backends.base import MiB
 from rayferry.model import Model
 
@@ -177,3 +183,75 @@ def test_sync_deletes_only_what_the_source_lacks(tmp_path: Path) -> None:
     refused = sync(max_delete=0)
     assert refused["failed"] == 1 and (dst / "stale2").exists()
     assert "max-delete" in str(refused["first_problems"])
+
+
+@pytest.mark.parametrize("to", ["", "local://"])
+def test_max_gbps_limits_what_is_written(tmp_path: Path, to: str) -> None:
+    """It limited what was planned: one unit of a few large files ran as fast as it could."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    for i in range(4):
+        (src / f"f{i}").write_bytes(os.urandom(10_000_000))
+    summary = transfer(str(src), f"{to}{dst}", max_gbps=0.08, state_dir=str(tmp_path / "state"))
+    assert summary["files"] == 4
+    assert all((dst / f.name).read_bytes() == f.read_bytes() for f in src.iterdir())
+    assert summary["seconds"] >= 4.0  # 40 MB at 10 MB/s
+
+
+@pytest.mark.parametrize("how", [KeyboardInterrupt, RuntimeError])
+def test_a_run_that_ends_early_leaves_nothing_running(tmp_path: Path,
+                                                      how: type[BaseException]) -> None:
+    """After an error in the driver, units went on writing for as long as they took."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "f").write_bytes(os.urandom(100_000_000))
+
+    def stop(p: dict[str, Any]) -> None:
+        if p["t"] >= 3:
+            raise how("stop")
+
+    with pytest.raises((TransferError, RuntimeError), match=r"interrupted|stop"):
+        transfer(str(tmp_path / "src"), str(tmp_path / "dst"), server_side="never",
+                 max_gbps=0.04, progress=stop, state_dir=str(tmp_path / "state"))  # 20 s long
+    deadline = time.monotonic() + 8
+    while ray.available_resources().get("CPU") != ray.cluster_resources()["CPU"]:
+        assert time.monotonic() < deadline
+        time.sleep(0.1)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read anything")
+def test_a_folder_that_cannot_be_read_makes_the_run_partial(tmp_path: Path) -> None:
+    """Its files were left behind, and the run looked like any other."""
+    (tmp_path / "src" / "closed").mkdir(parents=True)
+    (tmp_path / "src" / "a").write_text("a")
+    (tmp_path / "src" / "closed").chmod(0)
+    try:
+        summary = transfer(str(tmp_path / "src"), str(tmp_path / "dst"), manifest=True,
+                           max_connections=2, state_dir=str(tmp_path / "state"))
+    finally:
+        (tmp_path / "src" / "closed").chmod(0o755)
+    assert summary["status"] == "partial" and summary["files"] == 1 and summary["failed"] == 0
+    [copied] = (tmp_path / "state").glob("copied-*.parquet")
+    assert [r["rel"] for r in pq.read_table(copied).to_pylist()] == ["a"]
+
+
+def test_a_run_told_to_stop_still_writes_its_summary(tmp_path: Path) -> None:
+    """Kubernetes and batch systems send SIGTERM. Copying stopped, but nothing said what had
+    been done, and the list of failures was lost."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "f").write_bytes(os.urandom(100_000_000))
+    (tmp_path / "src" / "g").write_bytes(b"x")
+    run = subprocess.Popen(
+        [sys.executable, "-m", "rayferry.cli", "copy", str(tmp_path / "src"),
+         str(tmp_path / "dst"), "--server-side", "never", "--max-gbps", "0.04",
+         "--state-dir", str(tmp_path / "state"), "--json-progress"],  # 20 s long
+        stdout=subprocess.PIPE, text=True)
+    assert run.stdout is not None
+    for line in run.stdout:
+        if json.loads(line)["t"] >= 3:
+            break
+    run.send_signal(signal.SIGTERM)
+    run.stdout.read()
+    assert run.wait(60) != 0
+    summary = json.loads((tmp_path / "state" / "summary.json").read_text())
+    assert (summary["status"], summary["stopped"]) == ("stopped", "terminated")
+    assert "finished" not in json.loads((tmp_path / "state" / "run.json").read_text())

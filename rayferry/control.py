@@ -103,10 +103,11 @@ class Resource:
         what limits the work. A remote bottleneck gives an endpoint with no estimate yet its
         first one, 85% of the load it carries. Hard signals (throttles, retransmits) multiply
         directly, also once per COOLDOWN: a unit reports throttles when it finishes, up to a
-        unit's run after the load that drew them, and those were answered by the last cut.
+        unit's run after the load that drew them, and those were answered by the last cut. They
+        stop at the 10 s peak where a counter gives one: the hardware did carry that much.
         Returns why the estimate went down, or "".
         """
-        measured = admitted if measured is None else measured
+        counted, measured = measured is not None, admitted if measured is None else measured
         self.peaks.append(measured)
         self.cooldown = max(0, self.cooldown - 1)
         old, unknown = self.cap, math.isinf(self.cap)
@@ -120,7 +121,7 @@ class Resource:
             base = measured if unknown else old
             if base <= 0 or self.cooldown:
                 return ""
-            self.cap, why = base * hard, "hard signal"
+            self.cap, why = max(base * hard, min(base, peak) if counted else 0.0), "hard signal"
         elif cut and binding and peak > 0 and old > 1.5 * peak:
             self.cap, why = peak, f"congested, down to the 10 s peak, {units} units"
         elif cut and binding:
@@ -147,22 +148,21 @@ def step(name: str, res: Resource, admitted: float, sig: Signal, **kw: Any) -> s
 
 @dataclass
 class Breaker:
-    """Stops sending work to a node whose transient error rate is high, then half-opens."""
+    """Stops sending work to a node where more than a fifth of requests fail. After a pause it
+    gets one unit at a time until one goes well. Each further failure doubles the pause."""
 
     level: int = 0
-    until: float = 0.0
+    until: float = 0.0  # units sent before this say nothing new, and are not recorded
+    trial: bool = False
 
     def record(self, now: float, ops: float, errors: float) -> None:
-        if ops < 10:
+        if ops < (1 if self.trial else 10):
             return
         if errors / ops > 0.2:
             self.level += 1
-            self.until = now + min(5.0 * 2 ** (self.level - 1), 300.0)
-        elif self.level and now > self.until:
-            self.level -= 1
+            self.until, self.trial = now + min(5.0 * 2 ** (self.level - 1), 300.0), True
+        else:
+            self.level, self.trial = max(self.level - 1, 0), False
 
     def allows(self, now: float, running: int) -> bool:
-        if now < self.until:
-            return False
-        half_open = self.level > 0 and now < self.until + 10.0
-        return not half_open or running == 0
+        return now >= self.until and (not self.trial or running == 0)

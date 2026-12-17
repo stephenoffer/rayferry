@@ -1,6 +1,9 @@
 """Each backend's errors map to the reaction they need: retry, slow down, skip, or stop."""
 
 import errno
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
+from typing import Any, cast
 
 import pytest
 from azure.core import exceptions as az
@@ -11,6 +14,7 @@ from botocore.exceptions import (
     PartialCredentialsError,
 )
 from google.api_core import exceptions as gexc
+from google.auth import exceptions as auth_exc
 
 from rayferry.backends.azure import Azure
 from rayferry.backends.base import (
@@ -19,6 +23,7 @@ from rayferry.backends.base import (
     classify_os,
     delete_each,
     http_class,
+    retry_after,
 )
 from rayferry.backends.fsspec_ import Fsspec
 from rayferry.backends.gcs import GCS
@@ -46,6 +51,9 @@ def s3_error(code: str, status: int, headers: dict[str, str] | None = None) -> C
     (s3_error("NoSuchBucket", 404), P, Scope.RUN),
     (s3_error("InternalError", 500), T, Scope.OP),
     (s3_error("Weird", 502), T, Scope.OP),
+    # Full: 200 files went through 6,400 uploads to find that out.
+    (s3_error("XMinioStorageFull", 507), P, Scope.RUN),
+    (s3_error("Weird", 507), P, Scope.RUN),
     (s3_error("400", 400), T, Scope.OP),  # a HEAD: 1 file of 640 was once given up for it
     (s3_error("InvalidArgument", 400), P, Scope.OP),
     (EndpointConnectionError(endpoint_url="https://x"), T, Scope.OP),
@@ -56,6 +64,16 @@ def s3_error(code: str, status: int, headers: dict[str, str] | None = None) -> C
 def test_s3(exc: BaseException, kind: Kind, scope: Scope) -> None:
     c = object.__new__(S3).classify(exc)
     assert (c.kind, c.scope) == (kind, scope)
+
+
+def test_retry_after_may_be_a_date() -> None:
+    """Both forms are standard. A date was ignored, so the store was asked again at once."""
+    soon = format_datetime(datetime.now(UTC) + timedelta(seconds=30), usegmt=True)
+    assert retry_after({"retry-after": soon}) == pytest.approx(30, abs=2)
+    past = format_datetime(datetime.now(UTC) - timedelta(seconds=30), usegmt=True)
+    assert retry_after({"Retry-After": past}) == 0
+    assert retry_after({"Retry-After": "7"}) == 7
+    assert retry_after({"Retry-After": "later"}) is None and retry_after({}) is None
 
 
 def test_s3_retry_after() -> None:
@@ -70,25 +88,36 @@ def test_s3_retry_after() -> None:
     (gexc.PreconditionFailed("x"), PRE, Scope.OP),
     (gexc.Forbidden("x"), P, Scope.OP),
     (gexc.InternalServerError("x"), T, Scope.OP),
+    # One object that is not public stopped a whole run without credentials.
+    (auth_exc.InvalidOperation("Anonymous credentials cannot be refreshed."), P, Scope.OP),
+    (auth_exc.DefaultCredentialsError("none"), P, Scope.RUN),
 ])
 def test_gcs(exc: BaseException, kind: Kind, scope: Scope) -> None:
     c = object.__new__(GCS).classify(exc)
     assert (c.kind, c.scope) == (kind, scope)
 
 
-def az_status(status: int) -> az.HttpResponseError:
-    exc = az.HttpResponseError(message="x")
+def az_status(status: int, code: str = "", kind: type[az.HttpResponseError] = (
+        az.HttpResponseError)) -> az.HttpResponseError:
+    exc = kind(message="x")
     exc.status_code = status
+    cast(Any, exc).error_code = code
     return exc
 
 
 @pytest.mark.parametrize(("exc", "kind", "scope"), [
     (az.ResourceExistsError(message="x"), EX, Scope.OP),
     (az.ResourceNotFoundError(message="x"), NF, Scope.OP),
+    (az_status(404, "BlobNotFound", az.ResourceNotFoundError), NF, Scope.OP),
+    (az_status(403, "CannotVerifyCopySource", az.ResourceNotFoundError), P, Scope.OP),
+    (az_status(500, "CannotVerifyCopySource", az.ResourceNotFoundError), T, Scope.OP),
     (az.ResourceModifiedError(message="x"), PRE, Scope.OP),
     (az_status(503), TH, Scope.ENDPOINT),
     (az_status(500), T, Scope.OP),
     (az_status(403), P, Scope.OP),
+    (az_status(403, "AuthorizationPermissionMismatch"), P, Scope.OP),
+    (az_status(403, "AuthenticationFailed"), T, Scope.NODE),  # a SAS that has expired
+    (az.ClientAuthenticationError(message="no token"), T, Scope.NODE),
     (az.ServiceRequestError("x"), T, Scope.OP),
 ])
 def test_azure(exc: BaseException, kind: Kind, scope: Scope) -> None:

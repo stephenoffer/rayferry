@@ -68,6 +68,10 @@ def _parser() -> argparse.ArgumentParser:
                        metavar="KEY=VALUE", help="an option for the destination store")
         c.add_argument("--max-cpus", type=float,
                        help="most Ray CPUs to hold across the cluster (default: all free)")
+        c.add_argument("--max-connections", type=int, metavar="N",
+                       help="most connections to copy with across the cluster")
+        c.add_argument("--manifest", action="store_true",
+                       help="list every file copied in copied-*.parquet in the state directory")
         if name == "sync":
             c.add_argument("--max-delete", type=int, metavar="N",
                            help="delete nothing if the mirror would delete more than N files")
@@ -105,7 +109,7 @@ class Progress:
         files_per_s = (p["files"] - self.files) / (now - self.last) if self.last else 0.0
         self.last, self.files = now, p["files"]
         print(f"[{p['t']:7.0f}s] {p['files']:,}/{p['files_planned']:,} files  "
-              f"{p['bytes'] / GB:,.1f}/{p['bytes_planned'] / GB:,.1f} GB  "
+              f"{(p['bytes'] + p['bytes_resumed']) / GB:,.1f}/{p['bytes_planned'] / GB:,.1f} GB  "
               f"{p['bytes_per_s'] / GB:.2f} GB/s  {files_per_s:,.0f} files/s  "
               f"same {p['same']:,}  failed {p['failed']:,}{eta(p, files_per_s)}",
               file=sys.stderr, flush=True)
@@ -114,8 +118,9 @@ class Progress:
 def eta(p: dict[str, Any], files_per_s: float) -> str:
     """Time left at the current rates: whichever of bytes and files will take longer, since
     a run of many small files can have its bytes done long before its files."""
-    left = [(p[f"{k}_planned"] - p[k]) / rate for k, rate in
-            (("bytes", p["bytes_per_s"]), ("files", files_per_s)) if rate > 0]
+    left = [(p[f"{k}_planned"] - done) / rate for k, done, rate in
+            (("bytes", p["bytes"] + p["bytes_resumed"], p["bytes_per_s"]),
+             ("files", p["files"], files_per_s)) if rate > 0]
     if not left or p["files"] >= p["files_planned"]:
         return ""
     seconds = max(left)
@@ -163,6 +168,7 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
                 dst_options=dict(args.dst_opt), state_dir=args.state_dir,
                 profile=args.profile, dry_run=args.dry_run,
                 abort_incomplete=args.abort_incomplete, max_cpus=args.max_cpus,
+                max_connections=args.max_connections, manifest=args.manifest,
                 mirror=args.command == "sync", max_delete=getattr(args, "max_delete", None),
                 **common)
     except (TransferError, ValueError) as exc:  # ValueError: options that make no sense

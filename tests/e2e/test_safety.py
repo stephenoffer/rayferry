@@ -81,6 +81,7 @@ def test_one_place_spelled_two_ways_is_refused(dirs: tuple[Path, Path]) -> None:
     assert tree(src) == {"a": b"a"}
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read and write anything")
 def test_sync_keeps_what_the_source_has_but_cannot_copy(dirs: tuple[Path, Path]) -> None:
     """A FIFO, an unreadable folder or a skipped link at the source is there: it is no reason
     to delete the file of that name at the destination."""

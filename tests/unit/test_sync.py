@@ -93,6 +93,7 @@ def posix(root: Path, cfg: ScanConfig, *rels: str) -> tuple[list[str], dict[str,
     return sorted(found), unsure
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read and write anything")
 @pytest.mark.parametrize("cfg", [CFG, FOLD], ids=["exact", "folded"])
 def test_what_counts_as_there_in_a_directory_tree(tmp_path: Path, cfg: ScanConfig) -> None:
     (tmp_path / "dir" / "sub").mkdir(parents=True)
@@ -127,6 +128,18 @@ def roots(tmp_path: Path) -> tuple[Path, Path, tuple[Spec, Spec, ScanConfig]]:
 
 def compare(args: tuple[Spec, Spec, ScanConfig]) -> Any:
     return cast(Any, sync._compare)._function(*args, Work(dirs=("",)))
+
+
+def test_a_sync_stops_if_its_source_turns_up_at_the_destination(
+        roots: tuple[Path, Path, tuple[Spec, Spec, ScanConfig]]) -> None:
+    """A mount that remembers what it listed can hide the object that preflight looks for. The
+    driver's marker is in the source, so the destination must not have it below its root."""
+    _, dst, args = roots
+    assert args[0].seen
+    assert not compare(args)[1].nested  # at its root it has its own, of the same name
+    (dst / "gone" / args[0].seen.mark).write_text("")
+    table, found = compare(args)
+    assert found.nested and not found.count and not table.num_rows
 
 
 def delete(args: tuple[Spec, Spec, ScanConfig], table: Any) -> Any:
@@ -222,6 +235,7 @@ def mirrored(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, answers: dict[str,
 
     store = SimpleNamespace(spec=None, caps=SimpleNamespace(seekable=False))
     sync.mirror(SimpleNamespace(ledger=ledger, nodes=nodes, lost=lost, src=store, dst=store,
+                                max_cpus=None,
                                 cfg=CFG, plan=SimpleNamespace(empty=lambda: True)), None)
     return ray, ledger
 
@@ -240,6 +254,25 @@ def test_a_scan_that_fails_everywhere_deletes_nothing_and_says_so(
     _, ledger = mirrored(monkeypatch, tmp_path, {N1: error, N2: error})
     assert ledger.counts["failed"] == 1 and ledger.counts["removed"] == 0
     assert "stopped after deleting 0 files" in ledger.failures[0]["detail"]
+
+
+def test_a_sync_into_its_own_source_says_why_it_deleted_nothing(
+        monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Each node that saw it was given up, and the reason said that no usable nodes were left."""
+    ray, ledger = mirrored(monkeypatch, tmp_path, {N1: sync.Found(count=1, nested=True)})
+    assert ray.sent == [N1] and ledger.counts["removed"] == 0
+    assert "the source is inside the destination" in ledger.failures[0]["detail"]
+
+
+def test_half_a_cpu_is_not_enough_for_another_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    ray = FakeRay({N1: "", N2: ""})
+    monkeypatch.setattr(sync, "ray", ray)
+    nodes = {n: SimpleNamespace(id=n, alive=True) for n in (N1, N2)}
+    for max_cpus, at_once in ((1.5, 1), (2, 2), (None, 4)):
+        ray.sent.clear()
+        disp = SimpleNamespace(nodes=nodes, max_cpus=max_cpus)
+        next(sync._everywhere(disp, ray, list(range(9)), ()))
+        assert len(ray.sent) == at_once
 
 
 def test_parent() -> None:

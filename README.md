@@ -64,6 +64,7 @@ print(summary["files"], "files in", summary["seconds"], "seconds")
 - [Command line](docs/cli.md) and [Python API](docs/python-api.md)
 - [Stores and their options](docs/stores.md)
 - [Running on a cluster](docs/clusters.md)
+- [Security and private networks](docs/security.md)
 - [When things fail](docs/reliability.md), edge cases and limits
 - [How it works](docs/how-it-works.md)
 - [Examples](examples/) you can run without a cloud account

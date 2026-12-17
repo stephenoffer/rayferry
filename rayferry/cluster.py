@@ -6,14 +6,16 @@ import contextlib
 import logging
 import os
 import uuid
+from collections import deque
 from dataclasses import dataclass, field, replace
 from typing import Any
 
 import ray
+from ray.exceptions import RayError
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 import rayferry
-from rayferry.backends.base import GiB, MiB
+from rayferry.backends.base import GiB
 from rayferry.control import Breaker, Resource, Signal
 from rayferry.meta import Seen, Spec
 from rayferry.probe import Counters, NodeProbe, Preflight
@@ -21,6 +23,7 @@ from rayferry.roots import local_root, sample
 
 RATES = ("rx", "tx", "disk_r", "disk_w")
 UNIT_SHARE = 8  # at its estimates a node runs at least this many units: fine grain to pack
+LOSSY = 0.02  # more retransmits than this above a path's usual share mean congestion
 
 log = logging.getLogger("rayferry")
 PREFLIGHT_TIMEOUT = 120.0
@@ -63,6 +66,20 @@ def alive_nodes() -> dict[str, NodeInfo]:
 def start_probe(node_id: str) -> Any:
     return NodeProbe.options(
         scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False)).remote()
+
+
+def checked(info: NodeInfo, probe: Any, ref: Any) -> Preflight | None:
+    """What a node's preflight found. If it failed, or never came (ref is None), says so and
+    gives the node up."""
+    try:
+        if ref is not None:
+            return ray.get(ref)
+        why = f"did not finish preflight in {PREFLIGHT_TIMEOUT:.0f} s"
+    except RayError as exc:
+        why = f"failed preflight: {exc}"
+    log.warning("node %s %s", info.ip, why)
+    ray.kill(probe)
+    return None
 
 
 class Markers:
@@ -115,6 +132,11 @@ class Node:
     last: Counters | None = None
     pending: Any = None
     rates: dict[str, float] = field(default_factory=dict)
+    losses: deque[float] = field(default_factory=lambda: deque(maxlen=60))  # retransmitted, by s
+    carried: dict[str, float] = field(default_factory=dict)  # bytes its units report, this tick
+    recent: dict[str, deque[tuple[float, float]]] = field(default_factory=dict)  # per second, in
+    # the last ten ticks, by the counters and by the units
+    denied: float = 0.0  # since when every unit has found its credentials not to work
     ops: float = 0.0
     errors: float = 0.0
     peak_unit: float = 0.0
@@ -152,12 +174,35 @@ class Node:
             self.rates["cpu"] = (c.cpu - p.cpu) / dt
             self.rates["mem"] = float(c.mem)
             self.rates["retrans"] = (c.retrans - p.retrans) / sent if sent > 1000 else 0.0
+            if sent > 1000:
+                self.losses.append(self.rates["retrans"])
         self.last = c
 
+    @property
+    def losing(self) -> bool:
+        """Whether more is retransmitted than this path always loses. Long and policed links
+        lose some packets at any speed: slowing down for those only ever slows down."""
+        return self.rates.get("retrans", 0.0) > min(self.losses, default=0.0) + LOSSY
+
+    def measured(self, dt: float) -> dict[str, float]:
+        """Bytes per second on each resource in the last dt seconds: as the kernel counts them
+        or, where it misses most of what the units moved, as they do. It does not see RDMA,
+        nor a filesystem that the host mounted for this container."""
+        out = dict(self.rates)
+        for dim in RATES:
+            seen = self.recent.setdefault(dim, deque(maxlen=10))
+            seen.append((self.rates.get(dim, 0.0), self.carried.pop(dim, 0.0) / max(dt, 1e-3)))
+            kernel, units = (sum(x) / len(seen) for x in zip(*seen, strict=True))
+            if units > 2 * kernel:
+                out[dim] = units
+        return out
+
     def mem_budget(self) -> float:
-        """Buffer bytes one unit may hold."""
-        per_unit = self.res["mem"].cap / (2 * self.cpu)
-        return min(max(per_unit, 64 * MiB), 2 * GiB, max(self.ray_mem / 4, 64 * MiB))
+        """Memory one unit may be sized for."""
+        return min(self.res["mem"].cap / self.cpu, 3 * GiB, self.ray_mem / 4)
+
+    def mem_limit(self) -> float:
+        return min(self.ray_mem, self.res["mem"].cap)
 
 
 def new_node(info: NodeInfo, probe: Any, pf: Preflight) -> Node:
@@ -171,7 +216,8 @@ def new_node(info: NodeInfo, probe: Any, pf: Preflight) -> Node:
         "disk_r": Resource(500e6, floor=1e6),
         "disk_w": Resource(pf.disk_w_bps or 500e6, floor=1e6),
         "cpu": Resource(0.9 * cpu, floor=0.25, ceiling=cpu),
-        "mem": Resource(0.6 * pf.mem_limit, floor=GiB, ceiling=0.9 * pf.mem_limit),
+        "mem": Resource(0.6 * pf.mem_limit, floor=min(GiB, 0.2 * pf.mem_limit),
+                        ceiling=0.9 * pf.mem_limit),
         "proc": Resource(500e6, floor=50e6),
     }
     return Node(info.id, info.cpu, info.memory, probe, res, limit=info.cpu)

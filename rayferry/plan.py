@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import heapq
 import logging
+import math
 import os
 from collections import deque
 from collections.abc import Callable
@@ -13,15 +14,17 @@ from rayferry.backends.base import CHANGED, UNVERSIONED, Backend, GiB
 from rayferry.crc import crc32c_combine
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome
-from rayferry.pack import LIMITS, Large, Queues, Route
+from rayferry.pack import LIMITS, Large, Queues, Route, footprint, part_size
 from rayferry.roots import local_root
 from rayferry.state import State
 
 log = logging.getLogger("rayferry")
 MAX_TRIES = 3
-MAX_LOSSES = 10  # the same for tries that ended with their node, which say little of the file
+MAX_LOSSES = 10  # the same for tries that ended with their node, or without valid credentials,
+# which say little of the file
 COPY_WHOLE = GiB  # server-side copies above this use ranged part copies when the store can
 _WHOLE = (OpKind.FILE, OpKind.COPY, OpKind.RENAME, OpKind.STREAM)
+_AGAIN = (Outcome.RETRY, Outcome.LOST, Outcome.DENIED)
 
 
 class Plan:
@@ -36,11 +39,16 @@ class Plan:
         self.streams: deque[Op] = deque()
         self.deletes: list[FileMeta] = []  # sources whose copies are done
         self.owed = dict(state.deletes) if move else {}  # and those from an earlier attempt
-        self.tries: dict[tuple[str, int, bool], int] = {}  # by path, part, and whether lost
-        self.delete_tries: dict[str, int] = {}  # by the first path of the batch
+        self.tries: dict[tuple[str, int, Outcome], int] = {}  # by path, part and how it ended
+        self.worked = 0  # ops done
+        self.denied: dict[tuple[str, int, Outcome], int] = {}  # that, when last refused
+
+    def waits(self) -> bool:
+        """Whether files wait to be copied. Deletes do not count: they wait for a full batch."""
+        return bool(not self.queues.empty() or self.waiting or self.streams)
 
     def empty(self) -> bool:
-        return self.queues.empty() and not self.waiting and not self.streams and not self.deletes
+        return not self.waits() and not self.deletes
 
     # -- adding work -------------------------------------------------------------------------
 
@@ -74,6 +82,8 @@ class Plan:
             large.done = {int(n): (etag, crc) for n, (etag, crc) in old["done"].items()}
             large.redo = sorted((n for n in large.parts if n not in large.done), reverse=True)
             large.offset = max((e for _, e in large.parts.values()), default=0)
+            large.resumed = sum(e - s for n, (s, e) in large.parts.items() if n in large.done)
+            self.ledger.resumed_bytes += large.resumed
             self.queues.open[f.rel] = large
             self.queues.reheap(f.rel)
             self._after_part(large)
@@ -95,15 +105,23 @@ class Plan:
                 and ends <= f.size and old.get("crc", crcs) == self.verify
                 and old.get("made_with", self.state.made_with) == self.state.made_with)
 
-    def open_uploads(self, limit: int) -> None:
+    def open_uploads(self, limit: int, memory: float = math.inf) -> None:
         """Start the largest waiting files while fewer than `limit` uploads have bytes left to
         send. Those that only wait for their last parts do not count: 16 of them once kept
-        eight nodes waiting, again and again, through a copy of 640 files of 17 GB."""
+        eight nodes waiting, again and again, through a copy of 640 files of 17 GB. A file whose
+        parts would not fit in `memory`, the most any node has, fails."""
         ready = sum(large.remaining > 0 for large in self.queues.open.values())
-        for _ in range(min(limit - ready, len(self.waiting))):
+        while self.waiting and ready < limit:
             _, rel, f = heapq.heappop(self.waiting)
+            part = part_size(f.size, 0, 1, self.route.caps)
+            if not self.route.copy and footprint(1, part) > memory:
+                self.ledger.settled(f, "failed", (
+                    f"the destination takes this file only in parts of at least {part / GiB:.1f} "
+                    "GiB, and no node has the memory for one"))
+                continue
             self.queues.open[rel] = Large(f)
             self.queues.meta.append(Op(OpKind.START, f))
+            ready += 1
 
     def finish_earlier(self, batch: int) -> None:
         """Once everything is listed: what earlier attempts left undone that the listing did
@@ -136,6 +154,7 @@ class Plan:
             self.outcome(op, OpResult(i, Outcome.LOST if lost else Outcome.RETRY, detail))
 
     def outcome(self, op: Op, r: OpResult) -> None:
+        self.worked += r.outcome is Outcome.DONE
         if op.kind is OpKind.DELETE:
             self._deleted(op, r)
         elif op.kind is OpKind.ABORT:
@@ -154,13 +173,13 @@ class Plan:
         o = r.outcome
         if o is Outcome.DONE:
             self.ledger.moved(f.size)
-            self.ledger.finished(f)
+            self.ledger.finished(f, r.crc32c)
             if self.move and op.kind is not OpKind.RENAME:
                 self._spend(f)
         elif o is Outcome.CHANGED:
             self._refresh(f)
-        elif o in (Outcome.RETRY, Outcome.FATAL, Outcome.LOST):
-            if self._again(f, r.detail, lost=o is Outcome.LOST):
+        elif o in _AGAIN or o is Outcome.FATAL:
+            if self._again(f, r.detail, 0, o):
                 (self.streams.appendleft(op) if op.kind is OpKind.STREAM
                  else self.queues.push(op, front=True))
         else:
@@ -186,7 +205,7 @@ class Plan:
                 self.queues.reheap(f.rel)
             elif kind is OpKind.FINALIZE:
                 self._close(large)
-                self.ledger.finished(f)
+                self.ledger.finished(f, op.crc32c)
                 if self.move:
                     self._spend(f)
             else:
@@ -194,8 +213,8 @@ class Plan:
                 self.state.part_done(f.rel, op.part, r.etag or "", r.crc32c)
                 self.ledger.moved(op.end - op.start)
                 self._after_part(large)
-        elif o in (Outcome.RETRY, Outcome.FATAL, Outcome.LOST):
-            if not self._again(f, r.detail, op.part, o is Outcome.LOST):
+        elif o in _AGAIN or o is Outcome.FATAL:
+            if not self._again(f, r.detail, op.part, o):
                 self._drop(large, "", r.detail)  # _again has recorded the failure
             elif kind in (OpKind.PART, OpKind.COPY_PART):
                 large.redo.append(op.part)
@@ -234,15 +253,28 @@ class Plan:
         if large.upload_id:
             self._abort(large.meta, large.upload_id)
         self._close(large)
-        self.ledger.moved(-sum(e - s for n, (s, e) in large.parts.items() if n in large.done))
+        self.ledger.resumed_bytes -= large.resumed
+        self.ledger.moved(large.resumed - sum(
+            e - s for n, (s, e) in large.parts.items() if n in large.done))
         if outcome:
             self.ledger.settled(large.meta, outcome, detail)
 
-    def _again(self, f: FileMeta, detail: str, part: int = 0, lost: bool = False) -> bool:
-        """Count one more try for this file (or part); False, and recorded, after the last."""
-        key = (f.rel, part, lost)
-        tries = self.tries[key] = self.tries.get(key, 0) + 1
-        if tries <= (MAX_LOSSES if lost else MAX_TRIES):
+    def _left(self, what: str, part: int, o: Outcome) -> bool:
+        """Count one more try that ended this way. False once there were too many. For want of
+        valid credentials, one counts only if anything was done since the last: while nothing
+        works anywhere, it says nothing of this file, and the run stops before long."""
+        key = (what, part, o)
+        if o is Outcome.DENIED:
+            if self.denied.get(key) == self.worked:
+                return True
+            self.denied[key] = self.worked
+        self.tries[key] = self.tries.get(key, 0) + 1
+        return self.tries[key] <= (
+            MAX_LOSSES if o in (Outcome.LOST, Outcome.DENIED) else MAX_TRIES)
+
+    def _again(self, f: FileMeta, detail: str, part: int = 0, o: Outcome = Outcome.RETRY) -> bool:
+        """Whether to try this file (or part) once more. If not, it is recorded as failed."""
+        if self._left(f.rel, part, o):
             return True
         self.ledger.settled(f, "failed", detail)
         return False
@@ -272,18 +304,15 @@ class Plan:
 
     def _aborted(self, op: Op, r: OpResult) -> None:
         assert op.file is not None and op.upload_id is not None
-        key = (op.upload_id, 0, r.outcome is Outcome.LOST)
-        self.tries[key] = self.tries.get(key, 0) + 1
         if r.outcome in (Outcome.DONE, Outcome.VANISHED, Outcome.CHANGED):  # done, or not there
             self.state.aborted(op.upload_id)
-        elif r.outcome in (Outcome.RETRY, Outcome.LOST) and self.tries[key] <= MAX_TRIES:
+        elif r.outcome in _AGAIN and self._left(op.upload_id, 0, r.outcome):
             self.queues.meta.append(op)
         else:
             log.warning("could not abort an upload of %s; the next run will try again: %s",
                         op.file.rel, r.detail)
 
     def _deleted(self, op: Op, r: OpResult) -> None:
-        first = op.spent[0].rel
         if r.outcome is Outcome.DONE:
             self.ledger.counts["deleted"] += len(op.spent) - len(r.kept)
             kept = dict(r.kept)
@@ -292,9 +321,7 @@ class Plan:
             for f in op.spent:  # a rerun tries the others again, unless it copies them first
                 if f.rel not in kept or kept[f.rel].startswith(CHANGED):
                     self.state.settled(f.rel)
-        elif r.outcome in (Outcome.RETRY, Outcome.LOST) and (
-                self.delete_tries.get(first, 0) < MAX_TRIES):
-            self.delete_tries[first] = self.delete_tries.get(first, 0) + 1
+        elif r.outcome in _AGAIN and self._left(op.spent[0].rel, -1, r.outcome):
             self.queues.meta.append(op)
         else:
             for f in op.spent:

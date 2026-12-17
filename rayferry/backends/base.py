@@ -7,9 +7,12 @@ import contextlib
 import errno
 import hashlib
 import os
+import re
 import socket
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 from typing import Protocol
 
 from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec
@@ -22,6 +25,10 @@ TiB = 1 << 40
 
 CHANGED = "kept: it has changed since it was read"
 UNVERSIONED = "kept: the store gives nothing to tell whether it has changed since it was read"
+# Azure's clouds: public, US government, China, accounts in DNS zones, and Fabric OneLake
+AZURE_HOST = re.compile(
+    r".+\.(blob|dfs)\.(core\.(windows\.net|usgovcloudapi\.net|chinacloudapi\.cn)"
+    r"|storage\.azure\.net|fabric\.microsoft\.com)")
 
 
 class SourceChanged(Exception):
@@ -46,6 +53,7 @@ class Caps:
     delete_batch: int
     copy_part: bool = False  # server-side ranged copy into a multipart part
     dirs: bool = False  # names are paths through real directories, where ".." means something
+    always_crc: bool = False  # is sent that CRC32C with every write, --verify checksum or not
 
 
 class Writer(Protocol):
@@ -65,6 +73,11 @@ class Backend(Protocol):
 
     def stat_root(self) -> str:
         """'file', 'dir' or 'missing' for the root itself."""
+        ...
+
+    def peek(self) -> list[FileMeta]:
+        """Some of the files under the root, for the price of one request: which ones, and
+        whether from below it too, is up to the store."""
         ...
 
     def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
@@ -139,7 +152,7 @@ def check_options(spec: Spec, known: frozenset[str]) -> None:
     """Refuse options the store does not have: `ssse=aws:kms` must not copy unencrypted.
     (`symlinks` is the scan's, and set on every source.)"""
     if unknown := sorted(dict(spec.options).keys() - known - {"symlinks"}):
-        raise ValueError(f"{spec.uri} has no option {', '.join(unknown)}; it has "
+        raise ValueError(f"{redact(spec.uri)} has no option {', '.join(unknown)}; it has "
                          f"{', '.join(sorted(known)) or 'none'}")
 
 
@@ -167,6 +180,28 @@ def split_uri(uri: str) -> tuple[str, str, str]:
     scheme, rest = uri.split("://", 1)
     netloc, _, path = rest.partition("/")
     return scheme.lower(), netloc, path.strip("/")
+
+
+def redact(uri: str) -> str:
+    """The address without what may be secret in it: a password, a web address's query, or a SAS
+    token wherever it was put. For files and messages that other people may read."""
+    chain = re.split(r"::(?=[\w.+-]*://)", uri)  # as in zip://a.csv::https://host/b.zip
+    if len(chain) > 1:
+        return "::".join(map(redact, chain))
+    scheme, sep, rest = uri.partition("://")
+    if not sep:
+        return uri
+    if scheme.lower() in ("http", "https") or re.search(r"\?.*\bsig=", rest):
+        rest = rest.partition("?")[0]
+    netloc, slash, path = rest.partition("/")
+    user, at, host = netloc.rpartition("@")
+    return f"{scheme}://{user.partition(':')[0]}{at}{host}{slash}{path}"
+
+
+def hush(text: str) -> str:
+    """An error's text without the passwords and queries of the addresses it quotes."""
+    text = re.sub(r"(://[^/\s:]*):[^/\s]*@", r"\1@", text)
+    return re.sub(r"(?i)(https?://[^\s?'\"]*)\?[^\s'\"]*", r"\1", text)
 
 
 def join(prefix: str, rel: str) -> str:
@@ -317,6 +352,8 @@ def http_class(status: int, retry_after: float | None = None) -> Classified:
         return Classified(Kind.PRECONDITION)
     if status == 401:
         return Classified(Kind.TRANSIENT, Scope.NODE)
+    if status == 507:  # the store is full, as ENOSPC says of a disk
+        return Classified(Kind.PERMANENT, Scope.RUN)
     if status in (408, 409, 500, 502, 504) or status >= 500:
         return Classified(Kind.TRANSIENT)
     return Classified(Kind.PERMANENT)
@@ -329,6 +366,10 @@ def retry_after(headers: Mapping[str, str] | None) -> float | None:
         if key.lower() == "retry-after":
             try:
                 return float(value)
+            except ValueError:
+                pass
+            try:
+                return max(0.0, parsedate_to_datetime(value).timestamp() - time.time())
             except ValueError:
                 return None
     return None
