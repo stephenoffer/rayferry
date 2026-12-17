@@ -293,10 +293,27 @@ def test_a_twin_waits_while_the_store_is_at_its_limit(sim: Sim) -> None:
     d.plan.add(small(10, MiB))
     d._share()
     d._fill(1.0)
-    first, key = len(sent), "s3://b|w|ops"
-    d.ep_used[key] = d.ep_res[key].cap
+    [late], key = sent, "s3://b|w|ops"
+    need = late.cand.demand[key]
+    d.ep_res[key].cap = 1.5 * need
+    d.ep_used[key] = 2 * need  # as much again by units that are on time
     d._speculate(1e6)
-    assert len(sent) == first
+    assert sent == [late]
+    d.ep_used[key] = need  # only its own, and it hangs: it asks for next to nothing
+    d._speculate(1e6)
+    assert sent == [late, late]
+
+
+def test_a_late_unit_larger_than_the_limit_still_has_a_twin(sim: Sim) -> None:
+    """Google Cloud starts at 500 writes a second, and a unit of small files asks for 455."""
+    d, sent = sim(nodes=2, copy=True)
+    d.plan.add(small(10, MiB))
+    d._share()
+    d._fill(1.0)
+    [late], key = sent, "s3://b|w|ops"
+    d.ep_res[key].cap = 0.5 * late.cand.demand[key]
+    d._speculate(1e6)
+    assert sent == [late, late]
 
 
 def test_a_twin_stays_within_max_gbps(sim: Sim) -> None:

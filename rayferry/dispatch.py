@@ -382,6 +382,16 @@ class Dispatcher:
         return not (any(q.count) or self.plan.waiting or self.plan.streams or any(
             large.remaining for large in q.open.values()))
 
+    def _serves(self, cand: Candidate, late: list[Flight]) -> bool:
+        """Whether the stores have requests to spare for a twin. What late units were to ask
+        for is not counted, as they hang: one could keep its own twin from being sent."""
+        for k, need in cand.demand.items():
+            if k.endswith("|ops"):
+                used = self.ep_used.get(k, 0.0) - sum(f.cand.demand.get(k, 0.0) for f in late)
+                if used > 1e-6 and used + need > self.ep_res[k].cap:
+                    return False
+        return True
+
     def _speculate(self, now: float) -> None:
         """Near the end, give units running far past their prediction a twin: one, and only if
         doing the work twice gives what doing it once does. Parts may have one where the store
@@ -391,16 +401,14 @@ class Dispatcher:
         if self.listing.busy or len(self.nodes) < 2 or self.route.rename or not (
                 self.ledger.remaining_fraction() <= 0.05 or (stores and self._all_sent())):
             return
-        for flight in {id(f): f for f in self.flights.values()}.values():
-            slow = now - flight.sent > 2 * flight.unit.predicted + 1
+        late = [f for f in {id(f): f for f in self.flights.values()}.values()
+                if not f.done and now - f.sent > 2 * f.unit.predicted + 1]
+        for flight in late:
             parts = flight.unit.queue == RANGE and stores
             files = flight.unit.queue < RANGE and not flight.unit.no_clobber
-            if flight.done or flight.twinned or not slow or not (parts or files) or (
+            if flight.twinned or not (parts or files) or not self._serves(flight.cand, late) or (
                     self._excess(flight.cand) > 1):  # over --max-gbps
                 continue
-            if any(self.ep_used.get(k, 0.0) + need > self.ep_res[k].cap
-                   for k, need in flight.cand.demand.items() if k.endswith("|ops")):
-                continue  # the store is busy enough with the units it has
             busy = set(map(id, flight.refs.values()))
             spare = [n for n in self.nodes.values() if n.alive and id(n) not in busy
                      and n.running < n.cpu and n.held + flight.unit.num_cpus <= n.limit
