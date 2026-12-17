@@ -125,6 +125,8 @@ def transfer(
     Re-running the same command resumes: the paired listing skips finished files and open
     multipart uploads continue from their recorded parts.
     """
+    import ray
+
     from rayferry import cluster, sync
     from rayferry.backends import open_backend
     from rayferry.backends.base import redact
@@ -198,6 +200,7 @@ def transfer(
         # Between object stores nothing in the listing waits on preflight: list meanwhile.
         early: list[Any] = [scan_task.remote(src_spec, dst_spec, w, cfg) for w in work] if (
             source.caps.seekable and not dst_posix and len(work) == 1) else []
+        ready = [] if dry_run or max_cpus else cluster.warm_up(src_spec, dst_spec)
         samples = () if dry_run or not source.network else _samples(source, cfg)
         found = _preflight(src_spec, dst_spec, not dry_run, samples, move or mirror)
         if dst_posix:
@@ -233,6 +236,8 @@ def transfer(
             disp.stopping, leaving = "terminated", exc
         finally:
             disp.close()
+            for ref in ready:  # any that a busy cluster had no CPU for
+                ray.cancel(ref)
         summary = _finish(disp, state, model, target, profile, abort_incomplete, dry_run,
                           ray=mode, route=route.name)
     finally:

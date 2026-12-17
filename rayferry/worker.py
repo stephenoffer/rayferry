@@ -29,6 +29,7 @@ from rayferry.meta import (
     OpResult,
     Outcome,
     Scope,
+    Spec,
     StatKey,
     Stats,
     Unit,
@@ -436,6 +437,16 @@ def _peak_memory(reset: bool = False) -> int:
     except (OSError, StopIteration):
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         return peak if sys.platform == "darwin" else peak * 1024
+
+
+@ray.remote(num_cpus=1, max_retries=0)
+def warm_up(*specs: Spec) -> None:
+    """Make this a worker process with its clients ready. Ray takes a second of CPU to start
+    one, and the clients half of that: 32 at once kept a node busy for five seconds, after it
+    had waited four for the listing and the checks."""
+    for spec in specs:
+        with contextlib.suppress(Exception):  # a unit will say what is wrong
+            open_backend(spec)
 
 
 @ray.remote

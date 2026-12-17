@@ -15,7 +15,8 @@ from ray.exceptions import RayError
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 import rayferry
-from rayferry.backends.base import GiB
+from rayferry import worker
+from rayferry.backends.base import GiB, MiB
 from rayferry.control import Breaker, Resource, Signal
 from rayferry.meta import Seen, Spec
 from rayferry.probe import MANY, Counters, NodeProbe, Preflight
@@ -23,6 +24,7 @@ from rayferry.roots import local_root, sample
 
 RATES = ("rx", "tx", "disk_r", "disk_w")
 UNIT_SHARE = 8  # at its estimates a node runs at least this many units: fine grain to pack
+WARM = 32  # processes to start ahead on a node
 LOSSY = 0.02  # more retransmits than this above a path's usual share mean congestion
 
 log = logging.getLogger("rayferry")
@@ -60,6 +62,18 @@ def alive_nodes() -> dict[str, NodeInfo]:
         if n.get("Alive") and res.get("CPU", 0) > 0:
             out[n["NodeID"]] = NodeInfo(n["NodeID"], float(res["CPU"]), float(res.get("memory", 0)),
                                         n.get("NodeManagerAddress", ""))
+    return out
+
+
+def warm_up(*specs: Spec) -> list[Any]:
+    """Have each node start the worker processes it can need, while it would be idle."""
+    out = []
+    for node in alive_nodes().values():
+        here = NodeAffinitySchedulingStrategy(node.id, soft=False)
+        for i in range(min(int(node.cpu), WARM)):
+            # Ray asks for about ten workers at a time for tasks that are alike: make them differ.
+            out.append(worker.warm_up.options(
+                scheduling_strategy=here, memory=(i // 8 + 1) * MiB).remote(*specs))
     return out
 
 

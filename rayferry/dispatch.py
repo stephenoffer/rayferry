@@ -414,7 +414,8 @@ class Dispatcher:
         copies them: it puts the same bytes in the same place of the same upload. There a twin
         costs the nodes next to nothing, so the end begins once everything has been sent."""
         stores = self.route.copy and not self.cfg.dst_dirs
-        if self.listing.busy or len(self.nodes) < 2 or self.route.rename or not (
+        alone = len(self.nodes) < 2  # a twin there has its own process, so its own connections
+        if self.listing.busy or (alone and not stores) or self.route.rename or not (
                 self.ledger.remaining_fraction() <= 0.05 or (stores and self._all_sent())):
             return
         # One that is done is here still because its original hangs, and has been beaten.
@@ -427,7 +428,7 @@ class Dispatcher:
                     not self._serves(flight.cand, hung) or self._excess(flight.cand) > 1):
                 continue  # the last: over --max-gbps
             busy = set(map(id, flight.refs.values()))
-            spare = [n for n in self.nodes.values() if n.alive and id(n) not in busy
+            spare = [n for n in self.nodes.values() if n.alive and (alone or id(n) not in busy)
                      and n.running < n.cpu and n.held + flight.unit.num_cpus <= n.limit
                      and n.mem_held + flight.unit.memory <= n.mem_limit()
                      and flight.unit.num_cpus <= self._left()
