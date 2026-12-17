@@ -376,20 +376,31 @@ class Dispatcher:
             if node.takes(now):
                 heapq.heappush(ready, (node.held / node.limit, i, node))
 
+    def _all_sent(self) -> bool:
+        """Whether no work waits for a node any more: what is left is out already."""
+        q = self.plan.queues
+        return not (any(q.count) or self.plan.waiting or self.plan.streams or any(
+            large.remaining for large in q.open.values()))
+
     def _speculate(self, now: float) -> None:
         """Near the end, give units running far past their prediction a twin: one, and only if
         doing the work twice gives what doing it once does. Parts may have one where the store
-        copies them: it puts the same bytes in the same place of the same upload."""
-        if self.listing.busy or self.ledger.remaining_fraction() > 0.05 or (
-                len(self.nodes) < 2 or self.route.rename):
+        copies them: it puts the same bytes in the same place of the same upload. There a twin
+        costs the nodes next to nothing, so the end begins once everything has been sent."""
+        stores = self.route.copy and not self.cfg.dst_dirs
+        if self.listing.busy or len(self.nodes) < 2 or self.route.rename or not (
+                self.ledger.remaining_fraction() <= 0.05 or (stores and self._all_sent())):
             return
         for flight in {id(f): f for f in self.flights.values()}.values():
             slow = now - flight.sent > 2 * flight.unit.predicted + 1
-            parts = flight.unit.queue == RANGE and self.route.copy and not self.cfg.dst_dirs
+            parts = flight.unit.queue == RANGE and stores
             files = flight.unit.queue < RANGE and not flight.unit.no_clobber
             if flight.done or flight.twinned or not slow or not (parts or files) or (
                     self._excess(flight.cand) > 1):  # over --max-gbps
                 continue
+            if any(self.ep_used.get(k, 0.0) + need > self.ep_res[k].cap
+                   for k, need in flight.cand.demand.items() if k.endswith("|ops")):
+                continue  # the store is busy enough with the units it has
             busy = set(map(id, flight.refs.values()))
             spare = [n for n in self.nodes.values() if n.alive and id(n) not in busy
                      and n.running < n.cpu and n.held + flight.unit.num_cpus <= n.limit
