@@ -77,8 +77,9 @@ source was modified after the destination was written.
 
 `never` leaves every existing file alone. On S3, Google Cloud Storage, Azure and most filesystems
 the write itself is conditional, so a file that someone else creates during the run isn't replaced
-either. fsspec stores only get a check just before the write, and so do files of 256 MiB or more on
-Google Cloud Storage, which has no conditional way to complete an upload.
+either. fsspec stores only get a check just before the write, and so do S3-compatible stores with
+`conditional=false`, and files of 256 MiB or more on Google Cloud Storage, which has no conditional
+way to complete an upload.
 
 ## What `sync` deletes
 
@@ -89,6 +90,7 @@ at the source finds nothing, and each name is looked up again just before it is 
 - Names the source has but can't copy, such as archived objects, FIFOs and skipped links.
 - Names under a source directory that can't be read or is a link. The directory is reported.
 - Names that differ from one at the source only in case, if the destination ignores case.
+- Files at the destination in an archive storage class or tier.
 - The run's own state directory and profile.
 
 If your filters select no files at the source, nothing is deleted, because an empty source is more

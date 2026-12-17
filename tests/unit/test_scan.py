@@ -79,6 +79,14 @@ def meta(rel: str, size: int = 10, mtime: float = 100.0, crc: int | None = None,
     return FileMeta(rel, size, mtime=mtime, changed=changed, crc32c=crc)
 
 
+def test_a_copy_in_an_archive_class_is_there() -> None:
+    """With storage_class=DEEP_ARCHIVE at the destination, every rerun sent every file again."""
+    copy = replace(meta("a", 10, mtime=200.0), special="archived")
+    assert not needs_copy(meta("a", 10), copy, CFG)
+    assert needs_copy(meta("a", 11), copy, CFG)
+    assert needs_copy(meta("a", 10), replace(copy, special="permission-denied"), CFG)
+
+
 def test_overwrite_policy() -> None:
     never = ScanConfig(overwrite="never", run_start=1e12)
     always = ScanConfig(overwrite="always", run_start=1e12)

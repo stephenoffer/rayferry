@@ -30,6 +30,7 @@ from azure.storage.blob import (
     BlobSasPermissions,
     BlobServiceClient,
     ContentSettings,
+    StandardBlobTier,
     generate_blob_sas,
 )
 from requests.adapters import HTTPAdapter
@@ -71,6 +72,17 @@ def _settings(attrs: Attrs) -> ContentSettings:
         content_disposition=attrs.get("content_disposition"),
         content_language=attrs.get("content_language"),
     )
+
+
+def _tier(name: str | None) -> dict[str, StandardBlobTier]:
+    """What to write a blob with to put it in this tier. The SDK takes no plain string."""
+    if not name:
+        return {}
+    for tier in StandardBlobTier:
+        if tier.value.lower() == name.lower():
+            return {"standard_blob_tier": tier}
+    raise ValueError(f"tier must be one of {', '.join(t.value for t in StandardBlobTier)}, "
+                     f"not {name!r}")
 
 
 def _metadata(attrs: Attrs, crc: int | None) -> dict[str, str]:
@@ -170,7 +182,7 @@ class Azure:
             service.credential, "account_name", "")  # as a connection string gives it
         self.container_name, self.prefix = container, prefix
         self.container = service.get_container_client(container)
-        self.tier = option(spec, "tier")
+        self.tier = _tier(option(spec, "tier"))
         # An account's name is its own only within one cloud.
         self.host = service.primary_hostname
         place = re.sub(r"^([^.-]+)(-secondary|-ipv6|-dualstack)+\.", r"\1.", self.host)
@@ -277,13 +289,12 @@ class Azure:
         self, rel: str, data: bytes, attrs: Attrs, meta: FileMeta, no_clobber: bool,
         crc: int | None,
     ) -> None:
-        kw: dict[str, Any] = {"standard_blob_tier": self.tier} if self.tier else {}
         try:
             # Azure has no CRC32C of its own; with --verify checksum it checks an MD5 per request.
             self._client(rel).upload_blob(
                 data, length=len(data), overwrite=not no_clobber, max_concurrency=1,
                 validate_content=crc is not None, content_settings=_settings(attrs),
-                metadata=_metadata(attrs, crc), **kw)
+                metadata=_metadata(attrs, crc), **self.tier)
         except (ResourceExistsError, ResourceModifiedError) as exc:
             if no_clobber:
                 raise FileExistsError(rel) from exc
@@ -313,13 +324,12 @@ class Azure:
         self, rel: str, upload_id: str, parts: Sequence[tuple[int, str, int, int | None]],
         attrs: Attrs, meta: FileMeta, crc: int | None, no_clobber: bool,
     ) -> None:
-        kw: dict[str, Any] = {"standard_blob_tier": self.tier} if self.tier else {}
         blob, blocks = self._client(rel), [etag for _, etag, _, _ in sorted(parts)]
         try:
             blob.commit_block_list(
                 [BlobBlock(block_id=block) for block in blocks],
                 content_settings=_settings(attrs), metadata=_metadata(attrs, crc),
-                **self._exists(rel, no_clobber), **kw)
+                **self._exists(rel, no_clobber), **self.tier)
         except (ResourceExistsError, ResourceModifiedError) as exc:
             if not no_clobber:
                 raise
@@ -337,7 +347,7 @@ class Azure:
 
     def _source(self, rel: str) -> tuple[str, dict[str, Any]]:
         """A URL the destination service can read, with whatever auth it needs."""
-        url = self._client(rel).url
+        url = self._client(rel).url.partition("?")[0]  # it ends in the SAS token, if there is one
         if self.account_key:
             sas = generate_blob_sas(self.account, self.container_name, self.key(rel),
                                     account_key=self.account_key,
@@ -352,7 +362,7 @@ class Azure:
     def copy(self, src: object, rel: str, meta: FileMeta, no_clobber: bool) -> None:
         assert isinstance(src, Azure)
         url, auth = src._source(rel)
-        kw: dict[str, Any] = {**auth}
+        kw: dict[str, Any] = {**auth, **self.tier}
         if meta.version:
             kw.update(source_etag=meta.version,
                       source_match_condition=MatchConditions.IfNotModified)

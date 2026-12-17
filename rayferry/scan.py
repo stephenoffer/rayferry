@@ -159,7 +159,7 @@ def from_table(table: pa.Table) -> list[FileMeta]:
 
 def needs_copy(src: FileMeta, dst: FileMeta | None, cfg: ScanConfig) -> bool:
     """Whether the overwrite policy wants this file sent."""
-    if dst is None or dst.special:
+    if dst is None or dst.special not in ("", "archived"):  # that one is there, in its own class
         return True
     if cfg.overwrite == "never":
         return False

@@ -50,7 +50,7 @@ rayferry copy /mnt/data az://container/data \
 | `sse`, `kms_key_id` | Server-side encryption, and the KMS key for it |
 | `bucket_key` | `true` uses an S3 Bucket Key, which saves KMS requests |
 | `sse_c_key_env` | Variable holding a customer-provided encryption key |
-| `conditional` | `false` for stores without conditional writes |
+| `conditional` | `false` for stores without conditional writes. `--overwrite never` then looks for the file just before each write. |
 | `checksums` | `false` for stores that reject CRC32C checksums. `true` sends one with every write to a store other than AWS, which AWS gets anyway. |
 | `max_object` | Largest object the store accepts, in bytes |
 | `max_pool`, `read_timeout` | Connections per worker process (128), and seconds to wait for data (120) |
@@ -75,7 +75,7 @@ rayferry copy /mnt/data az://container/data \
 | `account` | Storage account for `az://` addresses. `AZURE_STORAGE_ACCOUNT` works too. |
 | `account_url` | Full address of the account, such as a private one or an emulator |
 | `ca_bundle` | Path to a certificate bundle |
-| `tier` | Access tier for each blob written |
+| `tier` | Access tier for each blob written: `Hot`, `Cool`, `Cold` or `Archive` |
 | `account_key_env`, `sas_token_env`, `connection_string_env` | Variables holding a key, a SAS token or a connection string |
 
 Azure support is tested against the Azurite emulator, not yet against Azure itself.

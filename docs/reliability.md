@@ -76,7 +76,8 @@ file inside the source is reported and left where it is, because that file is mo
 
 - FIFOs, sockets and devices are reported and never opened.
 - Objects that need a restore before they can be read (S3 Glacier Flexible Retrieval, Glacier Deep
-  Archive and the Azure Archive tier) are reported and skipped.
+  Archive and the Azure Archive tier) are reported and skipped. On AWS, one that has been restored
+  is copied for as long as the restored copy lasts.
 - Two source names that would become one destination file are reported, never silently overwritten.
   That covers a key that is both a file and a folder, and names differing only in case on a
   filesystem that ignores it.
