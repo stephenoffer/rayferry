@@ -18,7 +18,7 @@ from rayferry.backends.base import shown
 from rayferry.backends.fsspec_ import Fsspec
 from rayferry.backends.posixfs import Posix
 from rayferry.ledger import Ledger
-from rayferry.meta import FileMeta, Spec
+from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec
 from rayferry.scan import (
     FILTERED,
     LIMITS,
@@ -282,6 +282,34 @@ class Listed:
         self.requests += 1
         found = [n for n in self.names if n > lo and (hi is None or n <= hi)]
         return [meta(n) for n in found[:limit]], len(found) >= limit
+
+
+class Throttled(Listed):
+    """A store listed by key range that refuses its first requests with a SlowDown."""
+
+    def __init__(self, names: list[str], refusals: int) -> None:
+        super().__init__(names)
+        self.refusals = refusals
+
+    def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
+        if self.refusals:
+            self.refusals -= 1
+            raise OSError("SlowDown")
+        return super().list_range(lo, hi, limit)
+
+    def classify(self, exc: BaseException) -> Classified:
+        return Classified(Kind.THROTTLED, Scope.ENDPOINT)
+
+
+def test_listing_waits_out_a_throttled_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One SlowDown failed a scan task, which Ray ran again at once: a few in a row, as a
+    destination busy with the run's own writes sends, failed the listing and stopped the run."""
+    monkeypatch.setattr("rayferry.worker.time.sleep", lambda _: None)
+    src = Throttled(["a", "b", "c"], refusals=4)
+    [page] = pages(cast(Any, src), Work(ranged=True), CFG, [])
+    assert [f.rel for f in page.files] == ["a", "b", "c"] and src.refusals == 0
+    dst = Throttled(["b", "c"], refusals=4)
+    assert [f.rel for f in _among(cast(Any, dst), "", ["a", "b", "c"])] == ["b", "c"]
 
 
 @given(st.lists(keys, unique=True, max_size=40), st.lists(keys, unique=True, max_size=40),
