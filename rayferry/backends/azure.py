@@ -56,6 +56,7 @@ from rayferry.backends.base import (
     secret,
     split_uri,
 )
+from rayferry.backends.net import share
 from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec, type_key
 
 _CRC_KEY = "rayferry_crc32c"
@@ -146,12 +147,12 @@ class Azure:
         account_url = option(spec, "account_url") or (  # blob storage's side of a Data Lake
             f"https://{account}.{rest.replace('dfs.', 'blob.', 1)}")
         account_url = account_url.rstrip("/")
-        session = requests.Session()
-        adapter = HTTPAdapter(pool_connections=64, pool_maxsize=POOL,
-                                                max_retries=0)
-        session.mount("https://", adapter)
-        session.mount("http://", adapter)
-        transport = _Transport(session=session, session_owner=False,
+        self.session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=64, pool_maxsize=POOL, max_retries=0)
+        share(adapter.poolmanager)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
+        transport = _Transport(session=self.session, session_owner=False,
                                connection_verify=option(spec, "ca_bundle") or True,
                                connection_timeout=10, read_timeout=120)
         # Whole parts in one request: by default the SDK reads 4 MiB at a time, one after another.
