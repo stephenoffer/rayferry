@@ -12,7 +12,16 @@ only the files that need work. Nobody has to compare two full listings. Copying 
 first ranges come back, while the rest are still being listed.
 
 S3 and Google Cloud Storage are split by key range, so a flat folder with a million files lists in
-parallel. Other stores are walked directory by directory.
+parallel. Other stores are walked directory by directory. When only the source is split this way,
+its files are looked up at the destination by name, so a huge folder there isn't listed to find a few
+of them.
+
+A directory with more than 100,000 entries on a filesystem is split by name between several tasks. In
+Azure and S3 Express such a folder is listed in parts, one after another. One task still lists the
+whole folder when neither end can look files up quickly, as between two Azure containers, and in
+every fsspec store. It needs memory for all of that folder's names.
+
+Listing pauses when 500,000 files are waiting, and goes on once half of them have been handed out.
 
 ## Group files by size
 

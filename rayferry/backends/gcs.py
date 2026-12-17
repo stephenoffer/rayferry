@@ -167,6 +167,10 @@ class GCS:
         dirs = [p[len(root):].rstrip("/") for p in sorted(prefixes)]
         return files, dirs
 
+    def list_some(self, rel_dir: str, rest: tuple[str, ...], limit: int,
+                  ) -> tuple[list[FileMeta], list[str], list[tuple[str, ...]]]:
+        raise NotImplementedError("GCS listings are ranged, not walked")
+
     def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
         root = self._base()
         # end_offset is exclusive, so ask for everything below hi's successor and stop past hi.

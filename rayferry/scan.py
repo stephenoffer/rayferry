@@ -2,8 +2,7 @@
 
 Each task merge-joins its own slice of both listings, so the driver never joins anything.
 Seekable stores (S3, GCS) are split into key ranges by bisection; the rest are walked by
-directory. Small files go back as Arrow tables (owned by the driver, rebuilt by Ray from
-lineage if a node is lost); large files come back as a short list.
+directory. Small files go back as Arrow tables, large ones as a short list.
 """
 
 from __future__ import annotations
@@ -11,9 +10,11 @@ from __future__ import annotations
 import fnmatch
 import json
 import time
+from bisect import bisect_right
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from itertools import groupby
 from typing import NamedTuple
 
 import pyarrow as pa
@@ -26,8 +27,12 @@ from rayferry.pack import LIMITS, queue_of
 from rayferry.roots import confirm, leads_inside, local_root
 
 BUDGET = 20_000  # keys one task lists before handing the rest back
+LEAP = 999  # keys listed at a time beside a source page: one request, on S3 and on GCS
 CLOCK_SLACK = 5.0  # seconds that the clocks of two stores, and of the driver, may differ
 WALK_CHUNK = 16  # directories handed to one follow-up task
+SPLIT = 100_000  # entries of one directory from which several tasks list it
+FEW = 8  # files looked up singly in a folder, rather than by listing it
+NAMES = 1_000  # names one task looks for, of a list of files to copy
 LOW, BASE, WIDTH = 0x20, 0x7E - 0x20 + 3, 6  # printable ASCII digits for range boundaries
 
 
@@ -38,6 +43,8 @@ class Work:
     hi: str | None = None
     ranged: bool = False
     budget: int = BUDGET
+    names: tuple[str, ...] = ()  # range mode: only these, sorted
+    rest: tuple[str, ...] = ()  # walking: of the one directory in dirs, only this part
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +73,7 @@ class ScanConfig:
     modified_after: float = 0.0  # epoch seconds (--max-age)
     modified_before: float | None = None  # (--min-age)
     files: frozenset[str] | None = None  # --files-from: only these paths
+    folders: frozenset[str] | None = None  # and the directories on the way to them
 
 
 @dataclass
@@ -287,27 +295,51 @@ class Page(NamedTuple):
     files: list[FileMeta]
     dirs: list[str]  # walking: the subdirectories
     at: str = ""  # walking: the directory
-    hi: str | None = None  # by range: the last key this page speaks for
+    part: bool = False  # walking: only some of its files, perhaps of very many
 
 
-def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work]) -> Iterator[Page]:
+def starts(b: Backend, cfg: ScanConfig) -> list[Work]:
+    """Where to begin listing a store, for what the filters can select in it."""
+    if not b.caps.seekable:
+        return [Work(dirs=("",))]
+    if cfg.single:  # just the keys around that name
+        return [Work(lo=cfg.single[:-1], hi=cfg.single, ranged=True)]
+    if cfg.files is None:
+        return [Work(dirs=("",), ranged=True)]
+    names = sorted(n for n in cfg.files if shown(n) == n  # others no key can be
+                   and len(f"{b.prefix}/{n}".encode()) <= b.caps.key_limit)
+    return [Work(names=tuple(names[i:i + NAMES]), ranged=True)
+            for i in range(0, len(names), NAMES)]
+
+
+def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
+          split: bool = True) -> Iterator[Page]:
     """List a piece of work up to its budget, one directory or one range of keys at a time,
-    and add what remains of it to left."""
+    and add what remains of it to left. split: a huge directory need not come as one page."""
+    if work.names:
+        yield Page(_among(b, "", list(work.names)), [])
+        return
+    if cfg.single and not work.ranged:  # its directory may hold millions of others
+        found = b.head(cfg.single)
+        yield Page([found] if found else [], [], part=True)
+        return
     if work.ranged:
         files, more = b.list_range(work.lo, work.hi, work.budget)
         if more:
             left += [Work(lo=lo, hi=hi, ranged=True, budget=work.budget)
                      for lo, hi in pieces(files[0].rel, files[-1].rel, work.hi)]
-        yield Page(files, [], hi=files[-1].rel if more else work.hi)
+        yield Page(files, [])
         return
     stack, listed, deadline = list(work.dirs), 0, time.monotonic() + 10.0
+    rest = work.rest
     while stack and listed < work.budget and time.monotonic() < deadline:
         at = stack.pop()
-        files, dirs = b.list_dir(at)
-        if cfg.single:
-            files, dirs = [f for f in files if f.rel == cfg.single], []
-        dirs = [d for d in dirs if not _under(d, cfg.skip, cfg)]
-        yield Page(files, dirs, at)
+        files, dirs, more = b.list_some(at, rest, SPLIT if split else 1 << 62)
+        left += [Work(dirs=(at,), budget=work.budget, rest=part) for part in more]
+        dirs = [d for d in dirs if not _under(d, cfg.skip, cfg)
+                and (cfg.folders is None or d in cfg.folders)]
+        yield Page(files, dirs, at, part=bool(rest or more))
+        rest = ()
         listed += len(files)
         stack.extend(dirs)
     left += [Work(dirs=tuple(stack[i:i + WALK_CHUNK]), budget=work.budget)
@@ -317,18 +349,64 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work]) -> Iterator
 def _beside(dst: Backend, page: Page, work: Work, cfg: ScanConfig) -> list[FileMeta]:
     """The destination's side of a source page, by the cheapest means the store offers. Files
     that cannot be written there are only reported: looking for some of their names fails."""
-    files = [f for f in page.files if not _problem(f, cfg, set())]
-    if not work.ranged:
-        return dst.list_dir(page.at)[0] if files else []
+    rels = sorted(f.rel for f in page.files
+                  if wanted(f.rel, cfg) and not _problem(f, cfg, set()))
+    if not rels:
+        return []
+    if not work.ranged and not page.part:
+        return dst.list_dir(page.at)[0]
     if dst.caps.seekable:
-        return dst.list_range(work.lo, page.hi, 1 << 62)[0]
-    if cfg.dst_posix:
-        out: list[FileMeta] = []
-        for rel_dir in sorted({parent(f.rel) for f in files}):
-            out.extend(dst.list_dir(rel_dir)[0])
-        return out
+        return _among(dst, work.lo, rels)
+    n = len(rels) // 16 + 1
     with ThreadPoolExecutor(16) as pool:
-        return [m for m in pool.map(dst.head, [f.rel for f in files]) if m is not None]
+        found = pool.map(lambda i: _look(dst, rels[i:i + n]), range(0, len(rels), n))
+        return [f for part in found for f in part]
+
+
+def _before(name: str) -> str:
+    """Something that sorts before this name, with little or nothing between the two. Never
+    longer than a key can be."""
+    head, last = name[:-1], name[-1:]
+    return f"{head}{chr(ord(last) - 1)}~" if " " < last <= "~" and len(name) < 200 else head
+
+
+def _among(dst: Backend, lo: str, rels: list[str]) -> list[FileMeta]:
+    """Which of these names, sorted and all after lo, a store listed by key range has. What
+    lies between two of them is leapt over once it fills a request."""
+    out: list[FileMeta] = []
+    asked, i, more = set(rels), 0, True
+    while more and i < len(rels):
+        files, more = dst.list_range(max(lo, _before(rels[i])), rels[-1], LEAP)
+        out += [f for f in files if f.rel in asked]
+        if files:
+            lo = files[-1].rel
+            i = bisect_right(rels, lo)
+    return out
+
+
+def _look(dst: Backend, rels: list[str]) -> list[FileMeta]:
+    """Which of these files, sorted, are there, each looked up by name: its folder may hold
+    millions of others. A folder that is not there is looked for once."""
+    out: list[FileMeta] = []
+    for at, group in groupby(rels, parent):
+        names, there = list(group), False
+        asked = set(names)
+        if not dst.caps.dirs and len(names) > FEW:  # a folder is no more than what is in it
+            files, _, more = dst.list_some(at, (), LEAP)
+            if not more:
+                out += [f for f in files if f.rel in asked]
+                continue
+        for rel in names:
+            try:
+                found = dst.head(rel)
+            except PermissionError:
+                found = FileMeta(rel, 0, special="permission-denied")
+            if found is not None:
+                out.append(found)
+            elif dst.caps.dirs and not there and dst.head(at) is None:
+                break
+            there = True
+    return out
 
 
 @ray.remote(num_returns=2)
@@ -337,7 +415,10 @@ def scan_task(src: Spec, dst: Spec, work: Work, cfg: ScanConfig) -> tuple[pa.Tab
     out = _Collector()
     s, d = open_backend(src), open_backend(dst)
     root = local_root(src)
-    for page in pages(s, work, cfg, out.info.work):
+    # Where only pages in turn can be asked for at both ends, as between two Azure containers,
+    # to look each file up would take longer than to list all of the directory at each.
+    split = s.caps.dirs or d.caps.dirs or d.caps.seekable
+    for page in pages(s, work, cfg, out.info.work, split):
         files = page.files
         if cfg.move and root is not None:  # moving its target away would break the link
             files = [replace(f, special="link-into-source") if (

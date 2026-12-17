@@ -219,22 +219,32 @@ class Azure:
         return [self._meta(b.name[len(root):], b) for b in page]
 
     def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
+        return self.list_some(rel_dir, (), 1 << 62)[:2]
+
+    def list_some(self, rel_dir: str, rest: tuple[str, ...], limit: int,
+                  ) -> tuple[list[FileMeta], list[str], list[tuple[str, ...]]]:
         root = f"{self.prefix}/" if self.prefix else ""
         base = join(self.prefix, rel_dir)
         base = f"{base}/" if base else ""
         files: list[FileMeta] = []
         dirs: list[str] = []
-        for item in self.container.walk_blobs(name_starts_with=base or None, delimiter="/",
-                                              include=["metadata"]):
-            if isinstance(item, BlobPrefix) and item.name == f"{base}/":
-                # Names such as "a//b": no folder has an empty name, so take all of them now.
-                files += [self._meta(b.name[len(root):], b) for b in self.container.list_blobs(
-                    name_starts_with=item.name, include=["metadata"])]
-            elif isinstance(item, BlobPrefix):
-                dirs.append(item.name[len(root):].rstrip("/"))
-            elif item.name != base:
-                files.append(self._meta(item.name[len(root):], item))
-        return files, dirs
+        found: Any = self.container.walk_blobs(
+            name_starts_with=base or None, delimiter="/", include=["metadata"],
+            results_per_page=min(limit, 5000)).by_page(*rest)
+        for page in found:
+            for item in page:
+                if isinstance(item, BlobPrefix) and item.name == f"{base}/":
+                    # Names such as "a//b": no folder has an empty name, so take all of them now.
+                    files += [self._meta(b.name[len(root):], b) for b in self.container.list_blobs(
+                        name_starts_with=item.name, include=["metadata"])]
+                elif isinstance(item, BlobPrefix):
+                    dirs.append(item.name[len(root):].rstrip("/"))
+                elif item.name != base:
+                    files.append(self._meta(item.name[len(root):], item))
+            if len(files) + len(dirs) >= limit:
+                break
+        token: str | None = found.continuation_token
+        return files, dirs, [(token,)] if token else []
 
     def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
         raise NotImplementedError("Azure listings are walked, not ranged")

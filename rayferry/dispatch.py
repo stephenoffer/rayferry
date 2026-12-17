@@ -7,6 +7,7 @@ and the endpoints have left.
 
 from __future__ import annotations
 
+import heapq
 import logging
 import math
 import os
@@ -202,8 +203,7 @@ class Dispatcher:
     def _work_left(self, cand: Candidate) -> float:
         q = self.plan.queues
         if cand.queue == RANGE:
-            return sum(lg.remaining for lg in q.open.values()) + sum(
-                -s for s, _, _ in self.plan.waiting)
+            return sum(lg.remaining for lg in q.open.values()) + self.plan.waiting_bytes
         return q.bytes[cand.queue] + q.count[cand.queue] * 256 * 1024
 
     def _excess(self, cand: Candidate) -> float:
@@ -360,16 +360,21 @@ class Dispatcher:
         if not self.listing.busy and not self.claimed:
             self.claimed = True
             self.plan.finish_earlier(self.src.caps.delete_batch)
-        for _ in range(1000):
-            open_nodes = [n for n in self.nodes.values() if n.takes(now)]
-            choice = None
-            for node in sorted(open_nodes, key=lambda n: n.held / n.limit):
-                choice = self._choose(node, now)
-                if choice is not None:
-                    self._send(node, choice[0], now)
-                    break
+        # The least busy node first. One that finds nothing it has room for is not asked again
+        # this time: each unit that goes out leaves less room, and fewer files.
+        ready = [(n.held / n.limit, i, n) for i, n in enumerate(self.nodes.values())
+                 if n.takes(now)]
+        heapq.heapify(ready)
+        sent = 0
+        while ready and sent < 1000:
+            _, i, node = heapq.heappop(ready)
+            choice = self._choose(node, now)
             if choice is None:
-                return
+                continue
+            self._send(node, choice[0], now)
+            sent += 1
+            if node.takes(now):
+                heapq.heappush(ready, (node.held / node.limit, i, node))
 
     def _speculate(self, now: float) -> None:
         """Near the end, give units running far past their prediction a twin: one, and only if

@@ -50,7 +50,8 @@ Unsure = dict[str, str]  # a path at the source -> why what is under it is not k
 def mirror(disp: Any, max_delete: int | None) -> None:
     """Delete what the source lacks, among what the filters select, and count it as removed
     (or what would be, in a dry run). A refusal is recorded as a failure, so the run says why."""
-    ledger, args = disp.ledger, (disp.src.spec, disp.dst.spec, disp.cfg)
+    cfg = disp.cfg if disp.cfg.files is None else ray.put(disp.cfg)  # once for all tasks
+    ledger, args = disp.ledger, (disp.src.spec, disp.dst.spec, cfg)
     if ledger.counts["failed"] or not disp.plan.empty():
         log.warning("not deleting what the source lacks: the copy did not finish cleanly")
         return
@@ -143,11 +144,14 @@ def _compare(src: Spec, dst: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Tabl
     confirm(src, dst)
     s, d = open_backend(src), open_backend(dst)
     found, extra = Found(), list[FileMeta]()
-    # Seen from the destination, what to leave out is what lies inside it.
-    here = replace(cfg, skip=cfg.reserved)
+    # Seen from the destination, what to leave out is what lies inside it. All the rest is
+    # listed, whatever the filters select: the source's marker may be anywhere.
+    here = replace(cfg, skip=cfg.reserved, folders=None)
     # The driver's marker at a local source, and at a local destination under the same name.
     mark, own = src.seen.mark if src.seen else "", dst.seen.mark if dst.seen else ""
-    for page in pages(d, work, here, found.work):
+    # Names are looked up one by one, or by range, or else by listing their whole directory.
+    split = s.caps.seekable or local_root(src) is not None
+    for page in pages(d, work, here, found.work, split):
         if mark and any(f.rel.rpartition("/")[2] == mark and f.rel != own for f in page.files):
             return to_table([]), Found(nested=True)
         have = {f.rel: f for f in page.files if not f.special and not f.rel.endswith("/")

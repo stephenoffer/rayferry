@@ -140,6 +140,27 @@ def test_a_sync_stops_if_its_source_turns_up_at_the_destination(
     (dst / "gone" / args[0].seen.mark).write_text("")
     table, found = compare(args)
     assert found.nested and not found.count and not table.num_rows
+    # A list of files narrows what is copied, not where the marker is looked for.
+    few = replace(CFG, files=frozenset({"old"}), folders=frozenset())
+    assert compare((*args[:2], few))[1].nested
+
+
+def test_a_destination_folder_listed_in_parts_gives_the_same_files_to_delete(
+        roots: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    src, dst, args = roots
+    for i in range(40):
+        (dst / f"f{i:02d}").write_text("x")
+        if i % 3:
+            (src / f"f{i:02d}").write_text("x")
+    monkeypatch.setattr("rayferry.scan.SPLIT", 4)
+    monkeypatch.setattr("rayferry.backends.posixfs.SAMPLED", 2)
+    todo, gone, tasks = [Work(dirs=("",))], list[str](), 0
+    while todo:
+        table, found = cast(Any, sync._compare)._function(*args, todo.pop())
+        assert found.count == table.num_rows and not found.nested and not found.unsure
+        gone, todo, tasks = gone + table["rel"].to_pylist(), todo + found.work, tasks + 1
+    assert tasks > 3 and sorted(gone) == sorted(
+        ["old", "d/old", "gone/x", *(f"f{i:02d}" for i in range(0, 40, 3))])
 
 
 def delete(args: tuple[Spec, Spec, ScanConfig], table: Any) -> Any:

@@ -102,6 +102,33 @@ def test_max_connections_holds_for_the_whole_cluster(sim: Sim, most: int) -> Non
     assert 0.6 * most < threads <= most
 
 
+def test_a_node_without_room_is_not_asked_again_for_each_unit(
+        sim: Sim, monkeypatch: pytest.MonkeyPatch) -> None:
+    d, sent = sim(nodes=3)
+    d.nodes["0"].running, d.nodes["0"].mem_held = 1, 1 << 60
+    d.plan.add(small(200_000))
+    d._share()
+    asked, choose = list[str](), d._choose
+
+    def noted(node: Node, now: float) -> Any:
+        asked.append(node.id)
+        return choose(node, now)
+
+    monkeypatch.setattr(d, "_choose", noted)
+    d._fill(1.0)
+    assert len(sent) > 4 and asked.count("0") == 1
+
+
+def test_bytes_that_wait_are_counted_as_files_come_and_go(sim: Sim) -> None:
+    d, _ = sim()
+    d.plan.add([FileMeta(f"b{i}", (i + 1) * GiB, version="v") for i in range(40)])
+    assert d.plan.waiting_bytes == sum(range(41)) * GiB
+    d._share()
+    d._fill(1.0)
+    assert 0 < len(d.plan.waiting) < 40
+    assert d.plan.waiting_bytes == sum(f.size for _, _, f in d.plan.waiting)
+
+
 def test_listings_count_against_max_cpus(sim: Sim) -> None:
     d, sent = sim(nodes=8, max_cpus=4)
     d.plan.add(small(200_000))

@@ -1,7 +1,10 @@
 import itertools
+import os
 import random
+import tempfile
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 
 import pyarrow as pa
@@ -9,6 +12,8 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from rayferry import _filters
+from rayferry.backends import posixfs
 from rayferry.backends.base import shown
 from rayferry.backends.fsspec_ import Fsspec
 from rayferry.backends.posixfs import Posix
@@ -19,12 +24,17 @@ from rayferry.scan import (
     Page,
     ScanConfig,
     Work,
+    _among,
+    _before,
     _beside,
     _Collector,
+    _look,
     covers,
     from_table,
     needs_copy,
+    pages,
     pieces,
+    starts,
     to_table,
     wanted,
 )
@@ -179,6 +189,190 @@ def test_a_name_that_cannot_be_written_is_not_looked_for(rel: str, tmp_path: Pat
     walked = Fsspec(Spec(f"local://{tmp_path}"))
     found = _beside(walked, Page(src, []), Work(ranged=True), replace(cfg, dst_posix=False))
     assert [f.rel for f in found] == ["a/f"]
+
+
+class Listed:
+    """A store listed by key range that counts its requests."""
+
+    def __init__(self, names: list[str]) -> None:
+        self.names, self.requests, self.prefix = sorted(names), 0, "p"
+        self.caps = SimpleNamespace(seekable=True, key_limit=1024)
+
+    def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
+        self.requests += 1
+        found = [n for n in self.names if n > lo and (hi is None or n <= hi)]
+        return [meta(n) for n in found[:limit]], len(found) >= limit
+
+
+@given(st.lists(keys, unique=True, max_size=40), st.lists(keys, unique=True, max_size=40),
+       st.integers(1, 5))
+@settings(max_examples=300, deadline=None)
+def test_the_names_found_beside_a_page_are_those_both_sides_have(
+        src: list[str], dst: list[str], leap: int) -> None:
+    both = sorted({*src[:len(src) // 2], *dst})
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("rayferry.scan.LEAP", leap)
+        store = Listed(both)
+        found = [f.rel for f in _among(cast(Any, store), "", sorted(src))] if src else []
+    assert found == sorted(set(src) & set(both))
+
+
+@given(keys)
+def test_a_leap_lands_before_the_name_it_is_for(name: str) -> None:
+    assert _before(name) < name
+
+
+def test_what_lies_between_two_source_keys_is_not_listed() -> None:
+    """Every key of the destination up to the end of the range was listed and kept, though the
+    source had a handful there, or none."""
+    store = Listed([f"k/{i:07d}" for i in range(50_000)])
+    page = Page([meta("k/0000000"), meta("k/0049999"), meta("z")], [])
+    assert [f.rel for f in _beside(cast(Any, store), page, Work(ranged=True), CFG)] == [
+        "k/0000000", "k/0049999"]
+    assert store.requests <= 3
+    store.requests = 0
+    only = replace(CFG, include=("*.txt",))
+    assert _beside(cast(Any, store), page, Work(ranged=True), only) == []
+    assert _beside(cast(Any, store), Page([], []), Work(ranged=True), CFG) == []
+    assert store.requests == 0
+
+
+def test_a_list_of_files_is_looked_up_and_not_filtered_out_of_everything(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Three files out of a bucket of a billion took a listing of the billion."""
+    names = frozenset({"k/0000007", "k/0040000", "none", "x" * 1100, "odd\udce9"})
+    store = Listed([f"k/{i:07d}" for i in range(50_000)])
+    cfg = replace(CFG, files=names)
+    [work] = starts(cast(Any, store), cfg)
+    [page] = pages(cast(Any, store), work, cfg, left := [])
+    assert [f.rel for f in page.files] == ["k/0000007", "k/0040000"]
+    assert store.requests <= 3 and not left
+    monkeypatch.setattr("rayferry.scan.NAMES", 2)
+    assert [w.names for w in starts(cast(Any, store), cfg)] == [
+        ("k/0000007", "k/0040000"), ("none",)]
+    # Elsewhere, only the directories on the way to them are listed.
+    for rel in ("a/b/wanted", "a/c/other", "d/other", "top"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("")
+    cfg = ScanConfig("always", 0, **_filters([], [], 0, None, None, None, ["a/b/wanted", "top"]))
+    [work] = starts(tree := Posix(Spec(str(tmp_path))), cfg)
+    assert sorted(p.at for p in pages(tree, work, cfg, [])) == ["", "a", "a/b"]
+
+
+def test_one_file_is_looked_up_and_its_folder_not_listed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "f").write_text("xyz")
+    (tmp_path / "link").symlink_to("f")
+    monkeypatch.setattr(Posix, "list_some", None)
+    for name, options, special in (("f", (), ""), ("link", (), ""),
+                                   ("link", (("symlinks", "skip"),), "symlink")):
+        store, cfg = Posix(Spec(str(tmp_path), options)), replace(CFG, single=name)
+        [work] = starts(store, cfg)
+        [page] = pages(store, work, cfg, [])
+        assert [(f.rel, f.special) for f in page.files] == [(name, special)]
+        assert [f.rel for f in _beside(store, page, work, cfg)] == ([] if special else [name])
+
+
+def test_files_are_looked_up_by_name_in_a_destination_folder(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The whole folder was listed for each page of keys that had a file in it."""
+    (tmp_path / "big").mkdir()
+    (tmp_path / "big" / "f").write_text("xyz")
+    (tmp_path / "file").write_text("")
+    looked: list[str] = []
+    head = Posix.head
+
+    def counted(self: Posix, rel: str) -> FileMeta | None:
+        looked.append(rel)
+        return head(self, rel)
+
+    monkeypatch.setattr(Posix, "head", counted)
+    monkeypatch.setattr(Posix, "list_some", None)
+    src = [meta("big/f"), meta("big/g"), meta("file/x"),
+           *(meta(f"none/{i}") for i in range(100)), meta("zz")]
+    cfg = ScanConfig("if-different", 0, dst_posix=True, dst_dirs=True, max_key=4095)
+    found = _beside(Posix(Spec(str(tmp_path))), Page(src, []), Work(ranged=True), cfg)
+    assert [(f.rel, f.size) for f in found] == [("big/f", 3)]
+    assert len(looked) < 50  # a folder that is not there is not asked about for each file
+
+
+def test_files_are_found_in_a_store_that_has_no_folders() -> None:
+    """Azure has no "a" to find when "a/new" is not there, so "a/old" was taken to be missing
+    too, and copied again."""
+    class Flat:
+        caps = SimpleNamespace(seekable=False, dirs=False)
+
+        def __init__(self, names: list[str]) -> None:
+            self.names, self.looked = names, 0
+
+        def head(self, rel: str) -> FileMeta | None:
+            self.looked += 1
+            return meta(rel) if rel in self.names else None
+
+        def list_some(self, at: str, rest: Any, limit: int) -> Any:
+            self.looked += 1
+            return [meta(n) for n in self.names[:limit]], [], [("more",)] if len(
+                self.names) > limit else []
+
+    few, many = ["a/new", "a/old"], [f"a/{i:04d}" for i in range(50)]
+    for there, asked, looks in ((["a/old"], few, 2), (many[:3], many, 1),
+                                ([f"a/{i:04d}" for i in range(2000)], many, 51)):
+        store = Flat(there)
+        found = _look(cast(Any, store), asked)
+        assert [f.rel for f in found] == [n for n in asked if n in there]
+        assert store.looked == looks
+
+
+@given(st.sets(st.text("abcXYZ019_.", min_size=1, max_size=6).filter(lambda n: n.strip(".")),
+               max_size=60), st.integers(1, 20))
+@settings(max_examples=60, deadline=None)
+def test_a_huge_directory_is_shared_out_and_nothing_is_left_out(
+        names: set[str], split: int) -> None:
+    """Ten million files in one directory were one task's work, and all in its memory."""
+    with tempfile.TemporaryDirectory() as tmp, pytest.MonkeyPatch.context() as patch:
+        have = {n.lower(): n for n in names}.values()  # a Mac's disk ignores case
+        for i, name in enumerate(have):
+            (Path(tmp) / name).mkdir() if i % 5 == 0 else (Path(tmp) / name).touch()
+        patch.setattr("rayferry.scan.SPLIT", split)
+        patch.setattr(posixfs, "SAMPLED", 2)
+        store, cfg = Posix(Spec(tmp)), replace(CFG, dst_dirs=True)
+        todo, seen, parts = [Work(dirs=("",))], list[str](), 0
+        while todo:
+            for page in pages(store, todo.pop(), cfg, todo):
+                seen += [f.rel for f in page.files] + page.dirs
+                parts += page.part
+        assert sorted(seen) == sorted(have)
+        assert bool(parts) == (len(have) > split)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read and write anything")
+def test_a_folder_that_cannot_be_searched_does_not_stop_the_listing(tmp_path: Path) -> None:
+    (tmp_path / "shut").mkdir()
+    (tmp_path / "shut").chmod(0)
+    cfg = ScanConfig("if-different", 0, dst_posix=True, dst_dirs=True, max_key=4095)
+    try:
+        [found] = _beside(Posix(Spec(str(tmp_path))), Page([meta("shut/f")], []),
+                          Work(ranged=True), cfg)
+    finally:
+        (tmp_path / "shut").chmod(0o700)
+    assert found.special == "permission-denied" and needs_copy(meta("shut/f"), found, cfg)
+
+
+def test_only_blocks_that_are_all_zeros_are_left_as_holes(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    block, written, write = posixfs._BLOCK, list[int](), posixfs._write_all
+
+    def noted(fd: int, data: Any, offset: int) -> None:
+        written.append(offset // block)
+        write(fd, data, offset)
+
+    monkeypatch.setattr(posixfs, "_write_all", noted)
+    data = bytearray(6 * block + 10)  # blocks 0, 3, 5 and the short last one stay zeros
+    data[2 * block - 1] = data[2 * block] = data[4 * block + 7] = 1
+    with open(tmp_path / "f", "w+b") as out:
+        out.truncate(len(data))
+        posixfs._write_holes(out.fileno(), bytes(data), 0)
+    assert written == [1, 2, 4] and (tmp_path / "f").read_bytes() == data
 
 
 def test_a_name_that_is_not_utf8_is_reported_in_a_form_that_is() -> None:

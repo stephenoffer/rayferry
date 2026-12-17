@@ -254,11 +254,18 @@ class S3:
         return self.list_range("", None, 1000)[0]
 
     def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
+        return self.list_some(rel_dir, (), 1 << 62)[:2]
+
+    def list_some(self, rel_dir: str, rest: tuple[str, ...], limit: int,
+                  ) -> tuple[list[FileMeta], list[str], list[tuple[str, ...]]]:
         root, base = self._base(), self._base(rel_dir)
         files: list[FileMeta] = []
         dirs: list[str] = []
         pages = self.client.get_paginator("list_objects_v2").paginate
-        for page in pages(Bucket=self.bucket, Prefix=base, Delimiter="/", **self.read_kw):
+        kw: dict[str, Any] = {"ContinuationToken": rest[0]} if rest else {}
+        token, listed = None, 0
+        for page in pages(Bucket=self.bucket, Prefix=base, Delimiter="/",
+                          MaxKeys=min(limit, 1000), **kw, **self.read_kw):
             files += [self._meta(o["Key"][len(root):], o) for o in page.get("Contents", [])
                       if o["Key"] != base]
             for prefix in (p["Prefix"] for p in page.get("CommonPrefixes", [])):
@@ -269,7 +276,11 @@ class S3:
                 for below in pages(Bucket=self.bucket, Prefix=prefix, **self.read_kw):
                     files += [self._meta(o["Key"][len(root):], o)
                               for o in below.get("Contents", [])]
-        return files, dirs
+            token = page.get("NextContinuationToken")
+            listed += page.get("KeyCount", 0)
+            if listed >= limit:
+                break
+        return files, dirs, [(token,)] if token else []
 
     def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
         root = self._base()
