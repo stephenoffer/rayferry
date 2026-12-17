@@ -4,7 +4,7 @@ from typing import Any
 import pytest
 
 import rayferry
-from rayferry import cluster
+from rayferry import cluster, probe
 from rayferry.probe import write_speed
 
 
@@ -62,6 +62,27 @@ def test_a_node_runs_at_most_one_unit_per_cpu() -> None:
     assert node.takes(0.0)
     node.running = 32
     assert not node.takes(0.0)
+
+
+@pytest.mark.parametrize(("limits", "most"), [
+    ({"threads": 4096}, 64), ({"files": 1024}, 924), ({"threads": 8, "files": 64}, 1)])
+def test_a_unit_keeps_to_the_nodes_limits_on_threads_and_files(limits: dict[str, Any],
+                                                               most: int) -> None:
+    """32 units of 512 threads are 16,384, and some containers allow 4,096 in all: the units
+    that found no more threads would fail, and be sent again as they were."""
+    node = cluster.new_node(cluster.NodeInfo("n", 32, 1e11, ""), None,
+                            cluster.Preflight(ok=True, mem_limit=10**11, **limits))
+    assert node.threads == most
+
+
+def test_a_containers_limit_on_threads_is_read(tmp_path: Path,
+                                               monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(probe, "CGROUP", str(tmp_path))
+    free = probe._thread_limits()[0]
+    (tmp_path / "pids.max").write_text("max\n")
+    assert probe._thread_limits()[0] == free
+    (tmp_path / "pids.max").write_text("77\n")
+    assert probe._thread_limits()[0] == min(free, 77)
 
 
 def test_a_local_destinations_write_speed_is_measured(tmp_path: Path) -> None:

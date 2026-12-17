@@ -192,13 +192,14 @@ class Dispatcher:
         if self.route.copy and ops and math.isfinite(ops.cap):  # a disk has no such limit
             cpus = sum(n.cpu for n in self.nodes.values()) or 1.0  # all nodes may be lost
             most = min(POOL, max(most, int(ops.cap * TARGET / cpus)))
-        if self.max_connections is not None:  # a share for each node
-            most = min(most, max(1, self.max_connections // max(1, len(self.nodes))))
-        return most
+        if self.max_connections is not None:  # a share for each node, in units that fill it
+            share = max(1, self.max_connections // max(1, len(self.nodes)))
+            most = min(most, max(COPY_THREADS, share // 4), share)
+        return min(most, self.src.caps.pool, self.dst.caps.pool)
 
     def _candidates(self, node: cluster.Node) -> list[Candidate]:
         q, plan, route, model = self.plan.queues, self.plan, self.route, self.model
-        most = self._most_threads()
+        most = min(self._most_threads(), node.threads)
         out = [meta_candidate(q, route, model, most)] if q.meta else []
         budget, proc, target = node.mem_budget(), node.unit_cap(byte_dims(route)), self._target()
         if self.capped:
@@ -430,6 +431,7 @@ class Dispatcher:
                      and n.running < n.cpu and n.held + flight.unit.num_cpus <= n.limit
                      and n.mem_held + flight.unit.memory <= n.mem_limit()
                      and flight.unit.num_cpus <= self._left()
+                     and flight.unit.threads <= n.threads
                      and self._connects(flight.unit.threads)]
             if spare:
                 flight.twinned = True

@@ -57,6 +57,7 @@ class Caps:
     dirs: bool = False  # names are paths through real directories, where ".." means something
     always_crc: bool = False  # is sent that CRC32C with every write, --verify checksum or not
     checks: bool = True  # a write that comes with a CRC32C fails if something else arrived
+    pool: int = POOL  # connections kept: a thread without one makes a new one for each request
 
 
 class Writer(Protocol):

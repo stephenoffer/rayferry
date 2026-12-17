@@ -10,6 +10,7 @@ import contextlib
 import glob
 import os
 import posixpath
+import resource
 import shutil
 import time
 import uuid
@@ -29,6 +30,7 @@ from rayferry.worker import patiently
 
 CGROUP = "/sys/fs/cgroup"
 SYS_NET = "/sys/class/net"
+MANY = 1 << 30  # where there is no limit
 
 
 def _read(path: str) -> str | None:
@@ -69,6 +71,14 @@ def _cpu_limit() -> float:
     if q and p and q.strip().lstrip("-").isdigit() and int(q) > 0:
         return int(q) / int(p)
     return float(psutil.cpu_count() or 1)
+
+
+def _thread_limits() -> tuple[int, int]:
+    """(threads that may exist here, of all processes, files that one process may open)."""
+    tasks = (_read(f"{CGROUP}/pids.max") or _read(f"{CGROUP}/pids/pids.max") or "").strip()
+    user, files = (n if 0 <= n < MANY else MANY for n in (
+        resource.getrlimit(r)[0] for r in (resource.RLIMIT_NPROC, resource.RLIMIT_NOFILE)))
+    return min(user, int(tasks) if tasks.isdigit() else MANY), files
 
 
 def _memory() -> tuple[int, int]:
@@ -126,6 +136,8 @@ class Preflight:
     errors: list[str] = field(default_factory=list)
     cpu_limit: float = 1.0
     mem_limit: int = 0
+    threads: int = MANY  # that may exist on the node
+    files: int = MANY  # that one process may have open
     nic_bps: float = 0.0
     free: int | None = None
     disk_w_bps: float | None = None  # measured write speed of a local destination
@@ -237,7 +249,9 @@ class NodeProbe:
                   samples: Sequence[FileMeta] = (), deletes: bool = False) -> Preflight:
         """Check this node against both stores; write=False (a dry run) changes neither. samples:
         files of the source to try to read. deletes: for a sync or a move."""
-        out = Preflight(ok=True, cpu_limit=_cpu_limit(), mem_limit=_memory()[1])
+        threads, files = _thread_limits()
+        out = Preflight(ok=True, cpu_limit=_cpu_limit(), mem_limit=_memory()[1],
+                        threads=threads, files=files)
         speeds = [s.speed for name, s in psutil.net_if_stats().items() if s.isup and
                   name != "lo" and s.speed > 0]
         out.nic_bps = max(speeds, default=0) * 1e6 / 8

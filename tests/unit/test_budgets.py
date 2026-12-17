@@ -102,6 +102,16 @@ def test_max_connections_holds_for_the_whole_cluster(sim: Sim, most: int) -> Non
     assert 0.6 * most < threads <= most
 
 
+@pytest.mark.parametrize("most", [100, 900, 1000, 1500])
+def test_max_connections_is_used_in_full_by_one_machine(sim: Sim, most: int) -> None:
+    """Only whole units go out: in units of 512, a limit of 1,000 gave 512."""
+    d, sent = sim(copy=True, max_connections=most)
+    d.plan.add(small(100_000, 200 * MiB))
+    d._share()
+    d._fill(1.0)
+    assert 0.95 * most <= sum(f.unit.threads for f in sent) <= most
+
+
 @pytest.mark.parametrize(("nodes", "most"), [(1, 512), (2, 273), (8, 128)])
 def test_few_machines_ask_a_store_for_as_much_as_many_do(sim: Sim, nodes: int, most: int) -> None:
     """A node runs a unit per CPU. At 128 copies each, one machine asked S3 for a fifth of what
@@ -118,6 +128,8 @@ def test_few_machines_ask_a_store_for_as_much_as_many_do(sim: Sim, nodes: int, m
     d.ep_res["s3://b|w|ops"].cap = math.inf  # as for a disk, whose copies need CPU
     assert d._most_threads() == 128
     d.ep_res["s3://b|w|ops"].cap = 3500.0
+    d.dst.caps = replace(S3, pool=50)  # --dst-opt max_pool=50
+    assert d._most_threads() == 50
     d.nodes.clear()  # all lost: the run ends with a message, not a division by zero
     d._fill(4.0)
 
