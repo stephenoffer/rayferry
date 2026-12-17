@@ -46,7 +46,7 @@ Other sizes and setups, including the ones where another tool won:
 
 Each time is the median of two to eight runs, with Rayferry's range after it. The machines were
 m6i.8xlarge in AWS us-west-2, with 32 CPUs and a 12.5 Gbit/s network, and the tools took turns on
-the same ones.
+the same ones. The copy to a local disk ran on an m6id.8xlarge, which adds a local NVMe disk.
 
 Between two S3 buckets, Rayferry has S3 do the copying, so the data never crosses your network. When
 the data does have to pass through your machines, JuiceFS is faster, and to a local disk so were

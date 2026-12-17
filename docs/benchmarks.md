@@ -128,12 +128,12 @@ a 50 GB sample of the mixed set, and each tool ran three times.
 
 | For 1.1 TB within one AWS region | You pay for | Price |
 |---|---|---|
-| **Rayferry** | eight m6i.8xlarge for 17 seconds | $0.06 |
-| **Rayferry** | one m6i.8xlarge for 22.5 seconds | under $0.01 |
+| **Rayferry** | eight m6i.8xlarge and an m6i.2xlarge driver for 17 seconds | $0.06 |
+| **Rayferry** | one m6i.8xlarge and an m6i.2xlarge driver for 22.5 seconds | about $0.01 |
 | AWS DataSync, basic mode | $0.0125 per GB | about $14 |
 
 That is for machines you already have running. A cluster started just for this copy also bills while
-it starts and stops: ten minutes of eight machines is $2.05. S3 charges for the requests too, a few
+it starts and stops: ten minutes of the eight machines and the driver is $2.11. S3 charges for the requests too, a few
 cents here, whichever tool makes them. Prices are AWS's list prices for us-west-2 in December 2026.
 We have not timed DataSync, or S3 Batch Operations, which costs $0.25 a job and $1 per million files.
 
@@ -149,10 +149,10 @@ that mix a million small files with huge ones, without working out settings for 
 ## How we measured
 
 The machines were m6i.8xlarge on AWS in us-west-2, each with 32 CPUs, 128 GB of memory and a 12.5
-Gbit/s network. The copies to a local disk ran on an m6id.8xlarge, which is the same with a local
-NVMe disk. Rayferry's driver, which plans the copy and runs no copying,
-was on a smaller m6i.2xlarge beside them. The other tools ran on the machines that copied, JuiceFS
-in its cluster mode on all eight.
+Gbit/s network. Rayferry's driver, which plans the copy and runs no copying, was on a smaller
+m6i.2xlarge beside them. The other tools ran on the machines that copied, JuiceFS in its cluster
+mode on all eight. The copies to a local disk ran on one m6id.8xlarge, which is an m6i.8xlarge
+with a local NVMe disk, and Rayferry's driver shared that machine.
 
 The sets were 11,651 Parquet files of ImageNet (1.1 TB); 640 JSON Lines files of 17.2 GB each (11
 TB); and 1,052,042 files we generated, from under 64 KB to 50 GB (1.2 TB).
