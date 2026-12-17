@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 0 804 270" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" role="img">
+<title>1.1 TB between S3 buckets in 23 seconds</title>
+<defs>
+<pattern id="partFF6F33" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="3" height="6" fill="#FF6F33"/></pattern>
+<pattern id="part6B7482" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="3" height="6" fill="#6B7482"/></pattern>
+</defs>
+<text x="0" y="22" font-size="19" font-weight="600" fill="#F2F4F7">1.1 TB between S3 buckets in 23 seconds</text>
+<text x="0" y="46" font-size="14" fill="#9AA3B2">11,651 Parquet files on one machine. No tool left a file behind. Shorter is better.</text>
+<text x="316" y="87" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="600">Rayferry</text>
+<text x="316" y="104" font-size="12" text-anchor="end" fill="#9AA3B2">its defaults</text>
+<path fill="#FF6F33" d="M330 81h19.2a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-19.2z"/>
+<text x="361.2" y="95" font-size="14" fill="#F2F4F7" font-weight="600">23 s</text>
+<text x="316" y="133" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="400">s3p 3.7.2</text>
+<text x="316" y="150" font-size="12" text-anchor="end" fill="#9AA3B2">500 copies at once, its default</text>
+<path fill="#6B7482" d="M330 127h49.5a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-49.5z"/>
+<text x="391.5" y="141" font-size="14" fill="#F2F4F7" font-weight="400">53 s</text>
+<text x="316" y="179" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="400">s5cmd 2.3.0</text>
+<text x="316" y="196" font-size="12" text-anchor="end" fill="#9AA3B2">256 workers, its default</text>
+<path fill="#6B7482" d="M330 173h121.2a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-121.2z"/>
+<text x="463.2" y="187" font-size="14" fill="#F2F4F7" font-weight="400">124 s</text>
+<text x="316" y="225" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="400">rclone 1.76.1</text>
+<text x="316" y="242" font-size="12" text-anchor="end" fill="#9AA3B2">64 transfers; its default is 4</text>
+<path fill="#6B7482" d="M330 219h402.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-402.0z"/>
+<text x="744.0" y="233" font-size="14" fill="#F2F4F7" font-weight="400">402 s</text>
+<path stroke="#3A414D" d="M329.5 74V262"/>
+</svg>
