@@ -11,7 +11,7 @@ import pytest
 
 from rayferry import worker
 from rayferry.backends.posixfs import Posix
-from rayferry.meta import Classified, FileMeta, Kind, Op, OpKind, Outcome, Scope, Spec
+from rayferry.meta import Classified, FileMeta, Kind, Op, OpKind, OpResult, Outcome, Scope, Spec
 from rayferry.worker import Ctx, Meter, Pace, PhaseError, TokenBucket, patiently
 
 
@@ -197,21 +197,64 @@ def test_an_op_that_still_runs_is_never_reported_lost(monkeypatch: pytest.Monkey
 
 
 @pytest.mark.parametrize("there", [True, False])
-def test_a_copy_that_did_not_find_its_source_looks_for_it(there: bool) -> None:
+@pytest.mark.parametrize("handler", [worker._copy, worker._rename])
+def test_a_copy_that_did_not_find_its_source_looks_for_it(handler: Any, there: bool) -> None:
     """Azure says "not found" of a source it may not read, too. Such files counted as deleted
-    meanwhile, and a run that had copied nothing ended as complete."""
+    meanwhile, and a run that had copied nothing ended as complete. So did a rename into a
+    folder that someone had deleted."""
     def copy(*_: Any) -> None:
         raise FileNotFoundError("CannotVerifyCopySource")
 
     f = FileMeta("f", 5, version="v")
     src = SimpleNamespace(endpoint="az://s", head=lambda rel: f if there else None)
-    dst = SimpleNamespace(endpoint="az://d", copy=copy,
+    dst = SimpleNamespace(endpoint="az://d", copy=copy, rename_from=copy,
                           classify=lambda exc: Classified(Kind.NOT_FOUND))
     x = Ctx(cast(Any, SimpleNamespace(no_clobber=False)), cast(Any, src), cast(Any, dst), Meter(),
             Pace(math.inf))
     with pytest.raises(PhaseError) as err:
-        worker._copy(0, Op(OpKind.COPY, f), f, x)
+        handler(0, Op(OpKind.COPY, f), f, x)
     assert err.value.classified.kind is (Kind.TRANSIENT if there else Kind.NOT_FOUND)
+
+
+def test_what_the_destination_says_is_not_taken_for_the_source() -> None:
+    """A folder missing at the destination counted as a source that kept changing, and a file
+    that the store refused to replace, though asked to, as one that was there already."""
+    def end(kind: Kind, op: Op, no_clobber: bool = False) -> Outcome:
+        err = PhaseError("w", "s3://d", Classified(kind), OSError("no"))
+        return worker._outcome(0, op, err, threading.Event(), no_clobber).outcome
+
+    file, part = Op(OpKind.FILE), Op(OpKind.PART, upload_id="u")
+    assert end(Kind.NOT_FOUND, file) is Outcome.RETRY
+    assert end(Kind.NOT_FOUND, part) is Outcome.CHANGED  # the upload is gone: start another
+    assert end(Kind.EXISTS, file, no_clobber=True) is Outcome.SKIPPED
+    assert end(Kind.EXISTS, file) is Outcome.FAILED
+
+
+def test_no_upload_is_opened_for_a_file_that_shrank() -> None:
+    f = FileMeta("f", 1 << 30, version="v1")
+    src = SimpleNamespace(endpoint="s3://s", head=lambda rel: FileMeta(rel, 5, version="v2"))
+    x = Ctx(cast(Any, SimpleNamespace(verify=False)), cast(Any, src),
+            cast(Any, SimpleNamespace(endpoint="s3://d")), Meter(), Pace(math.inf))
+    r = worker._start(0, Op(OpKind.START, f), f, x)
+    assert (r.outcome, r.etag, r.meta) == (Outcome.DONE, None, FileMeta("f", 5, version="v2"))
+
+
+def test_a_folder_that_cannot_be_synced_does_not_lose_what_was_done(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The whole unit counted as lost. Done again, its renames found no source, and the files
+    they had moved were reported as deleted by someone else."""
+    Clock(monkeypatch)
+
+    def flush() -> None:
+        raise OSError("no")
+
+    b = SimpleNamespace(endpoint="file:///d", flush=flush,
+                        classify=lambda exc: Classified(Kind.PERMANENT))
+    ops = [Op(kind) for kind in (OpKind.FILE, OpKind.RENAME, OpKind.PART, OpKind.FINALIZE)]
+    results = [OpResult(i, Outcome.DONE) for i in range(4)]
+    worker._settle(cast(Any, b), ops, results)
+    assert [r.outcome for r in results] == [Outcome.RETRY, Outcome.DONE, Outcome.DONE,
+                                            Outcome.RETRY]
 
 
 def test_an_empty_object_keeps_its_attributes() -> None:

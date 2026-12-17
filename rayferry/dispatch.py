@@ -60,7 +60,7 @@ from rayferry.pack import (
 from rayferry.plan import Plan
 from rayferry.probe import Preflight
 from rayferry.roots import RootLost
-from rayferry.scan import ScanConfig, Work, covers
+from rayferry.scan import ScanConfig, Work, covers, refused
 from rayferry.state import State
 from rayferry.worker import run_unit
 
@@ -105,7 +105,7 @@ class Dispatcher:
         self.model, self.verify, self.progress = model, verify, progress
         self.ledger = Ledger(state, manifest)
         self.plan = Plan(route, src, state, self.ledger, move, verify,
-                         lambda rel, size: covers(rel, size, cfg))
+                         lambda rel, size: covers(rel, size, cfg), lambda f: refused(f, cfg))
         self.nodes: dict[str, cluster.Node] = {}
         self.flights: dict[Any, Flight] = {}
         self.ep_res: dict[str, Resource] = {}

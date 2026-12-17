@@ -116,7 +116,8 @@ class Backend(Protocol):
     def mkdir(self, rel_dir: str) -> None: ...
 
     def flush(self) -> None:
-        """Make completed writes durable (POSIX directory fsync); no-op elsewhere."""
+        """Make completed writes, renames and deletes durable (POSIX directory fsync), or
+        raise, and have it still to do; no-op elsewhere."""
         ...
 
     def mpu_start(self, rel: str, attrs: Attrs, meta: FileMeta, crc: bool) -> str: ...
@@ -214,6 +215,15 @@ def hush(text: str) -> str:
 
 def join(prefix: str, rel: str) -> str:
     return f"{prefix}/{rel}" if prefix and rel else prefix or rel
+
+
+_OURS = re.compile(  # 0.1 put the file's own name in front
+    r"\.(?:.+\.)?rayferry-(?:(?:old-)?[0-9a-f]{12,16}\.tmp|(?:mark|probe)-[0-9a-f]{12})", re.DOTALL)
+
+
+def ours(name: str) -> bool:
+    """Whether a file's name is one that rayferry gives its markers and temporary files."""
+    return _OURS.fullmatch(name) is not None
 
 
 def unsafe(rel: str) -> bool:

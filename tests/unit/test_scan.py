@@ -20,6 +20,7 @@ from rayferry.backends.posixfs import Posix
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Spec
 from rayferry.scan import (
+    FILTERED,
     LIMITS,
     Page,
     ScanConfig,
@@ -34,6 +35,7 @@ from rayferry.scan import (
     needs_copy,
     pages,
     pieces,
+    refused,
     starts,
     to_table,
     wanted,
@@ -153,23 +155,83 @@ def test_decide_matches_a_reference_join(entries: list[tuple[str, int, int]],
 
 
 def test_posix_destination_conflicts_and_markers() -> None:
-    cfg = ScanConfig(overwrite="if-different", run_start=1e12, dst_posix=True,
+    cfg = ScanConfig(overwrite="if-different", run_start=1e12, dst_dirs=True,
                      case_insensitive=True, max_key=4095)
-    src = [meta("a"), meta("a/b"), meta("dir/"), meta("X"), meta("x"), meta("n" * 300)]
+    src = [meta("a"), meta("a/b"), meta("dir/", 0), meta("data/"), meta("X"), meta("x"),
+           meta("n" * 300)]
     out = _Collector()
     out.decide(src, [], cfg)
     problems = dict(out.info.special)
     assert problems == {"a": "file-dir-conflict", "x": "case-conflict",
-                        "n" * 300: "name-too-long"}
+                        "data/": "file-dir-conflict", "n" * 300: "name-too-long"}
     assert {f.rel for f in out.small} == {"a/b", "X"}
     assert "dir" in out.parents
+
+
+def test_a_folder_whose_name_a_file_has_is_reported(tmp_path: Path) -> None:
+    """A key "a" and a key "a/b" can be pages apart: "a" was copied, and then the folder for "a/b"
+    could not be made, which stopped the whole run."""
+    (tmp_path / "a").write_text("x")
+    big = LIMITS[-1]
+    out, cfg = _Collector(), ScanConfig("always", 0, dst_dirs=True, max_key=4095)
+    out.decide([meta("a/b"), meta("a/big", big), meta("a/c/d"), meta("e/f"), meta("e/big", big)],
+               [], cfg)
+    table, info = out.result(Posix(Spec(str(tmp_path))), cfg)
+    assert sorted(info.special) == [(rel, "file-dir-conflict") for rel in ("a/b", "a/big", "a/c/d")]
+    assert [f.rel for f in from_table(table)] == ["e/f"] and sum(c for c, _ in info.hist) == 1
+    assert [f.rel for f in info.large] == ["e/big"] and (tmp_path / "e").is_dir()
+
+
+def test_names_that_differ_in_case_are_found_side_by_side() -> None:
+    """In a bucket, "Data/x" and "data/x" can be a million keys apart. Each was fine by itself,
+    and the second was written over the first."""
+    below = {"": (["Read", "read"], ["Data", "data"]), "Data": (["Data/x"], []),
+             "data": (["data/x"], [])}
+
+    def list_some(at: str, *_: Any) -> Any:
+        files, dirs = below[at]
+        return [meta(rel) for rel in files], dirs, []
+
+    store = cast(Any, SimpleNamespace(caps=SimpleNamespace(seekable=True), list_some=list_some))
+    cfg = replace(CFG, dst_dirs=True, case_insensitive=True)
+    out, todo = _Collector(), starts(store, cfg)
+    while todo:
+        for page in pages(store, todo.pop(), cfg, todo):
+            out.decide(page.files, [], cfg, tuple(page.dirs))
+    assert {f.rel for f in out.small} == {"Read", "Data/x"}
+    assert dict(out.info.special) == {"read": "case-conflict", "data/": "case-conflict"}
+
+
+@pytest.mark.parametrize(("kw", "reported"), [
+    ({}, True), ({"include": ("*.csv",)}, True), ({"include": ("a/shut/x*",)}, True),
+    ({"include": ("a/*",)}, True), ({"include": ("b/*",)}, False),
+    ({"exclude": ("*.log",)}, True), ({"exclude": ("a/shut/*",)}, False),
+    ({"skip": ("a",)}, False), ({"folders": frozenset({"a", "a/shut"})}, True),
+    ({"folders": frozenset({"a"})}, False)])
+def test_a_folder_that_cannot_be_read_is_reported_if_files_in_it_may_be_wanted(
+        kw: dict[str, Any], reported: bool) -> None:
+    """With --include '*.csv' it was not, since its own name does not match: the files in it were
+    left behind, and the run ended as complete."""
+    shut = [FileMeta("a/shut/", 0, special="permission-denied")]
+    out = _Collector()
+    out.decide(shut, [], replace(CFG, **kw))
+    assert out.info.special == ([("a/shut/", "permission-denied")] if reported else [])
+    out.decide([FileMeta("./", 0, special="permission-denied")], [], replace(CFG, **kw))
+    assert out.info.special[-1][0] == "./"  # the root itself, always
+
+
+def test_a_file_that_has_changed_is_judged_again() -> None:
+    cfg = replace(CFG, max_size=99, modified_before=500.0)
+    assert refused(meta("a", 99), cfg) == ""
+    assert refused(meta("a", 100), cfg) == refused(meta("a", mtime=501.0), cfg) == FILTERED
+    assert refused(replace(meta("a"), special="archived"), cfg) == "archived"
 
 
 @pytest.mark.parametrize("rel", ["/etc/cron.d/x", "../x", "a/../../x", "a//b", "./a", "a/.",
                                  "..", "/", "../../etc/", "a\0b"])
 def test_a_name_that_leaves_the_destination_is_reported(rel: str, tmp_path: Path) -> None:
     """The S3 key "train//etc/cron.d/x" copied to a directory was written to /etc/cron.d/x."""
-    cfg = ScanConfig("always", 0, dst_posix=True, dst_dirs=True, max_key=4095)
+    cfg = ScanConfig("always", 0, dst_dirs=True, max_key=4095)
     out = _Collector()
     out.decide([meta(rel), meta("a/b..c/.d")], [], cfg)
     assert out.info.special == [(rel, "unsafe-name")]
@@ -187,7 +249,7 @@ def test_a_name_that_leaves_the_destination_is_reported(rel: str, tmp_path: Path
 @pytest.mark.parametrize("rel", ["train//etc/cron.d/x", "a/../../x", "n" * 300 + "/x"])
 def test_a_name_that_cannot_be_written_is_not_looked_for(rel: str, tmp_path: Path) -> None:
     """Looking for its folder at the destination failed, and one such key stopped the run."""
-    cfg = ScanConfig("always", 0, dst_posix=True, dst_dirs=True, max_key=4095)
+    cfg = ScanConfig("always", 0, dst_dirs=True, max_key=4095)
     (tmp_path / "a").mkdir()
     (tmp_path / "a" / "f").write_text("x")
     src = [meta(rel), meta("a/f")]
@@ -195,7 +257,7 @@ def test_a_name_that_cannot_be_written_is_not_looked_for(rel: str, tmp_path: Pat
     assert [f.rel for f in _beside(disk, Page(src, []), Work(ranged=True), cfg)] == ["a/f"]
     assert _beside(disk, Page(src[:1], [], at=rel.rpartition("/")[0]), Work(), cfg) == []
     walked = Fsspec(Spec(f"local://{tmp_path}"))
-    found = _beside(walked, Page(src, []), Work(ranged=True), replace(cfg, dst_posix=False))
+    found = _beside(walked, Page(src, []), Work(ranged=True), cfg)
     assert [f.rel for f in found] == ["a/f"]
 
 
@@ -298,7 +360,7 @@ def test_files_are_looked_up_by_name_in_a_destination_folder(
     monkeypatch.setattr(Posix, "list_some", None)
     src = [meta("big/f"), meta("big/g"), meta("file/x"),
            *(meta(f"none/{i}") for i in range(100)), meta("zz")]
-    cfg = ScanConfig("if-different", 0, dst_posix=True, dst_dirs=True, max_key=4095)
+    cfg = ScanConfig("if-different", 0, dst_dirs=True, max_key=4095)
     found = _beside(Posix(Spec(str(tmp_path))), Page(src, []), Work(ranged=True), cfg)
     assert [(f.rel, f.size) for f in found] == [("big/f", 3)]
     assert len(looked) < 50  # a folder that is not there is not asked about for each file
@@ -357,7 +419,7 @@ def test_a_huge_directory_is_shared_out_and_nothing_is_left_out(
 def test_a_folder_that_cannot_be_searched_does_not_stop_the_listing(tmp_path: Path) -> None:
     (tmp_path / "shut").mkdir()
     (tmp_path / "shut").chmod(0)
-    cfg = ScanConfig("if-different", 0, dst_posix=True, dst_dirs=True, max_key=4095)
+    cfg = ScanConfig("if-different", 0, dst_dirs=True, max_key=4095)
     try:
         [found] = _beside(Posix(Spec(str(tmp_path))), Page([meta("shut/f")], []),
                           Work(ranged=True), cfg)
@@ -406,9 +468,15 @@ def test_filters_and_own_files() -> None:
     assert not wanted("out/c.txt", cfg) and not wanted("state/c.txt", cfg)
     assert wanted("outer.txt", cfg) and wanted("OUT/c.txt", cfg)
     assert not wanted("OUT/c.txt", replace(cfg, case_insensitive=True))
-    assert not wanted("a/.b.txt.rayferry-1234.tmp", ScanConfig("always", 0))
-    assert not wanted(".rayferry-mark-abc", ScanConfig("always", 0))
-    assert wanted("a/.hidden", ScanConfig("always", 0))
+    every = ScanConfig("always", 0)
+    assert wanted("a/.hidden", every)
+    tag = "0123456789ab"
+    for ours in (f".rayferry-{tag}.tmp", f".rayferry-old-{tag}cdef.tmp", f".rayferry-mark-{tag}",
+                 f".rayferry-probe-{tag}", f".b.txt.rayferry-{tag}cdef.tmp"):  # the last is 0.1's
+        assert not wanted(ours, every) and not wanted(f"a/{ours}", every)
+    for theirs in (".notes.rayferry-ideas", ".rayferry-mark-notes", f"b.rayferry-{tag}.tmp",
+                   f".rayferry-{tag}.tmp.gz"):  # any dotfile with .rayferry- in it was left out
+        assert wanted(theirs, every)
 
 
 def test_nothing_is_written_over_the_source_or_the_run_state() -> None:
@@ -443,6 +511,7 @@ def test_size_age_and_list_filters() -> None:
 def test_table_round_trip() -> None:
     rng = random.Random(0)
     files = [FileMeta(f"d/{i}", rng.randrange(1 << 40), mtime=rng.random(), changed=1.5,
+                      mtime_ns=None if i % 2 else rng.randrange(1 << 62),
                       version=None if i % 2 else f"v{i}", type_key="text||",
                       crc32c=None if i % 3 else rng.randrange(1 << 32), sparse=bool(i % 2),
                       mode=None if i % 4 else 0o644, link=i % 7 == 0,

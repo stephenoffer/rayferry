@@ -9,12 +9,13 @@ from typing import Any
 
 from rayferry.backends.base import hush, shown
 from rayferry.meta import FileMeta
-from rayferry.scan import ScanInfo
+from rayferry.scan import FILTERED, ScanInfo
 from rayferry.state import State
 
 log = logging.getLogger("rayferry")
 OP_BYTES = 256 * 1024  # a file's fixed cost, in bytes, when weighing work left
-NO_DATA = {"symlink", "dir-symlink", "broken-symlink", "fifo", "socket", "device"}  # left out
+# Why something was left out that is no loss: it holds no data, or was not asked for.
+NO_DATA = {"symlink", "dir-symlink", "broken-symlink", "fifo", "socket", "device", FILTERED}
 MAX_ROWS = 100_000  # of the timeline: past this, it keeps every other moment
 COPIED_ROWS, COPIED_EVERY = 50_000, 300.0  # most files, and seconds, in each part of the list of
 # what was copied
@@ -53,8 +54,12 @@ class Ledger:
         self.counts["listed"] += info.listed
         self.counts["same"] += info.same
         for rel, why in info.special:
-            self.left_out += why not in NO_DATA
-            self.record(rel, "special", why)
+            self.leave(rel, why)
+
+    def leave(self, rel: str, why: str) -> None:
+        """A file that is not to be copied."""
+        self.left_out += why not in NO_DATA
+        self.record(rel, "special", why)
 
     def unit_done(self, queue: str, predicted: float, task: float, wall: float,
                   peak: int = 0) -> None:

@@ -9,7 +9,7 @@ import stat
 import time
 from itertools import islice
 
-from rayferry.backends.base import Backend, split_uri
+from rayferry.backends.base import Backend, ours, split_uri
 from rayferry.meta import Spec
 
 SAMPLE = 8  # entries that stand for a root where no marker can be written
@@ -71,7 +71,7 @@ def sample(root: str) -> tuple[tuple[str, int, int, int], ...]:
     try:
         with os.scandir(root) as it:
             names = sorted((e.is_dir(follow_symlinks=False), e.name) for e in islice(it, 1000)
-                           if ".rayferry-" not in e.name)
+                           if not ours(e.name))
     except (FileNotFoundError, NotADirectoryError):
         return ()
     found = (_entry(root, name) for _, name in names[:SAMPLE])

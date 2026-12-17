@@ -181,6 +181,10 @@ def _delete(src: Spec, dst: Spec, cfg: ScanConfig, table: pa.Table,
         stayed = patiently(d, d.delete, {rel: versions[rel] for rel in rels}) if rels else {}
         gone += [rel for rel in rels if rel not in stayed]
         kept |= stayed
+    try:
+        patiently(d, d.flush)
+    except Exception as exc:  # they are gone all the same
+        log.warning("could not make deletes under %s durable: %s", d.endpoint, exc)
     return gone, kept
 
 
@@ -295,7 +299,8 @@ class _Folded:
             for rel_dir in dirs:
                 files, subdirs = patiently(self.src, self.src.list_dir, rel_dir)
                 for f in files:
-                    names[_fold(f.rel)] = names.get(_fold(f.rel), False) or bool(f.special)
+                    name = _fold(f.rel.rstrip("/") if f.special else f.rel)
+                    names[name] = names.get(name, False) or bool(f.special)
                 for sub in subdirs:
                     below.setdefault(_fold(sub), []).append(sub)
             self.listed[key] = names, below

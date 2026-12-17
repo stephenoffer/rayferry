@@ -171,7 +171,7 @@ def transfer(
             overwrite=overwrite, run_start=state.start, resumed=state.resumed, skip=skip,
             reserved=reserved, single=roots.single, dry_run=dry_run, move=move,
             mirror=mirror,
-            dst_posix=dst_posix, dst_dirs=target.caps.dirs, max_key=target.caps.key_limit,
+            dst_dirs=target.caps.dirs, max_key=target.caps.key_limit,
             dst_prefix_bytes=len(key_prefix.encode("utf-8", "surrogateescape")) + 1,
             max_object=target.caps.max_object,
             **filters)
@@ -186,6 +186,7 @@ def transfer(
         if dst_posix:
             cfg = replace(cfg, case_insensitive=any(
                 pf.case_insensitive for _, _, pf in found.values()))
+            work = starts(source, cfg)
         # Where the store checks what it is sent, send what it needs to: that costs little.
         crc = verify == "checksum" or (target.caps.always_crc and not route.copy)
         disp = Dispatcher(source, target, route, cfg, state, model, crc, move,

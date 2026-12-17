@@ -30,7 +30,7 @@ of files your filters now leave out wait for a run that includes them.
 | A read crawls: over 5 minutes, at less than 10 KB/s | Gives it up and reads that file or part again. |
 | A node's credentials stop working | Pauses the node and tries again, for a minute or two. Files don't fail for it. After that, gives the node no more work, and checks it again after 5 minutes. If it was the last one, stops and says why. |
 | Nothing has worked for 5 minutes | Stops and gives the last error, if at least 20 files or parts have used up their attempts. |
-| A source file changes while it's copied | Reads are pinned to one version, so nothing is mixed. The file is listed again and copied afresh, up to 3 times. |
+| A source file changes while it's copied | Reads are pinned to one version, so nothing is mixed. The file is looked up again and copied afresh, up to 3 times. If your filters leave it out by then, it is reported and not copied. |
 | Access denied on one file, or a name too long for the destination | Records that file as failed and goes on. |
 | Missing bucket, full disk or store, bad credentials on every node | Stops and says why. |
 | Ctrl-C or SIGTERM | Stops all of its tasks, then writes the summary and the list of failures. Rerun to resume. |
@@ -80,8 +80,10 @@ file inside the source is reported and left where it is, because that file is mo
   is copied for as long as the restored copy lasts.
 - Two source names that would become one destination file are reported, never silently overwritten.
   That covers a key that is both a file and a folder, and names differing only in case on a
-  filesystem that ignores it.
-- A key ending in `/` becomes a directory on a filesystem.
+  filesystem that ignores it. Of two folders whose names differ only in case, the second is reported
+  and nothing in it is copied.
+- An empty object whose key ends in `/` becomes a folder on a filesystem or an fsspec store. One
+  that holds data is reported: no file can have that name.
 - Sparse files keep their holes between filesystems.
 - Unicode names keep their exact bytes. A name that isn't valid UTF-8, which Linux allows, is
   reported and left where it is. `sync` leaves such a file at the destination too. The report writes
@@ -94,8 +96,8 @@ file inside the source is reported and left where it is, because that file is mo
 - The run's state directory and profile are never copied or overwritten.
 
 Content type, encoding and user metadata are kept between object stores, also for empty files, and
-S3 object tags [if you ask](stores.md#s3). Filesystems keep modification time and permission bits, without setuid and
-setgid.
+S3 object tags [if you ask](stores.md#s3). Between filesystems, the modification time is kept to the
+nanosecond, and so are the permission bits, without setuid and setgid.
 
 ## Limits
 

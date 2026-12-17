@@ -33,6 +33,7 @@ _NOT_FORWARDED = {"symlinks"}
 _SYSTEM_HOSTS = "/etc/ssh/ssh_known_hosts"
 _RENAMES = {"sftp", "ssh", "hdfs", "webhdfs", "smb"}  # whose mv is one step, not copy and delete
 _SILENT = {"webhdfs"}  # whose mv does not say that the server refused
+_KEEPS = {"hdfs", "webhdfs", "smb"}  # whose mv does not replace a file that has the name
 
 
 def _mtime(info: dict[str, Any]) -> float:
@@ -104,21 +105,26 @@ class _Writer:
     """Streams into a temp name, then moves it into place."""
 
     def __init__(self, backend: Fsspec, rel: str) -> None:
-        self.backend, self.final = backend, backend.path(rel)
+        self.backend, self.final, self.size = backend, backend.path(rel), 0
         self.tmp = backend.tmp(self.final)
         self.handle = backend.fs.open(self.tmp, "wb")
 
     def write(self, data: bytes) -> None:
-        self.handle.write(data)
+        while data:
+            n = self.handle.write(data)
+            if n == 0:
+                raise OSError(errno.EIO, "the store takes no more data, and does not say why")
+            n = len(data) if n is None else n  # some do not say how much they took
+            data, self.size = data[n:], self.size + n
 
     def commit(self, no_clobber: bool) -> None:
         self.handle.close()
-        self.backend.place(self.tmp, self.final, no_clobber)
+        self.backend.place(self.tmp, self.final, self.size, no_clobber)
 
     def abort(self) -> None:
-        self.handle.close()
-        if self.backend.fs.exists(self.tmp):
-            self.backend.fs.rm(self.tmp)
+        with contextlib.suppress(Exception):
+            self.handle.close()
+        self.backend.discard(self.tmp)
 
 
 class Fsspec:
@@ -158,11 +164,36 @@ class Fsspec:
             return False
         return True
 
-    def place(self, tmp: str, final: str, no_clobber: bool) -> None:
-        if no_clobber and self._there(final):  # best effort: fsspec has no conditional write
-            self.fs.rm(tmp)
+    def place(self, tmp: str, final: str, size: int, no_clobber: bool) -> None:
+        """Give a finished file its final name, if the store says that all of it arrived."""
+        got = self._info(tmp).get("size")
+        if got is not None and got != size:
+            raise OSError(errno.EIO, f"the store has {got} bytes of {size}")
+        keeps, there = split_uri(self.spec.uri)[0] in _KEEPS, None
+        if no_clobber or keeps:  # best effort: fsspec has no conditional write
+            with contextlib.suppress(FileNotFoundError):
+                there = self._info(final)
+        if there is None:
+            self._mv(tmp, final)
+            return
+        if there.get("type") == "directory":
+            raise IsADirectoryError(errno.EISDIR, "a folder has this name", final)
+        if no_clobber:
             raise FileExistsError(final)
-        self._mv(tmp, final)
+        old = self.tmp(final)  # for a moment there is no file of this name
+        self._mv(final, old)
+        try:
+            self._mv(tmp, final)
+        except BaseException:
+            self._put_back(old, final)
+            raise
+        self.discard(old)
+
+    def discard(self, tmp: str) -> None:
+        """Delete a temporary file, if it is there and the store lets us."""
+        with contextlib.suppress(Exception):
+            if self._there(tmp):
+                self.fs.rm(tmp)
 
     def _mv(self, old: str, new: str) -> None:
         with _not_found():
@@ -242,14 +273,27 @@ class Fsspec:
     ) -> None:
         final = self.path(rel)
         tmp = self.tmp(final)
-        self.fs.pipe_file(tmp, data)
-        self.place(tmp, final, no_clobber)
+        try:
+            self.fs.pipe_file(tmp, data)
+            self.place(tmp, final, len(data), no_clobber)
+        except BaseException:
+            self.discard(tmp)
+            raise
 
     def open_write(self, rel: str, attrs: Attrs, meta: FileMeta) -> _Writer:
         return _Writer(self, rel)
 
     def mkdir(self, rel_dir: str) -> None:
-        self.fs.makedirs(self.path(rel_dir), exist_ok=True)
+        path = self.path(rel_dir)
+        for left in range(path.count("/"), -1, -1):
+            try:
+                self.fs.makedirs(path, exist_ok=True)
+                return
+            except Exception:  # another task may have made one of them in between
+                if self.fs.isdir(path):
+                    return
+                if not left:
+                    raise
 
     def flush(self) -> None:
         return None

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import math
 import random
 import resource
@@ -33,9 +34,10 @@ from rayferry.meta import (
     Unit,
     UnitResult,
 )
-from rayferry.pack import STREAM_CHUNK
+from rayferry.pack import LIMITS, STREAM_CHUNK
 from rayferry.roots import confirm
 
+log = logging.getLogger("rayferry")
 ATTEMPTS = 8
 BACKOFF_BASE, BACKOFF_CAP = 0.1, 20.0
 RETRY_WINDOW = 600.0  # no new attempt this long after an op first started
@@ -228,17 +230,22 @@ def _part(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     return OpResult(i, Outcome.DONE, etag=etag, crc32c=crc)
 
 
-def _copy(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
-    x.pace.pay(f.size)
+def _inside(f: FileMeta, x: Ctx, how: Callable[..., None]) -> None:
+    """Have the store copy or rename a file. Its "not found" may be of the destination's folder,
+    or of a source it may not read: the source is gone only if looking for it says so."""
     try:
-        x.meter.timed(x.dst, "c", f.type_key, f.size, x.dst.copy, x.src, f.rel, f,
-                      x.unit.no_clobber)
+        x.meter.timed(x.dst, "c", f.type_key, f.size, how, x.src, f.rel, f, x.unit.no_clobber)
     except PhaseError as err:
         if err.classified.kind is Kind.NOT_FOUND and x.meter.timed(
                 x.src, "m", "", 0, x.src.head, f.rel) is not None:
             raise PhaseError("c", x.dst.endpoint, Classified(Kind.TRANSIENT), FileNotFoundError(
                 f"the store did not find the source, which is there: {err}")) from err
         raise
+
+
+def _copy(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    x.pace.pay(f.size)
+    _inside(f, x, x.dst.copy)
     return OpResult(i, Outcome.DONE)
 
 
@@ -250,8 +257,7 @@ def _copy_part(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 
 
 def _rename(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
-    x.meter.timed(x.dst, "c", f.type_key, f.size, x.dst.rename_from, x.src, f.rel, f,
-                  x.unit.no_clobber)
+    _inside(f, x, x.dst.rename_from)
     return OpResult(i, Outcome.DONE)
 
 
@@ -259,6 +265,8 @@ def _start(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     fresh = x.meter.timed(x.src, "m", "", 0, x.src.head, f.rel)
     if fresh is None:
         return OpResult(i, Outcome.VANISHED)
+    if fresh.size < LIMITS[-1]:  # it shrank, and is copied whole
+        return OpResult(i, Outcome.DONE, meta=fresh)
     attrs = fresh.attrs or f.attrs
     upload = x.meter.timed(x.dst, "m", "", 0, x.dst.mpu_start, f.rel, dict(attrs), fresh,
                            x.unit.verify)
@@ -325,16 +333,19 @@ def _stream(f: FileMeta, x: Ctx) -> int | None:
     return crc
 
 
-def _outcome(i: int, op: Op, err: PhaseError, stop: threading.Event) -> OpResult:
+def _outcome(i: int, op: Op, err: PhaseError, stop: threading.Event, no_clobber: bool,
+             ) -> OpResult:
     c, detail = err.classified, str(err)
     if c.scope is Scope.RUN:
         stop.set()
         return OpResult(i, Outcome.FATAL, detail)
-    if c.kind is Kind.EXISTS:
-        return OpResult(i, Outcome.SKIPPED, detail)
+    if c.kind is Kind.EXISTS:  # asked to replace it, the store refused
+        return OpResult(i, Outcome.SKIPPED if no_clobber else Outcome.FAILED, detail)
     if c.kind is Kind.NOT_FOUND:
-        source_side = err.side == "r" or op.kind in (OpKind.COPY, OpKind.RENAME)
-        return OpResult(i, Outcome.VANISHED if source_side else Outcome.CHANGED, detail)
+        if err.side == "r" or op.kind in (OpKind.COPY, OpKind.RENAME):
+            return OpResult(i, Outcome.VANISHED, detail)  # the source
+        # An upload that is gone is started again; else the folder to write to is missing.
+        return OpResult(i, Outcome.CHANGED if op.upload_id else Outcome.RETRY, detail)
     if c.kind is Kind.PRECONDITION:
         return OpResult(i, Outcome.CHANGED, detail)
     if c.retryable:  # NODE: this node's credentials, which another may still have
@@ -351,11 +362,11 @@ def _run_op(i: int, op: Op, x: Ctx, bucket: TokenBucket, stop: threading.Event) 
             return _execute(i, op, x, bucket)
         except PhaseError as err:
             if not err.classified.retryable or err.classified.scope is Scope.RUN:
-                return _outcome(i, op, err, stop)
+                return _outcome(i, op, err, stop, x.unit.no_clobber)
             x.meter.failed(err)
             delay = _delay(attempt, started, err.classified)
             if delay is None:
-                return _outcome(i, op, err, stop)
+                return _outcome(i, op, err, stop, x.unit.no_clobber)
             time.sleep(delay)
         except Exception as exc:  # a defect here must not fail the unit's other ops
             return OpResult(i, Outcome.FAILED, f"internal error: {exc!r}"[:1000])
@@ -399,6 +410,19 @@ def _results(ops: Sequence[Op], x: Ctx, run: Callable[[int, Op], OpResult]) -> l
     return [results[i] for i in range(len(ops))]
 
 
+def _settle(b: Backend, ops: Sequence[Op], results: list[OpResult]) -> None:
+    """Make what the unit did durable. If that fails, what it wrote is written again, the only
+    way to be sure of it. Renames and deletes stand: there is nothing left to do again."""
+    try:
+        patiently(b, b.flush)
+    except Exception as exc:
+        log.warning("could not make changes under %s durable: %s", b.endpoint, exc)
+        for i, r in enumerate(results):
+            if r.outcome is Outcome.DONE and ops[i].kind in (
+                    OpKind.FILE, OpKind.COPY, OpKind.STREAM, OpKind.FINALIZE):
+                results[i] = OpResult(i, Outcome.RETRY, f"could not make it durable: {exc}"[:500])
+
+
 def _peak_memory(reset: bool = False) -> int:
     """The most memory this process has held, in bytes: since the last reset on Linux, and
     since it started elsewhere."""
@@ -428,10 +452,11 @@ def run_unit(unit: Unit) -> UnitResult:
     results = _results(unit.ops, ctx, lambda i, op: _run_op(i, op, ctx, bucket, stop))
     paced = pace.waited / unit.threads  # on average, as they waited side by side
     paced += pace.settle()
-    dst.flush()
-    if any(op.kind is OpKind.RENAME for op in unit.ops):
-        src.flush()  # and no check: one filesystem, and a rename cannot be done again
-    else:
+    _settle(dst, unit.ops, results)
+    kinds = {op.kind for op in unit.ops}
+    if kinds & {OpKind.RENAME, OpKind.DELETE}:
+        _settle(src, (), [])
+    if OpKind.RENAME not in kinds:  # within one filesystem, and cannot be done again
         confirm(unit.src, unit.dst)
     return UnitResult(
         uid=unit.uid, duration=time.monotonic() - started, results=results, stats=meter.stats,

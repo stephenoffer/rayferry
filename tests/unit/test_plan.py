@@ -13,6 +13,7 @@ from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome, Spec
 from rayferry.pack import Route
 from rayferry.plan import MAX_LOSSES, MAX_TRIES, Plan
+from rayferry.scan import FILTERED
 from rayferry.state import State
 from tests.unit.test_pack import S3
 
@@ -219,6 +220,46 @@ def test_what_was_verified_is_what_the_destination_compared(setup: Setup) -> Non
         plan.add([FileMeta(f"{crc}{checks}", 10, version="v")])
         plan.outcome(plan.queues.take(0, 1)[0], OpResult(0, Outcome.DONE, crc32c=crc))
     assert (ledger.done_files, ledger.verified) == (3, 1)
+
+
+def test_a_large_file_that_shrank_is_copied_whole(setup: Setup) -> None:
+    plan, ledger, state, _ = setup
+    f, small = FileMeta("big", 300 * MiB, version="v1"), FileMeta("big", 5, version="v2")
+    plan.add([f])
+    plan.open_uploads(8)
+    plan.outcome(plan.queues.meta.popleft(), OpResult(0, Outcome.DONE, meta=small))
+    assert [op.file for op in queued(plan)] == [small]
+    assert not plan.queues.meta and not plan.queues.open and not state.uploads  # none was opened
+    assert (ledger.planned_files, ledger.planned_bytes) == (1, 5)
+
+
+def test_a_file_that_changed_must_still_pass_the_filters(setup: Setup) -> None:
+    """One that had grown past --max-size was copied all the same."""
+    plan, ledger, _, src = setup
+    plan.refused = lambda f: FILTERED if f.size > 400 * MiB else ""
+    plan.add([FileMeta("a", 10, version="v1"), FileMeta("big", 300 * MiB, version="v1")])
+    src.files["a"] = FileMeta("a", 500 * MiB, version="v2")
+    [op] = queued(plan)
+    plan.queues.take(0, 1)
+    plan.outcome(op, OpResult(0, Outcome.CHANGED))
+    plan.open_uploads(8)
+    grown = FileMeta("big", 500 * MiB, version="v2")
+    plan.outcome(plan.queues.meta.popleft(), OpResult(0, Outcome.DONE, etag="u1", meta=grown))
+    assert [(op.kind, op.upload_id) for op in plan.queues.meta] == [(OpKind.ABORT, "u1")]
+    assert (ledger.planned_files, ledger.planned_bytes, ledger.counts["special"]) == (0, 0, 2)
+    assert ledger.summary(1.0)["status"] == "complete"  # nothing that was asked for is missing
+
+
+def test_an_upload_opened_for_a_plan_that_is_gone_is_aborted(setup: Setup) -> None:
+    plan, _, state, _ = setup
+    f = FileMeta("big", 300 * MiB, version="v1")
+    plan.add([f])
+    plan.open_uploads(8)
+    start = plan.queues.meta.popleft()
+    plan.outcome(start, OpResult(0, Outcome.DONE, etag="u1", meta=f))
+    plan.outcome(start, OpResult(0, Outcome.DONE, etag="u2", meta=f))  # it took over the first's
+    assert plan.queues.open["big"].upload_id == "u1" and state.uploads["big"]["upload_id"] == "u1"
+    assert [(op.kind, op.upload_id) for op in plan.queues.meta] == [(OpKind.ABORT, "u2")]
 
 
 def test_uploads_that_wait_for_their_last_parts_do_not_hold_up_others(setup: Setup) -> None:

@@ -107,8 +107,9 @@ file has been replaced since, it stays and is reported.
 
 If a store gives no size for a file, the file stays and is reported.
 
-HDFS and SMB haven't been tested against real servers. A copy to SMB or WebHDFS can't replace a file
-that already exists: it is reported as failed.
+HDFS and SMB haven't been tested against real servers. A rename there doesn't replace a file that
+already exists, so a copy first gives the old file another name, then puts the new one in place, and
+then deletes the old one. For a moment in between, no file has the name.
 
 Three gaps are left:
 
@@ -149,7 +150,7 @@ longer matches. To copy it anyway, set `checksums=false` on the destination.
 | S3, Google Cloud Storage | The store compares the CRC32C with what it stored and rejects a mismatch. |
 | Filesystem | The file is read back and compared. |
 | Azure | Each request carries an MD5 that Azure checks. The CRC32C is kept in the blob's metadata. |
-| fsspec | No check at the destination. |
+| fsspec | No checksum at the destination. Its size is compared, whatever you ask for. |
 
 A copy made inside a store never passes through Rayferry, so there is nothing for it to checksum.
 Add `--server-side never` if you want every byte read and checked.

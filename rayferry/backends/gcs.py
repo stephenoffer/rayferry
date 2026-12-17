@@ -159,17 +159,22 @@ class GCS:
         return self.list_range("", None, 1000)[0]
 
     def list_dir(self, rel_dir: str) -> tuple[list[FileMeta], list[str]]:
-        root, base = self._base(), self._base(rel_dir)
-        pages = self.client.list_blobs(self.bucket, prefix=base or None, delimiter="/",
-                                       page_size=1000, retry=NO_RETRY)
-        files = [self._meta(b.name[len(root):], b) for b in pages if b.name != base]
-        prefixes: set[str] = getattr(pages, "prefixes", set())
-        dirs = [p[len(root):].rstrip("/") for p in sorted(prefixes)]
-        return files, dirs
+        return self.list_some(rel_dir, (), 1 << 62)[:2]
 
     def list_some(self, rel_dir: str, rest: tuple[str, ...], limit: int,
                   ) -> tuple[list[FileMeta], list[str], list[tuple[str, ...]]]:
-        raise NotImplementedError("GCS listings are ranged, not walked")
+        """All of it: GCS is listed by range, except for a destination that ignores case."""
+        root, base = self._base(), self._base(rel_dir)
+        found = self.client.list_blobs(self.bucket, prefix=base or None, delimiter="/",
+                                       page_size=1000, retry=NO_RETRY)
+        files = [self._meta(b.name[len(root):], b) for b in found if b.name != base]
+        prefixes: set[str] = set(getattr(found, "prefixes", set()))
+        if f"{base}/" in prefixes:
+            # Names such as "a//b": no folder has an empty name, so take all of them now.
+            prefixes.remove(f"{base}/")
+            files += [self._meta(b.name[len(root):], b) for b in self.client.list_blobs(
+                self.bucket, prefix=f"{base}/", page_size=1000, retry=NO_RETRY)]
+        return files, [p[len(root):].rstrip("/") for p in sorted(prefixes)], []
 
     def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
         root = self._base()
