@@ -289,10 +289,14 @@ class Fsspec:
             try:
                 self.fs.makedirs(path, exist_ok=True)
                 return
-            except Exception:  # another task may have made one of them in between
+            except Exception as exc:  # another task may have made one of them in between
                 if self.fs.isdir(path):
                     return
-                if not left:
+                if not left:  # SFTP servers do not say why
+                    if any(self.fs.isfile(path[:i]) for i, c in enumerate(f"{path}/")
+                           if c == "/" and i):
+                        raise NotADirectoryError(errno.ENOTDIR, "a file has this name or one "
+                                                 "above it", path) from exc
                     raise
 
     def flush(self) -> None:

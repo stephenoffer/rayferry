@@ -31,7 +31,7 @@ of files your filters now leave out wait for a run that includes them.
 | A node's credentials stop working | Pauses the node and tries again, for a minute or two. Files don't fail for it. After that, gives the node no more work, and checks it again after 5 minutes. If it was the last one, stops and says why. |
 | Nothing has worked for 5 minutes | Stops and gives the last error, if at least 20 files or parts have used up their attempts. |
 | A source file changes while it's copied | Reads are pinned to one version, so nothing is mixed. The file is looked up again and copied afresh, up to 3 times. If your filters leave it out by then, it is reported and not copied. |
-| Access denied on one file, or a name too long for the destination | Records that file as failed and goes on. |
+| Access denied on one file or folder, or a name too long for the destination | Reports the files it concerns and goes on. |
 | Missing bucket, full disk or store, bad credentials on every node | Stops and says why. |
 | Ctrl-C or SIGTERM | Stops all of its tasks, then writes the summary and the list of failures. Rerun to resume. |
 | An error in Rayferry, or the command is killed | Stops all of its tasks. Rerun to resume. |

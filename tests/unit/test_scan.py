@@ -182,6 +182,16 @@ def test_a_folder_whose_name_a_file_has_is_reported(tmp_path: Path) -> None:
     assert [f.rel for f in info.large] == ["e/big"] and (tmp_path / "e").is_dir()
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write anywhere")
+def test_a_folder_that_may_not_be_made_stops_only_what_goes_in_it(tmp_path: Path) -> None:
+    (tmp_path / "closed").mkdir(mode=0o500)
+    out, cfg = _Collector(), ScanConfig("always", 0, dst_dirs=True, max_key=4095)
+    out.decide([meta("closed/new/a"), meta("open/b")], [], cfg)
+    table, info = out.result(Posix(Spec(str(tmp_path))), cfg)
+    assert info.special == [("closed/new/a", "cannot-make-folder")]
+    assert [f.rel for f in from_table(table)] == ["open/b"]
+
+
 def test_names_that_differ_in_case_are_found_side_by_side() -> None:
     """In a bucket, "Data/x" and "data/x" can be a million keys apart. Each was fine by itself,
     and the second was written over the first."""

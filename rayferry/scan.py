@@ -308,15 +308,17 @@ class _Collector:
                     self.small.append(f)
 
     def result(self, dst: Backend, cfg: ScanConfig) -> tuple[pa.Table, ScanInfo]:
-        info, blocked = self.info, set[str]()
+        info, blocked = self.info, dict[str, str]()
         if cfg.dst_dirs and not cfg.dry_run:
             for rel_dir in sorted(self.parents):
                 try:
                     dst.mkdir(rel_dir)
-                except (FileExistsError, NotADirectoryError):  # a file has its name, or one above
-                    blocked.add(rel_dir)
-        if blocked:  # one listed elsewhere and copied already, or there before
-            info.special += [(f.rel, "file-dir-conflict") for f in (*self.small, *info.large)
+                except (FileExistsError, NotADirectoryError):  # a file has its name, or one above:
+                    blocked[rel_dir] = "file-dir-conflict"  # listed elsewhere, or there before
+                except PermissionError:
+                    blocked[rel_dir] = "cannot-make-folder"
+        if blocked:
+            info.special += [(f.rel, blocked[parent(f.rel)]) for f in (*self.small, *info.large)
                              if parent(f.rel) in blocked]
             self.small = [f for f in self.small if parent(f.rel) not in blocked]
             info.large = [f for f in info.large if parent(f.rel) not in blocked]

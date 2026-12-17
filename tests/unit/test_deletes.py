@@ -426,6 +426,16 @@ def test_folders_are_made_though_another_task_makes_them_too(
     store.mkdir("a/b/c")
     assert (tmp_path / "new" / "a" / "b" / "c").is_dir() and len(calls) == 2
 
+    def refused(path: str, exist_ok: bool) -> None:
+        raise OSError("Failure")
+
+    monkeypatch.setattr(store.fs, "makedirs", refused)
+    with pytest.raises(OSError, match="Failure"):
+        store.mkdir("a/d")
+    (tmp_path / "new" / "f").write_text("x")
+    with pytest.raises(NotADirectoryError):
+        store.mkdir("f/g")
+
 
 def test_fsspec_does_not_take_an_error_for_a_free_name(
         sftp: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
