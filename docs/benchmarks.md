@@ -133,9 +133,10 @@ a 50 GB sample of the mixed set, and each tool ran three times.
 | AWS DataSync, basic mode | $0.0125 per GB | about $14 |
 
 That is for machines you already have running. A cluster started just for this copy also bills while
-it starts and stops: ten minutes of the eight machines and the driver is $2.11. S3 charges for the requests too, a few
-cents here, whichever tool makes them. Prices are AWS's list prices for us-west-2 in December 2026.
-We have not timed DataSync, or S3 Batch Operations, which costs $0.25 a job and $1 per million files.
+it starts and stops: ten minutes of the eight machines and the driver is $2.11. S3 charges for the
+requests too, a few cents here, whichever tool makes them. Prices are AWS's list prices for
+us-west-2 in December 2026. We have not timed DataSync, or S3 Batch Operations, which costs $0.25 a
+job and $1 per million files.
 
 ## When to use something else
 
