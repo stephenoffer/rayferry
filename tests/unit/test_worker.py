@@ -106,7 +106,7 @@ def failing(kind: Kind, retry_after: float | None = None, scope: Scope = Scope.O
 
     src = SimpleNamespace(endpoint="s3://s", read=read,
                           classify=lambda exc: Classified(kind, scope, retry_after))
-    return Ctx(cast(Any, SimpleNamespace(verify=False)), cast(Any, src),
+    return Ctx(cast(Any, SimpleNamespace(verify=False, no_clobber=False)), cast(Any, src),
                cast(Any, SimpleNamespace(endpoint="s3://d")), Meter(), Pace(math.inf))
 
 
