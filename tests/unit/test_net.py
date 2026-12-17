@@ -124,8 +124,8 @@ def test_the_stores_clients_open_connections_so(monkeypatch: pytest.MonkeyPatch)
     s3: Any = S3(Spec("s3://b/p", (("region", "us-east-1"),)))
     gcs: Any = GCS(Spec("gs://b/p", (("anonymous", "true"),)))
     azure: Any = Azure(Spec("az://c/p", (("account", "acct"), ("account_key_env", "KEY"))))
-    for manager in (s3.client._endpoint.http_session._manager,
-                    *(store.session.get_adapter("https://x").poolmanager for store in (gcs, azure))):
+    adapters = [store.session.get_adapter("https://x") for store in (gcs, azure)]
+    for manager in (s3.client._endpoint.http_session._manager, *(a.poolmanager for a in adapters)):
         assert manager.connection_pool_kw["ssl_context"]
         for pool in manager.pool_classes_by_scheme.values():
             assert issubclass(pool.ConnectionCls, SharedLookups)
