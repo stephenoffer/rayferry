@@ -9,15 +9,22 @@ waits 5 s or more.
 
 from __future__ import annotations
 
+import contextlib
+import logging
 import random
 import socket
 import threading
 import time
-from typing import Any
+from functools import lru_cache
+from typing import Any, cast
 
 from urllib3 import PoolManager
 from urllib3.exceptions import HTTPError, NewConnectionError
+from urllib3.util.connection import allowed_gai_family
 from urllib3.util.ssl_ import create_urllib3_context
+
+log = logging.getLogger("rayferry")
+TRIES = 3  # addresses tried for a connection, before the request counts as failed
 
 FRESH, FAILED = 5.0, 1.0  # seconds that a look-up is good for; S3's own say 5
 
@@ -27,12 +34,13 @@ class _Host:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
-        self.known: list[str] = []
+        self.known: list[list[str]] = []  # by family, IPv6 or IPv4, the preferred one first
         self.until = 0.0
         self.error: OSError | None = None
 
-    def address(self, name: str, port: int) -> str:
-        """Any of them, so that connections spread. Once there are some, nobody waits for more."""
+    def address(self, name: str, port: int, attempt: int) -> str:
+        """Any of them, so that connections spread, and of the other family the second time.
+        Once there are some, nobody waits for a new look-up."""
         if time.monotonic() >= self.until and self.lock.acquire(blocking=not self.known):
             try:
                 if time.monotonic() >= self.until:  # not if the one we waited for has looked
@@ -41,13 +49,15 @@ class _Host:
                 self.lock.release()
         if not self.known:
             raise self.error or OSError(f"no address for {name}")
-        return random.choice(self.known)
+        return random.choice(self.known[attempt % len(self.known)])
 
     def _look(self, name: str, port: int) -> None:
         try:
-            found = socket.getaddrinfo(name, port, type=socket.SOCK_STREAM)
-            self.known = [str(at[0]) for family, *_, at in found if family == found[0][0]]
-            self.until = time.monotonic() + FRESH
+            found: dict[int, list[str]] = {}
+            for family, *_, at in socket.getaddrinfo(name, port, allowed_gai_family(),
+                                                     socket.SOCK_STREAM):
+                found.setdefault(family, []).append(str(at[0]))
+            self.known, self.until = list(found.values()), time.monotonic() + FRESH
         except OSError as exc:  # those that wait get the same answer, not a look-up each
             self.error, self.until = exc, time.monotonic() + FAILED
 
@@ -64,17 +74,21 @@ class SharedLookups:
     def _new_conn(self) -> socket.socket:
         name = self._dns_host
         host = _hosts.setdefault((name, self.port), _Host())
-        connect = super()._new_conn  # type: ignore[misc]
+        for attempt in range(TRIES - 1):
+            with contextlib.suppress(HTTPError):
+                return self._connect(name, host, attempt)
+        return self._connect(name, host, TRIES - 1)
+
+    def _connect(self, name: str, host: _Host, attempt: int) -> socket.socket:
         try:
-            self._dns_host = host.address(name, self.port)
-            return connect()
+            self._dns_host = host.address(name, self.port, attempt)
         except OSError as exc:
-            raise NewConnectionError(self, f"Failed to resolve {name!r}: {exc}") from exc  # type: ignore[arg-type]
-        except HTTPError:
-            host.until = 0.0
-        finally:
+            raise NewConnectionError(
+                cast(Any, self), f"Failed to resolve {name!r}: {exc}") from exc
+        try:
+            return cast(Any, super())._new_conn()
+        finally:  # the name is what the server's certificate is checked against
             self._dns_host = name
-        return connect()  # as it would have: every address in turn, of both families
 
 
 def share(manager: PoolManager) -> None:
@@ -83,11 +97,12 @@ def share(manager: PoolManager) -> None:
     context = options.get("ssl_context") or create_urllib3_context()
     read, done, lock = context.load_verify_locations, set[tuple[Any, ...]](), threading.Lock()
 
-    def once(*where: Any) -> None:
+    def once(*where: Any, **named: Any) -> None:
+        what = (*where, *sorted(named.items()))
         with lock:
-            if where not in done:
-                read(*where)
-                done.add(where)
+            if what not in done:
+                read(*where, **named)
+                done.add(what)
 
     setattr(context, "load_verify_locations", once)  # noqa: B010
     options["ssl_context"] = context
@@ -95,3 +110,19 @@ def share(manager: PoolManager) -> None:
         scheme: type(pool.__name__, (pool,), {"ConnectionCls": type(
             pool.ConnectionCls.__name__, (SharedLookups, pool.ConnectionCls), {})})
         for scheme, pool in manager.pool_classes_by_scheme.items()}
+
+
+def share_botocore(client: Any) -> None:
+    """The same for a boto3 client, which keeps its manager to itself."""
+    try:
+        manager = client._endpoint.http_session._manager
+    except AttributeError:
+        _moved()
+        return
+    share(manager)
+
+
+@lru_cache
+def _moved() -> None:
+    log.warning("this release of botocore keeps its connections where rayferry does not find "
+                "them: opening many at once takes longer")

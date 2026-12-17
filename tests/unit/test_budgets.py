@@ -104,7 +104,7 @@ def test_max_connections_holds_for_the_whole_cluster(sim: Sim, most: int) -> Non
 
 @pytest.mark.parametrize("most", [100, 900, 1000, 1500])
 def test_max_connections_is_used_in_full_by_one_machine(sim: Sim, most: int) -> None:
-    """Only whole units go out: in units of 512, a limit of 1,000 gave 512."""
+    """Only whole units go out: in units of 256, a limit of 1,000 would give 768."""
     d, sent = sim(copy=True, max_connections=most)
     d.plan.add(small(100_000, 200 * MiB))
     d._share()
@@ -112,7 +112,7 @@ def test_max_connections_is_used_in_full_by_one_machine(sim: Sim, most: int) -> 
     assert 0.95 * most <= sum(f.unit.threads for f in sent) <= most
 
 
-@pytest.mark.parametrize(("nodes", "most"), [(1, 512), (2, 273), (8, 128)])
+@pytest.mark.parametrize(("nodes", "most"), [(1, 256), (2, 256), (4, 136), (8, 128)])
 def test_few_machines_ask_a_store_for_as_much_as_many_do(sim: Sim, nodes: int, most: int) -> None:
     """A node runs a unit per CPU. At 128 copies each, one machine asked S3 for a fifth of what
     it allows and took five times as long as eight, its CPUs idle."""

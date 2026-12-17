@@ -53,7 +53,7 @@ rayferry copy /mnt/data az://container/data \
 | `conditional` | `false` for stores without conditional writes. `--overwrite never` then looks for the file just before each write. |
 | `checksums` | `false` for stores that reject CRC32C checksums. `true` sends one with every write to a store other than AWS, which AWS gets anyway. |
 | `max_object` | Largest object the store accepts, in bytes |
-| `max_pool`, `read_timeout` | Connections per worker process (512), and seconds to wait for data (120) |
+| `max_pool`, `read_timeout` | Connections per worker process (256), and seconds to wait for data (120) |
 
 ## Google Cloud Storage
 

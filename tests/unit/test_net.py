@@ -8,13 +8,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 import pytest
+import requests
+from botocore.exceptions import EndpointConnectionError
 from urllib3 import PoolManager
 from urllib3.exceptions import NewConnectionError
 from urllib3.util.ssl_ import create_urllib3_context
 
 from rayferry.backends.azure import Azure
 from rayferry.backends.gcs import GCS
-from rayferry.backends.net import SharedLookups, share
+from rayferry.backends.net import SharedLookups, share, share_botocore
 from rayferry.backends.s3 import S3
 from rayferry.meta import Spec
 
@@ -82,12 +84,15 @@ def test_connections_opened_at_once_share_a_look_up(port: int, names: Any) -> No
 
 
 def test_an_address_that_does_not_answer_is_not_the_only_one_tried(port: int, names: Any) -> None:
-    """A host can have IPv6 addresses that this network does not reach."""
+    """A host can have IPv6 addresses that this network does not reach. Nor does each
+    connection that meets one look the name up again."""
     asked = names("store.two", V6, V4)
-    manager = PoolManager()
+    manager = PoolManager(maxsize=MANY)
     share(manager)
-    assert get(manager, f"http://store.two:{port}/") == 204
-    assert len(asked) == 2
+    with ThreadPoolExecutor(MANY) as pool:
+        url = f"http://store.two:{port}/together"
+        assert list(pool.map(lambda _: get(manager, url), range(MANY))) == [204] * MANY
+    assert asked == ["store.two"]
 
 
 def test_a_look_up_that_fails_is_not_repeated_by_all_that_wait(names: Any) -> None:
@@ -106,26 +111,65 @@ def test_a_look_up_that_fails_is_not_repeated_by_all_that_wait(names: Any) -> No
 
 
 def test_ca_certificates_are_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
-    context, read = create_urllib3_context(), list[tuple[Any, ...]]()
-    monkeypatch.setattr(type(context), "load_verify_locations", lambda _, *at: read.append(at))
+    context, read = create_urllib3_context(), list[Any]()
+    monkeypatch.setattr(type(context), "load_verify_locations",
+                        lambda _, *at, **kw: read.append(at or kw))
     share(PoolManager(ssl_context=context))
     with ThreadPoolExecutor(8) as pool:
         for _ in pool.map(lambda _: context.load_verify_locations("ca.pem", None, None), range(8)):
             pass
-    context.load_verify_locations("other.pem", None, None)
-    assert read == [("ca.pem", None, None), ("other.pem", None, None)]
+    context.load_verify_locations(cafile="other.pem")  # as botocore does for a proxy's
+    context.load_verify_locations(cafile="other.pem")
+    assert read == [("ca.pem", None, None), {"cafile": "other.pem"}]
 
 
-def test_the_stores_clients_open_connections_so(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Parts of these libraries that are not documented: a new release could move them."""
+@pytest.fixture
+def stores(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any, Any]:
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "test")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
     monkeypatch.setenv("KEY", "a2V5")
-    s3: Any = S3(Spec("s3://b/p", (("region", "us-east-1"),)))
-    gcs: Any = GCS(Spec("gs://b/p", (("anonymous", "true"),)))
-    azure: Any = Azure(Spec("az://c/p", (("account", "acct"), ("account_key_env", "KEY"))))
+    monkeypatch.delenv("REQUESTS_CA_BUNDLE", raising=False)
+    return (S3(Spec("s3://b/p", (("region", "us-east-1"),))),
+            GCS(Spec("gs://b/p", (("anonymous", "true"),))),
+            Azure(Spec("az://c/p", (("account", "acct"), ("account_key_env", "KEY")))))
+
+
+def test_every_client_has_certificates_to_trust(stores: tuple[Any, Any, Any],
+                                                monkeypatch: pytest.MonkeyPatch) -> None:
+    """Some releases of requests leave them to a context of their own. With ours in its place
+    every connection to Google Cloud and Azure would have failed."""
+    opened: list[Any] = []
+
+    def look(self: Any) -> socket.socket:
+        opened.append(self)
+        raise NewConnectionError(self, "far enough")
+
+    monkeypatch.setattr(SharedLookups, "_new_conn", look)
+    s3, gcs, azure = stores
+    with pytest.raises(EndpointConnectionError):
+        s3.client.list_buckets()
+    for store in (gcs, azure):
+        with pytest.raises(requests.ConnectionError, match="far enough"):
+            store.session.get("https://store.test")
+    assert len(opened) >= 3 and all(c.ca_certs for c in opened)
+    monkeypatch.setenv("REQUESTS_CA_BUNDLE", __file__)  # any file: a company's own list
+    with pytest.raises(requests.ConnectionError, match="far enough"):
+        gcs.session.get("https://store.test")
+    assert opened[-1].ca_certs == __file__
+
+
+def test_the_stores_clients_open_connections_so(stores: tuple[Any, Any, Any]) -> None:
+    """Parts of these libraries that are not documented: a new release could move them."""
+    s3, gcs, azure = stores
     adapters = [store.session.get_adapter("https://x") for store in (gcs, azure)]
     for manager in (s3.client._endpoint.http_session._manager, *(a.poolmanager for a in adapters)):
         assert manager.connection_pool_kw["ssl_context"]
         for pool in manager.pool_classes_by_scheme.values():
             assert issubclass(pool.ConnectionCls, SharedLookups)
+
+
+def test_a_botocore_that_keeps_its_connections_elsewhere_still_works(
+        caplog: pytest.LogCaptureFixture) -> None:
+    for _ in range(2):
+        share_botocore(object())
+    assert len([r for r in caplog.records if "botocore" in r.message]) == 1

@@ -192,10 +192,11 @@ class Dispatcher:
         if self.route.copy and ops and math.isfinite(ops.cap):  # a disk has no such limit
             cpus = sum(n.cpu for n in self.nodes.values()) or 1.0  # all nodes may be lost
             most = min(POOL, max(most, int(ops.cap * TARGET / cpus)))
+        most = min(most, self.src.caps.pool, self.dst.caps.pool)
         if self.max_connections is not None:  # a share for each node, in units that fill it
             share = max(1, self.max_connections // max(1, len(self.nodes)))
-            most = min(most, max(COPY_THREADS, share // 4), share)
-        return min(most, self.src.caps.pool, self.dst.caps.pool)
+            most = share // math.ceil(share / most)
+        return most
 
     def _candidates(self, node: cluster.Node) -> list[Candidate]:
         q, plan, route, model = self.plan.queues, self.plan, self.route, self.model

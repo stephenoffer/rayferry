@@ -68,7 +68,7 @@ def test_a_node_runs_at_most_one_unit_per_cpu() -> None:
     ({"threads": 4096}, 64), ({"files": 1024}, 924), ({"threads": 8, "files": 64}, 1)])
 def test_a_unit_keeps_to_the_nodes_limits_on_threads_and_files(limits: dict[str, Any],
                                                                most: int) -> None:
-    """32 units of 512 threads are 16,384, and some containers allow 4,096 in all: the units
+    """32 units of 256 threads are 8,192, and some containers allow 4,096 in all: the units
     that found no more threads would fail, and be sent again as they were."""
     node = cluster.new_node(cluster.NodeInfo("n", 32, 1e11, ""), None,
                             cluster.Preflight(ok=True, mem_limit=10**11, **limits))
