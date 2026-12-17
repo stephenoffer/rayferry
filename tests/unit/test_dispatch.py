@@ -192,12 +192,13 @@ def result(stats: dict[Any, Stats], throttles: dict[Any, int] | None = None) -> 
 
 
 def flying(monkeypatch: pytest.MonkeyPatch, rename: bool = False, no_clobber: bool = False,
-           queue: int = 0) -> tuple[Any, list[Any]]:
+           queue: int = 0, copy: bool = False, dirs: bool = False) -> tuple[Any, list[Any]]:
     """A dispatcher with one late unit on the first of three nodes, and what it launches."""
     d = cast(Any, object.__new__(Dispatcher))
     nodes = [Node(id=i, cpu=8, ray_mem=1e9, probe=None, res={}, limit=8) for i in "abc"]
     d.nodes = {n.id: n for n in nodes}
-    d.route, d.plan = SimpleNamespace(rename=rename), SimpleNamespace(failed=[])
+    d.route, d.plan = SimpleNamespace(rename=rename, copy=copy), SimpleNamespace(failed=[])
+    d.cfg = SimpleNamespace(dst_dirs=dirs)
     d.plan.unit_failed = lambda ops, why, lost: d.plan.failed.append((ops, lost))
     d.listing = SimpleNamespace(busy=False)
     d.ledger = SimpleNamespace(remaining_fraction=lambda: 0.0)
@@ -242,6 +243,19 @@ def test_what_cannot_be_done_twice_has_no_twin(monkeypatch: pytest.MonkeyPatch,
     d, launched = flying(monkeypatch, **only_once)
     d._speculate(100.0)
     assert launched == ["a"]
+
+
+@pytest.mark.parametrize(("copy", "dirs", "twin"), [
+    (True, False, True),  # the store copies the same bytes into the same part
+    (False, False, False),  # every byte would come through the nodes twice
+    (True, True, False),  # on a disk, a late part could touch a file that is finished
+])
+def test_parts_have_a_twin_where_the_store_copies_them(
+        monkeypatch: pytest.MonkeyPatch, copy: bool, dirs: bool, twin: bool) -> None:
+    """One or two units of parts were often the last 8 s of a 47 s copy of 11 TB."""
+    d, launched = flying(monkeypatch, queue=dispatch.RANGE, no_clobber=True, copy=copy, dirs=dirs)
+    d._speculate(100.0)
+    assert (len(launched) == 2) is twin
 
 
 def test_a_cancelled_unit_is_tried_again(monkeypatch: pytest.MonkeyPatch) -> None:
