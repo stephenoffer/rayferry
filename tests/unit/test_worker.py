@@ -269,3 +269,13 @@ def test_no_wait_outlasts_the_retry_window(monkeypatch: pytest.MonkeyPatch,
         store = failing(Kind.THROTTLED, asked).src
         patiently(store, store.read, "f", 0, None, None)
     assert clock.now - start <= worker.RETRY_WINDOW
+
+
+def test_a_throttled_request_does_not_count_against_the_node() -> None:
+    """S3 asked a whole cluster to slow down, each node took it for a fault of its own, and
+    all eight were paused at once: 255 units fell to 2 for ten seconds of a 70 s copy."""
+    meter = Meter()
+    meter.failed(PhaseError("c", "s3://b", Classified(Kind.THROTTLED), OSError("SlowDown")))
+    assert meter.transient == 0 and list(meter.throttled) == [("s3://b", "c")]
+    meter.failed(PhaseError("c", "s3://b", Classified(Kind.TRANSIENT), OSError("reset")))
+    assert meter.transient == 1
