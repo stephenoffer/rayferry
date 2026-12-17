@@ -241,7 +241,10 @@ class Posix:
 
     def head(self, rel: str) -> FileMeta | None:
         try:
-            return self._meta(rel, os.stat(self.path(rel)), os.path.islink(self.path(rel)))
+            link = os.path.islink(self.path(rel))
+            if link and self.symlinks == "skip":
+                return FileMeta(rel, 0, special="symlink")
+            return self._meta(rel, os.stat(self.path(rel)), link)
         except (FileNotFoundError, NotADirectoryError):  # or a file is in its folder's place
             return None
 

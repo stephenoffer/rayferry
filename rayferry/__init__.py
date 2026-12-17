@@ -125,7 +125,7 @@ def transfer(
     from rayferry.model import Model
     from rayferry.plan import make_route
     from rayferry.roots import local_root, may_be_one
-    from rayferry.scan import ScanConfig, Work, scan_task
+    from rayferry.scan import ScanConfig, scan_task, starts
     from rayferry.state import State, default_dir, hold
 
     _check(overwrite, verify, move, mirror, max_cpus, max_connections)
@@ -175,15 +175,12 @@ def transfer(
             dst_prefix_bytes=len(key_prefix.encode("utf-8", "surrogateescape")) + 1,
             max_object=target.caps.max_object,
             **filters)
-        if roots.single and source.caps.seekable:  # list just the keys around that name
-            work = [Work(lo=roots.single[:-1], hi=roots.single, ranged=True)]
-        else:
-            work = [Work(dirs=("",), ranged=source.caps.seekable)]
+        work = starts(source, cfg)
         src_spec, dst_spec = markers.stamp(src_spec), markers.stamp(dst_spec)
         source, target = open_backend(src_spec), open_backend(dst_spec)
         # Between object stores nothing in the listing waits on preflight: list meanwhile.
         early: list[Any] = [scan_task.remote(src_spec, dst_spec, w, cfg) for w in work] if (
-            source.caps.seekable and not dst_posix) else []
+            source.caps.seekable and not dst_posix and len(work) == 1) else []
         samples = () if dry_run or not source.network else _samples(source, cfg)
         found = _preflight(src_spec, dst_spec, not dry_run, samples, move or mirror)
         if dst_posix:
@@ -249,12 +246,14 @@ def _filters(include: Sequence[str], exclude: Sequence[str], min_size: int,
              files_from: Iterable[str] | None) -> dict[str, Any]:
     """The scan's file filters: ages become modification-time bounds from now."""
     now = time.time()
+    files = None if files_from is None else frozenset(
+        p.strip().lstrip("/").removeprefix("./") for p in files_from if p.strip())
     return {
         "include": tuple(include), "exclude": tuple(exclude), "min_size": min_size,
         "max_size": max_size, "modified_after": now - max_age if max_age is not None else 0.0,
         "modified_before": now - min_age if min_age is not None else None,
-        "files": None if files_from is None else frozenset(
-            p.strip().lstrip("/").removeprefix("./") for p in files_from if p.strip()),
+        "files": files, "folders": None if files is None else frozenset(
+            rel[:i] for rel in files for i, c in enumerate(rel) if c == "/"),
     }
 
 

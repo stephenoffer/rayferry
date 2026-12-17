@@ -11,6 +11,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from rayferry import _filters
 from rayferry.backends import posixfs
 from rayferry.backends.base import shown
 from rayferry.backends.fsspec_ import Fsspec
@@ -29,7 +30,9 @@ from rayferry.scan import (
     covers,
     from_table,
     needs_copy,
+    pages,
     pieces,
+    starts,
     to_table,
     wanted,
 )
@@ -190,7 +193,8 @@ class Listed:
     """A store listed by key range that counts its requests."""
 
     def __init__(self, names: list[str]) -> None:
-        self.names, self.requests, self.caps = sorted(names), 0, SimpleNamespace(seekable=True)
+        self.names, self.requests, self.prefix = sorted(names), 0, "p"
+        self.caps = SimpleNamespace(seekable=True, key_limit=1024)
 
     def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
         self.requests += 1
@@ -229,6 +233,42 @@ def test_what_lies_between_two_source_keys_is_not_listed() -> None:
     assert _beside(cast(Any, store), page, Work(ranged=True), only) == []
     assert _beside(cast(Any, store), Page([], []), Work(ranged=True), CFG) == []
     assert store.requests == 0
+
+
+def test_a_list_of_files_is_looked_up_and_not_filtered_out_of_everything(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Three files out of a bucket of a billion took a listing of the billion."""
+    names = frozenset({"k/0000007", "k/0040000", "none", "x" * 1100, "odd\udce9"})
+    store = Listed([f"k/{i:07d}" for i in range(50_000)])
+    cfg = replace(CFG, files=names)
+    [work] = starts(cast(Any, store), cfg)
+    [page] = pages(cast(Any, store), work, cfg, left := [])
+    assert [f.rel for f in page.files] == ["k/0000007", "k/0040000"]
+    assert store.requests <= 3 and not left
+    monkeypatch.setattr("rayferry.scan.NAMES", 2)
+    assert [w.names for w in starts(cast(Any, store), cfg)] == [
+        ("k/0000007", "k/0040000"), ("none",)]
+    # Elsewhere, only the directories on the way to them are listed.
+    for rel in ("a/b/wanted", "a/c/other", "d/other", "top"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("")
+    cfg = ScanConfig("always", 0, **_filters([], [], 0, None, None, None, ["a/b/wanted", "top"]))
+    [work] = starts(tree := Posix(Spec(str(tmp_path))), cfg)
+    assert sorted(p.at for p in pages(tree, work, cfg, [])) == ["", "a", "a/b"]
+
+
+def test_one_file_is_looked_up_and_its_folder_not_listed(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "f").write_text("xyz")
+    (tmp_path / "link").symlink_to("f")
+    monkeypatch.setattr(Posix, "list_dir", None)
+    for name, options, special in (("f", (), ""), ("link", (), ""),
+                                   ("link", (("symlinks", "skip"),), "symlink")):
+        store, cfg = Posix(Spec(str(tmp_path), options)), replace(CFG, single=name)
+        [work] = starts(store, cfg)
+        [page] = pages(store, work, cfg, [])
+        assert [(f.rel, f.special) for f in page.files] == [(name, special)]
+        assert [f.rel for f in _beside(store, page, work, cfg)] == ([] if special else [name])
 
 
 def test_files_are_looked_up_by_name_in_a_destination_folder(

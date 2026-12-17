@@ -144,8 +144,9 @@ def _compare(src: Spec, dst: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Tabl
     confirm(src, dst)
     s, d = open_backend(src), open_backend(dst)
     found, extra = Found(), list[FileMeta]()
-    # Seen from the destination, what to leave out is what lies inside it.
-    here = replace(cfg, skip=cfg.reserved)
+    # Seen from the destination, what to leave out is what lies inside it. All the rest is
+    # listed, whatever the filters select: the source's marker may be anywhere.
+    here = replace(cfg, skip=cfg.reserved, folders=None)
     # The driver's marker at a local source, and at a local destination under the same name.
     mark, own = src.seen.mark if src.seen else "", dst.seen.mark if dst.seen else ""
     for page in pages(d, work, here, found.work):

@@ -140,6 +140,9 @@ def test_a_sync_stops_if_its_source_turns_up_at_the_destination(
     (dst / "gone" / args[0].seen.mark).write_text("")
     table, found = compare(args)
     assert found.nested and not found.count and not table.num_rows
+    # A list of files narrows what is copied, not where the marker is looked for.
+    few = replace(CFG, files=frozenset({"old"}), folders=frozenset())
+    assert compare((*args[:2], few))[1].nested
 
 
 def delete(args: tuple[Spec, Spec, ScanConfig], table: Any) -> Any:

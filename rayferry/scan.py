@@ -29,6 +29,7 @@ BUDGET = 20_000  # keys one task lists before handing the rest back
 LEAP = 999  # keys listed at a time beside a source page: one request, on S3 and on GCS
 CLOCK_SLACK = 5.0  # seconds that the clocks of two stores, and of the driver, may differ
 WALK_CHUNK = 16  # directories handed to one follow-up task
+NAMES = 1_000  # names one task looks for, of a list of files to copy
 LOW, BASE, WIDTH = 0x20, 0x7E - 0x20 + 3, 6  # printable ASCII digits for range boundaries
 
 
@@ -39,6 +40,7 @@ class Work:
     hi: str | None = None
     ranged: bool = False
     budget: int = BUDGET
+    names: tuple[str, ...] = ()  # range mode: only these, sorted
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,6 +69,7 @@ class ScanConfig:
     modified_after: float = 0.0  # epoch seconds (--max-age)
     modified_before: float | None = None  # (--min-age)
     files: frozenset[str] | None = None  # --files-from: only these paths
+    folders: frozenset[str] | None = None  # and the directories on the way to them
 
 
 @dataclass
@@ -288,11 +291,33 @@ class Page(NamedTuple):
     files: list[FileMeta]
     dirs: list[str]  # walking: the subdirectories
     at: str = ""  # walking: the directory
+    part: bool = False  # walking: only some of its files, perhaps of very many
+
+
+def starts(b: Backend, cfg: ScanConfig) -> list[Work]:
+    """Where to begin listing a store, for what the filters can select in it."""
+    if not b.caps.seekable:
+        return [Work(dirs=("",))]
+    if cfg.single:  # just the keys around that name
+        return [Work(lo=cfg.single[:-1], hi=cfg.single, ranged=True)]
+    if cfg.files is None:
+        return [Work(dirs=("",), ranged=True)]
+    names = sorted(n for n in cfg.files if shown(n) == n  # others no key can be
+                   and len(f"{b.prefix}/{n}".encode()) <= b.caps.key_limit)
+    return [Work(names=tuple(names[i:i + NAMES]), ranged=True)
+            for i in range(0, len(names), NAMES)]
 
 
 def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work]) -> Iterator[Page]:
     """List a piece of work up to its budget, one directory or one range of keys at a time,
     and add what remains of it to left."""
+    if work.names:
+        yield Page(_among(b, "", list(work.names)), [])
+        return
+    if cfg.single and not work.ranged:  # its directory may hold millions of others
+        found = b.head(cfg.single)
+        yield Page([found] if found else [], [], part=True)
+        return
     if work.ranged:
         files, more = b.list_range(work.lo, work.hi, work.budget)
         if more:
@@ -304,9 +329,8 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work]) -> Iterator
     while stack and listed < work.budget and time.monotonic() < deadline:
         at = stack.pop()
         files, dirs = b.list_dir(at)
-        if cfg.single:
-            files, dirs = [f for f in files if f.rel == cfg.single], []
-        dirs = [d for d in dirs if not _under(d, cfg.skip, cfg)]
+        dirs = [d for d in dirs if not _under(d, cfg.skip, cfg)
+                and (cfg.folders is None or d in cfg.folders)]
         yield Page(files, dirs, at)
         listed += len(files)
         stack.extend(dirs)
@@ -317,10 +341,11 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work]) -> Iterator
 def _beside(dst: Backend, page: Page, work: Work, cfg: ScanConfig) -> list[FileMeta]:
     """The destination's side of a source page, by the cheapest means the store offers. Files
     that cannot be written there are only reported: looking for some of their names fails."""
-    rels = [f.rel for f in page.files if wanted(f.rel, cfg) and not _problem(f, cfg, set())]
+    rels = sorted(f.rel for f in page.files
+                  if wanted(f.rel, cfg) and not _problem(f, cfg, set()))
     if not rels:
         return []
-    if not work.ranged:
+    if not work.ranged and not page.part:
         return dst.list_dir(page.at)[0]
     if dst.caps.seekable:
         return _among(dst, work.lo, rels)
@@ -331,9 +356,10 @@ def _beside(dst: Backend, page: Page, work: Work, cfg: ScanConfig) -> list[FileM
 
 
 def _before(name: str) -> str:
-    """Something that sorts before this name, with little or nothing between the two."""
+    """Something that sorts before this name, with little or nothing between the two. Never
+    longer than a key can be."""
     head, last = name[:-1], name[-1:]
-    return f"{head}{chr(ord(last) - 1)}~" if " " < last <= "~" else head
+    return f"{head}{chr(ord(last) - 1)}~" if " " < last <= "~" and len(name) < 200 else head
 
 
 def _among(dst: Backend, lo: str, rels: list[str]) -> list[FileMeta]:
