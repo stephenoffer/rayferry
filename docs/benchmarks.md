@@ -7,8 +7,8 @@ Each time is the median of several runs, with the range after it. Within each se
 took turns on the same machines, and we compared every copy with its source afterward, so a tool
 that left files behind shows it. The slowest tools ran once each, in a later job on the same kind
 of machine, and were stopped if they hadn't finished in 30 or 60 minutes. Rayferry's times are for
-commit `9116e57`, for `d67d719` in the races added on 18 December, and for `de797cc` from S3 to a
-local disk. [How we measured](#how-we-measured) has the versions, settings and machines.
+commit `9116e57`, for `d67d719` in most of the races added on 18 December, and for `de797cc` from S3
+to a local disk. [How we measured](#how-we-measured) has the versions, settings and machines.
 
 ## At a glance
 
@@ -205,7 +205,9 @@ on one n2-standard-32, with every byte passing through the machine. Three runs e
 | **Rayferry, told to stream** | every byte through the machine | 73 (54-107) | |
 | JuiceFS 1.4.2 sync | 256 threads; its default is 10 | 364 (364-492) | 5x faster |
 
-Copies that Google Cloud makes itself, against `gcloud storage` and rclone, are still being timed.
+This race ran a trial build of Rayferry, not the main branch, and is being timed again. [How we
+measured](#how-we-measured) says what ran. Copies that Google Cloud makes itself, against
+`gcloud storage` and rclone, are still being timed.
 
 ## From a local disk to S3
 
@@ -239,10 +241,11 @@ more times. By then nothing was left to copy, so these times are for comparing t
 | JuiceFS 1.4.2 | `sync`, 256 threads | 1 (1-1) |
 | s5cmd 2.3.0 | `sync`, 256 workers | 5 (5-6) |
 | **Rayferry** | `copy`, its defaults | 18 (18-19) |
+| AWS CLI 1.46.3 | `sync`, its defaults | 18 (17-19) |
 | rclone 1.76.1 | `copy`, 64 transfers | 104 (89-107) |
 
 s5cmd left one file out in all four of its runs. Rayferry sent no copies in these runs: its 18
-seconds went to starting up and comparing the two listings. The AWS CLI's runs were still going when this was written.
+seconds went to starting up and comparing the two listings.
 
 ## What it costs
 
@@ -262,8 +265,8 @@ job and $1 per million files.
 
 When every byte has to pass through eight machines, JuiceFS was faster. From S3 to a local disk on
 one machine, JuiceFS was, though it doesn't wait for the disk, and from a local disk to S3, s3sync
-was. For a few small files, or a sync that finds nothing to copy, the single-machine tools
-were quicker, with s3sync among the quickest in both.
+was. For a few small files the other tools were all quicker, and for a sync that finds nothing to
+copy s3sync, JuiceFS and s5cmd were, with s3sync among the quickest in both.
 
 Rayferry is for copies inside a store, on one machine or many, for files over 5 GB, and for sets
 that mix a million small files with huge ones, without working out settings for each.
@@ -285,12 +288,14 @@ hour on the other sets, was stopped, and the table says how much it had copied. 
 its defaults. We gave the other tools more requests at once where their guides suggest it, and
 [`benchmarks/baselines.py`](../benchmarks/baselines.py) has every setting.
 
-Rayferry was timed on 17 December 2026, at commit `9116e57`. The races between clouds, inside
-Google Cloud Storage, from a local disk, of small copies and of syncs ran on 18 December, at commit
-`d67d719`. Their Google Cloud machines were an n2-standard-32 with an n2-standard-8 driver, in
-us-central1, and the small copies and syncs ran on the m6id.8xlarge, like the local disk. The copy
-from S3 to a local disk was timed again on 18 December, at commit `de797cc`, which has pull requests
-#21, #24 and #25.
+Rayferry was timed on 17 December 2026, at commit `9116e57`. The races between clouds, from a local
+disk, of small copies and of syncs ran on 18 December with Rayferry at commit `d67d719`; only the
+benchmark scripts had changed since. The race inside Google Cloud Storage ran commit `86c6b42`
+instead: `f8931d3` with two trial changes to how Rayferry sets its limits, which were not kept, so
+that race is being timed again on the main branch. The Google Cloud machines were an n2-standard-32
+with an n2-standard-8 driver, in us-central1, and the small copies and syncs ran on the
+m6id.8xlarge, like the local disk. The copy from S3 to a local disk was timed again on 18 December,
+at commit `de797cc`, which adds #25 to the code of `d67d719`.
 
 ## Run them yourself
 
