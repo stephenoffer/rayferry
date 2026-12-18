@@ -364,9 +364,9 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
     """List a piece of work up to its budget, one directory or one range of keys at a time,
     and add what remains of it to left. split: a huge directory need not come as one page.
 
-    The first piece lists one page (or, walking, one folder), and what it hands back lists with
-    ever larger budgets: while it listed 20,000 keys, 4 to 5 seconds of S3 pages, no copying
-    could begin."""
+    The first piece lists one page (or, walking, folders up to that many names, each whole), and
+    what it hands back lists with ever larger budgets: while it listed 20,000 keys, 4 to 5
+    seconds of S3 pages, no copying could begin."""
     more_budget = min(BUDGET, work.budget * GROW)
     if work.names:
         yield Page(_among(b, "", list(work.names)), [])

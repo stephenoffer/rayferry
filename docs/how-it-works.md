@@ -10,8 +10,9 @@ the mix.
 Each listing task takes a range of names, lists it at the source and the destination, and keeps
 only the files that need work. Nobody has to compare two full listings. On S3 and Google Cloud
 Storage the first task lists one page of names, and copying starts as soon as that page comes back.
-On a store that is walked, it lists one folder. What it hands back is listed with four times as many
-names a task, up to 20,000, while the first files are copied.
+On a store that is walked, it lists folders until it has 1,000 names, and a folder always comes
+whole. What it hands back is listed with four times as many names a task, up to 20,000, while the
+first files are copied.
 
 S3 and Google Cloud Storage are split by key range, so a flat folder with a million files lists in
 parallel. Other stores are walked directory by directory. When only the source is split this way,
