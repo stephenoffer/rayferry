@@ -8,8 +8,9 @@ the mix.
 ## List both sides together
 
 Each listing task takes a range of names, lists it at the source and the destination, and keeps
-only the files that need work. Nobody has to compare two full listings. Copying starts when the
-first ranges come back, while the rest are still being listed.
+only the files that need work. Nobody has to compare two full listings. The first task lists one
+page of names, so copying starts within a second, and each range it hands back is listed with four
+times as many names, up to 20,000 a task. The rest is listed while the first files are copied.
 
 S3 and Google Cloud Storage are split by key range, so a flat folder with a million files lists in
 parallel. Other stores are walked directory by directory. When only the source is split this way,

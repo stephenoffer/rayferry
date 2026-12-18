@@ -284,6 +284,35 @@ class Listed:
         return [meta(n) for n in found[:limit]], len(found) >= limit
 
 
+@pytest.mark.parametrize("ranged", [True, False])
+def test_the_first_listing_is_one_page_and_what_it_hands_back_lists_more(
+        ranged: bool, tmp_path: Path) -> None:
+    """The first task listed 20,000 keys, 4 to 5 seconds of S3 pages, before any file could be
+    copied. Now it lists a page; each piece handed back lists four times more, up to BUDGET."""
+    names = [f"d{i % 7}/{i:05d}" for i in range(3000)]
+    if ranged:
+        store: Any = Listed(names)
+    else:
+        for name in names:
+            (tmp_path / name).parent.mkdir(exist_ok=True)
+            (tmp_path / name).touch()
+        store = Posix(Spec(str(tmp_path)))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("rayferry.scan.FIRST", 10)
+        patch.setattr("rayferry.scan.BUDGET", 160)
+        [work] = starts(store, CFG)
+        todo, seen, firsts, budgets = [work], list[str](), list[int](), list[int]()
+        while todo:
+            work = todo.pop(0)
+            budgets.append(work.budget)
+            listed = [f.rel for page in pages(store, work, CFG, todo) for f in page.files]
+            firsts += [] if firsts else [len(listed)]
+            seen += listed
+    assert sorted(seen) == sorted(names)  # each once
+    assert budgets[0] == 10 and set(budgets) <= {10, 40, 160} and 160 in budgets
+    assert firsts[0] <= (10 if ranged else 3000 // 7 + 1)  # a folder comes whole
+
+
 @given(st.lists(keys, unique=True, max_size=40), st.lists(keys, unique=True, max_size=40),
        st.integers(1, 5))
 @settings(max_examples=300, deadline=None)
