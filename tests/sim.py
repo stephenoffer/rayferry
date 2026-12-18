@@ -1,0 +1,665 @@
+"""A cluster, its stores and a clock, simulated, for the real dispatcher to run against.
+
+What decides is rayferry's own: the dispatcher, its plan, the packing of units, the cost model and
+every control step. What it decides about is not: Ray, the clock, the node probes and the workers
+are replaced by a fluid model of the hardware, so that a test can watch a whole run in seconds.
+
+Each of a unit's threads does one request at a time, as a worker's do: a first-byte latency, then
+its bytes at the slowest of its connection's speed and an equal share of each thing they pass
+through (the node's network card or disk, the store's bandwidth, its worker process). A store
+answers SlowDown, at random, to the share of requests over its limit, and the op starts again after
+a backoff, as S3 and the worker do. Probes count the bytes through each node, as the kernel does.
+
+`python -m tests.sim [names]` runs scenarios and prints what the estimates did, second by second.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import logging
+import math
+import random
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
+
+from ray.exceptions import TaskCancelledError
+
+from rayferry import cluster, dispatch
+from rayferry.backends.base import GiB, MiB
+from rayferry.dispatch import Dispatcher
+from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome, Spec, Stats, Unit, UnitResult
+from rayferry.meta import type_key as type_of
+from rayferry.model import PRIORS, Model, endpoint_kind
+from rayferry.pack import STREAM_CHUNK, Route
+from rayferry.probe import Counters, Preflight
+from rayferry.scan import ScanConfig
+from rayferry.state import State
+from rayferry.worker import ATTEMPTS, BACKOFF_BASE, BACKOFF_CAP
+from tests.unit.test_pack import POSIX, S3
+
+START = 100.0  # the clock's first reading
+COLD, WARM = 1.0, 0.05  # seconds before a unit runs: a new worker process, or an idle one
+
+
+@dataclass
+class Machine:
+    cpus: int = 32
+    nic: float = 1.5e9  # bytes/s each way: 12.5 Gbit/s, less what TCP and TLS take
+    disk_r: float = 2.5e9
+    disk_w: float = 1.8e9
+    probed_disk_w: float | None = None  # what preflight measures, for a local destination
+    process: float = 1.2e9  # bytes/s one worker process moves, all its threads together
+    memory: float = 128e9
+
+
+@dataclass
+class Store:
+    reads: float = 5500.0  # requests a second it serves before answering SlowDown
+    writes: float = 3500.0
+    first_byte: float = 0.030  # seconds
+    write_latency: float = 0.040
+    copy_latency: float = 0.100
+    meta_latency: float = 0.030
+    stream: float = 90e6  # bytes/s one connection carries
+    copy_stream: float = 50e6
+    bandwidth: float = math.inf  # bytes/s in all, each way
+    copy_bandwidth: float = math.inf
+    local: bool = False  # a node's own disk: its bytes pass through disk_r and disk_w
+
+
+def nvme() -> Store:
+    return Store(math.inf, math.inf, 0.0002, 0.0005, 0.001, 0.0002, 2e9, local=True)
+
+
+@dataclass(frozen=True, slots=True)
+class Req:
+    ep: str
+    side: str  # r, w, c or m: as the worker times it
+    cls: str  # r or w: the store limit it counts against
+    tkey: str
+    size: int
+    keys: int = 1  # requests it is to the store: a batch delete is one per key
+
+
+def requests(op: Op, src: str, dst: str) -> list[Req]:
+    """The requests a worker makes for an op, in order."""
+    f, k = op.file, op.kind
+    tkey = f.type_key if f else ""
+    size = op.end - op.start if k in (OpKind.PART, OpKind.COPY_PART) else (f.size if f else 0)
+    if k in (OpKind.FILE, OpKind.PART):
+        return [Req(src, "r", "r", tkey, size), Req(dst, "w", "w", tkey, size)]
+    if k is OpKind.STREAM:
+        out = [Req(dst, "m", "w", "", 0)]
+        for at in range(0, size, STREAM_CHUNK):
+            n = min(STREAM_CHUNK, size - at)
+            out += [Req(src, "r", "r", tkey, n), Req(dst, "w", "w", tkey, n)]
+        return [*out, Req(dst, "m", "w", "", 0)]
+    if k in (OpKind.COPY, OpKind.COPY_PART):
+        return [Req(dst, "c", "w", tkey, size)]
+    if k is OpKind.START:
+        return [Req(src, "m", "r", "", 0), Req(dst, "m", "w", "", 0)]
+    if k is OpKind.DELETE:
+        return [Req(src, "m", "w", "", 0, keys=len(op.spent))]
+    return [Req(dst, "m", "w", "", 0)]  # finalize, abort, rename
+
+
+def answer(i: int, op: Op) -> OpResult:
+    if op.kind is OpKind.START:
+        assert op.file is not None
+        return OpResult(i, Outcome.DONE, etag=f"upload-{op.file.rel}")
+    if op.kind in (OpKind.PART, OpKind.COPY_PART):
+        return OpResult(i, Outcome.DONE, etag=f"etag-{op.part}")
+    return OpResult(i, Outcome.DONE)
+
+
+NEXT, TOKEN, WAIT, LATENCY, BYTES, DONE = range(6)
+
+
+class Thread:
+    __slots__ = ("at", "attempt", "dims", "finished", "index", "left", "op", "reqs", "since",
+                 "speed", "state", "weight")
+
+    def __init__(self) -> None:
+        self.state, self.left, self.at, self.attempt = NEXT, 0.0, 0, 0
+        self.index, self.since, self.finished, self.speed, self.weight = -1, 0.0, 0.0, 0.0, 1.0
+        self.op: Op | None = None
+        self.reqs: list[Req] = []
+        self.dims: list[tuple[str, ...]] = []
+
+
+class Running:
+    """A unit on its node: its threads, and what its meter counts."""
+
+    def __init__(self, unit: Unit, begins: float) -> None:
+        self.unit, self.begins, self.started, self.next = unit, begins, False, 0
+        self.threads: list[Thread] = []
+        self.results: list[OpResult] = []
+        self.stats: dict[tuple[str, str, str], Stats] = {}
+        self.requests: dict[tuple[str, str], int] = {}
+        self.throttled: dict[tuple[str, str], float] = {}
+        self.read = self.written = 0
+        self.burst = max(unit.ops_rate, unit.threads, 1.0)
+        self.tokens, self.stamp = self.burst, begins  # full, as a worker's bucket starts
+        self.result: UnitResult | None = None
+        self.cancelled = False
+
+    def take(self, now: float) -> float:
+        """Seconds to wait for a token to start an op; 0 if one was taken."""
+        rate = self.unit.ops_rate
+        if math.isinf(rate):
+            return 0.0
+        self.tokens = min(self.burst, self.tokens + (now - self.stamp) * rate)
+        self.stamp = now
+        if self.tokens >= 1.0:
+            self.tokens -= 1.0
+            return 0.0
+        return (1.0 - self.tokens) / rate
+
+
+class Ref:
+    """What Ray's remote calls return: a unit's result, or a probe's counters."""
+
+    def __init__(self, running: Running | None = None, counters: Counters | None = None) -> None:
+        self.running, self.counters = running, counters
+
+    @property
+    def ready(self) -> bool:
+        return self.counters is not None or (
+            self.running is not None and (self.running.result is not None or
+                                          self.running.cancelled))
+
+
+class Overtime(Exception):
+    pass
+
+
+class World:
+    def __init__(self, machines: dict[str, Machine], stores: dict[str, Store], src: str,
+                 dst: str, dt: float = 0.02, seed: int = 1, limit: float = 900.0) -> None:
+        self.machines, self.stores, self.src, self.dst = machines, stores, src, dst
+        self.t, self.dt, self.deadline = START, dt, START + limit
+        self.rng = random.Random(seed)
+        self.units: list[Running] = []
+        self.counted = {n: dict.fromkeys(("rx", "tx", "disk_r", "disk_w", "cpu"), 0.0)
+                        for n in machines}
+        self.workers = dict.fromkeys(machines, 0)  # processes started on each node
+        self.issued: dict[tuple[str, str], float] = {}  # requests this step, by store and class
+        self.load: dict[tuple[str, str], float] = {}  # requests a second, over about a second
+        self.throttles = 0
+
+    # -- what Ray and the probes see ----------------------------------------------------------
+
+    def launch(self, unit: Unit) -> Ref:
+        here = sum(1 for r in self.units if r.unit.node == unit.node)
+        cold = here >= self.workers[unit.node]
+        self.workers[unit.node] += cold
+        running = Running(unit, self.t + (COLD if cold else WARM) * self.rng.uniform(0.5, 1.5))
+        self.units.append(running)
+        return Ref(running)
+
+    def cancel(self, ref: Ref) -> None:
+        r = ref.running
+        if r is not None and r.result is None and not r.cancelled:
+            r.cancelled = True
+            self.units.remove(r)
+
+    def counters(self, node: str) -> Counters:
+        c, m = self.counted[node], self.machines[node]
+        mem = sum(r.unit.memory for r in self.units if r.unit.node == node)
+        return Counters(self.t, int(c["rx"]), int(c["tx"]), int(c["disk_r"]), int(c["disk_w"]),
+                        c["cpu"], 0, int(mem), int(m.memory), 0, int((c["rx"] + c["tx"]) / 1448))
+
+    def held(self) -> float:
+        return sum(r.unit.num_cpus for r in self.units)
+
+    def alive(self) -> dict[str, cluster.NodeInfo]:
+        return {n: info(n, m) for n, m in self.machines.items()}
+
+    # -- time --------------------------------------------------------------------------------
+
+    def advance(self, seconds: float, stop: Callable[[], bool] = lambda: False) -> None:
+        until = self.t + seconds
+        while self.t < until - 1e-9 and not stop():
+            self.step(min(self.dt, until - self.t))
+
+    def step(self, dt: float) -> None:
+        if self.t > self.deadline:
+            raise Overtime(f"still running after {self.deadline - START:.0f} simulated seconds")
+        now = self.t
+        live = []
+        for r in self.units:
+            if not r.started and r.begins <= now:
+                r.started, r.stamp = True, now
+                r.threads = [Thread() for _ in range(max(1, r.unit.threads))]
+            if r.started:
+                live.append(r)
+        sharing: dict[tuple[str, ...], float] = {}  # the weights of the transfers through each
+        for r in live:
+            for th in r.threads:
+                if th.state == BYTES:
+                    for d in th.dims:
+                        sharing[d] = sharing.get(d, 0.0) + th.weight
+        for r in live:
+            for th in r.threads:
+                if th.state != DONE:
+                    self._advance(th, r, now, dt, sharing)
+        self.t = now + dt
+        for key, n in self.issued.items():
+            self.load[key] = self.load.get(key, 0.0) + (n / dt - self.load.get(key, 0.0)) * min(
+                1.0, dt)
+        for key in self.load:
+            if key not in self.issued:
+                self.load[key] *= 1 - min(1.0, dt)
+        self.issued.clear()
+        for r in live:
+            if all(th.state == DONE for th in r.threads):
+                self._finish(r)
+
+    def _finish(self, r: Running) -> None:
+        end = max(th.finished for th in r.threads)
+        r.result = UnitResult(
+            r.unit.uid, end - r.begins, sorted(r.results, key=lambda x: x.index), r.stats,
+            r.read, r.written, r.requests, {k: end - t for k, t in r.throttled.items()},
+            peak=r.unit.memory // 2)
+        self.units.remove(r)
+
+    def cap(self, dim: tuple[str, ...]) -> float:
+        kind, who = dim[0], dim[1]
+        if kind in ("rx", "tx"):
+            return self.machines[who].nic
+        if kind == "disk_r":
+            return self.machines[who].disk_r
+        if kind == "disk_w":
+            return self.machines[who].disk_w
+        if kind == "proc":
+            return self.machines[who].process
+        store = self.stores[who]
+        return store.copy_bandwidth if kind == "copy" else store.bandwidth
+
+    def _dims(self, req: Req, r: Running) -> tuple[list[tuple[str, ...]], float]:
+        store, node = self.stores[req.ep], r.unit.node
+        spread = self.rng.uniform(0.7, 1.3)  # connections differ in speed
+        if req.side == "c":
+            return ([("copy", req.ep)] if math.isfinite(store.copy_bandwidth) else []), (
+                store.copy_stream * spread)
+        dims: list[tuple[str, ...]] = [("proc", node, str(r.unit.uid))]
+        if req.side == "r":
+            dims.append(("disk_r" if store.local else "rx", node))
+        else:
+            dims.append(("disk_w" if store.local else "tx", node))
+        if math.isfinite(store.bandwidth):
+            dims.append(("out" if req.side == "r" else "in", req.ep))
+        return dims, store.stream * spread
+
+    def _latency(self, req: Req, load: float, limit: float) -> float:
+        store = self.stores[req.ep]
+        base = {"r": store.first_byte, "w": store.write_latency, "c": store.copy_latency,
+                "m": store.meta_latency}[req.side]
+        rho = min(load / limit, 2.0) if math.isfinite(limit) else 0.0
+        # A store slows a little as it nears its limit, and no two requests take the same time.
+        return base * (1 + 0.5 * rho**4) * self.rng.lognormvariate(0.0, 0.4)
+
+    def _issue(self, th: Thread, r: Running, now: float) -> None:
+        """Send the thread's next request; a throttled one starts the op again later."""
+        req = th.reqs[th.at]
+        store, key = self.stores[req.ep], (req.ep, req.cls)
+        self.issued[key] = self.issued.get(key, 0.0) + req.keys
+        r.requests[(req.ep, req.side)] = r.requests.get((req.ep, req.side), 0) + 1
+        limit = store.reads if req.cls == "r" else store.writes
+        load = self.load.get(key, 0.0)
+        latency = self._latency(req, load, limit)
+        if load > limit and self.rng.random() > limit / load:
+            self.throttles += 1
+            r.throttled[(req.ep, req.side)] = now
+            if th.attempt + 1 >= ATTEMPTS:
+                r.results.append(OpResult(th.index, Outcome.RETRY, "attempts exhausted"))
+                th.state = NEXT
+                return
+            backoff = self.rng.uniform(0, min(BACKOFF_CAP, BACKOFF_BASE * 2 ** th.attempt))
+            th.attempt += 1
+            th.state, th.left, th.at = WAIT, latency + backoff, 0
+            return
+        th.state, th.left, th.since = LATENCY, latency, now
+
+    def _complete(self, th: Thread, r: Running, now: float) -> None:
+        req = th.reqs[th.at]
+        p = PRIORS[endpoint_kind(req.ep)][req.side]
+        cpu = p.c0 + p.c1 * req.size  # what the worker spends is what the prior says it does
+        r.stats.setdefault((req.ep, req.side, req.tkey), Stats()).add(req.size, now - th.since,
+                                                                      cpu)
+        self.counted[r.unit.node]["cpu"] += cpu
+        if req.side == "r":
+            r.read += req.size
+        elif req.side == "w":
+            r.written += req.size
+        th.at += 1
+        if th.at < len(th.reqs):
+            self._issue(th, r, now)
+        else:
+            assert th.op is not None
+            r.results.append(answer(th.index, th.op))
+            th.state = NEXT
+
+    def _advance(self, th: Thread, r: Running, now: float, budget: float,
+                 sharing: dict[tuple[str, ...], float]) -> None:
+        """Run one thread for `budget` seconds from `now`, through as many states as fit."""
+        node = r.unit.node
+        while budget > 1e-12:
+            s = th.state
+            if s == NEXT:
+                if r.next >= len(r.unit.ops):
+                    th.state, th.finished = DONE, now
+                    return
+                th.index, th.op, th.attempt = r.next, r.unit.ops[r.next], 0
+                th.reqs = requests(th.op, self.src, self.dst)
+                r.next += 1
+                th.state = TOKEN
+            elif s == TOKEN:
+                wait = r.take(now)
+                if wait > 0:
+                    th.state, th.left = WAIT, wait
+                else:
+                    th.at = 0
+                    self._issue(th, r, now)
+            elif s == WAIT:
+                used = min(budget, th.left)
+                th.left -= used
+                budget -= used
+                now += used
+                if th.left <= 1e-12:
+                    th.state = TOKEN
+            elif s == LATENCY:
+                used = min(budget, th.left)
+                th.left -= used
+                budget -= used
+                now += used
+                if th.left > 1e-12:
+                    return
+                req = th.reqs[th.at]
+                if req.size:
+                    th.state, th.left = BYTES, float(req.size)
+                    th.dims, th.speed = self._dims(req, r)
+                    th.weight = self.rng.uniform(0.5, 1.5)  # TCP shares a link unevenly
+                else:
+                    self._complete(th, r, now)
+            elif s == BYTES:
+                rate = th.speed
+                for d in th.dims:
+                    rate = min(rate, self.cap(d) * th.weight / max(sharing.get(d, 0.0), th.weight))
+                moved = min(th.left, rate * budget)
+                used = moved / rate
+                th.left -= moved
+                budget -= used
+                now += used
+                for d in th.dims:
+                    if d[0] in ("rx", "tx", "disk_r", "disk_w"):
+                        self.counted[node][d[0]] += moved
+                if th.left > 0:
+                    return
+                self._complete(th, r, now)
+            else:
+                return
+
+
+class FakeRay:
+    """The calls the dispatcher makes to Ray, answered from the world."""
+
+    def __init__(self, world: World) -> None:
+        self.world = world
+
+    def wait(self, refs: list[Any], num_returns: int = 1, timeout: float | None = None,
+             **_: Any) -> tuple[list[Any], list[Any]]:
+        if timeout:
+            self.world.advance(timeout, lambda: sum(r.ready for r in refs) >= num_returns)
+        ready = [r for r in refs if r.ready][:num_returns]
+        chosen = set(map(id, ready))
+        return ready, [r for r in refs if id(r) not in chosen]
+
+    def get(self, ref: Ref) -> Any:
+        if ref.counters is not None:
+            return ref.counters
+        assert ref.running is not None
+        if ref.running.result is None:
+            raise TaskCancelledError()
+        return ref.running.result
+
+    def cancel(self, ref: Ref, force: bool = False) -> None:
+        self.world.cancel(ref)
+
+    def kill(self, actor: Any) -> None:
+        pass
+
+    def cluster_resources(self) -> dict[str, float]:
+        return {"CPU": float(sum(m.cpus for m in self.world.machines.values()))}
+
+    def available_resources(self) -> dict[str, float]:
+        return {"CPU": self.cluster_resources()["CPU"] - self.world.held()}
+
+    def options(self, **_: Any) -> Any:
+        return SimpleNamespace(remote=self.world.launch)
+
+
+def node_id(i: int) -> str:
+    """A node ID as Ray makes them, 28 bytes in hex, that starts with the node's number."""
+    return f"{i:02x}".ljust(56, "0")
+
+
+def info(node: str, m: Machine) -> cluster.NodeInfo:
+    return cluster.NodeInfo(node, float(m.cpus), 0.7 * m.memory, f"10.0.0.{int(node[:2], 16)}")
+
+
+class Traced(Dispatcher):
+    """Records every estimate, and what each node carried, once a second."""
+
+    trace: list[dict[str, Any]]
+
+    def _tick(self, now: float) -> None:
+        super()._tick(now)
+        row: dict[str, Any] = {"t": now - self.started, "done": self.ledger.done_bytes}
+        for name, node in self.nodes.items():
+            for dim in ("rx", "tx", "disk_r", "disk_w", "cpu", "proc"):
+                row[f"{name}.{dim}"] = node.res[dim].cap
+                row[f"{name}.{dim}.used"] = node.rates.get(dim, 0.0)
+                row[f"{name}.{dim}.admitted"] = node.demand.get(dim, 0.0)
+            row[f"{name}.held"], row[f"{name}.running"] = node.held, node.running
+        for key, r in self.ep_res.items():
+            row[key] = r.cap
+            row[f"{key}.used"] = self.ep_used.get(key, 0.0)
+        self.trace.append(row)
+
+
+@dataclass
+class Scenario:
+    name: str
+    machines: dict[str, Machine]
+    stores: dict[str, Store]
+    src: str
+    dst: str
+    files: list[FileMeta]
+    copy: bool = False  # the stores copy the bytes, not the nodes
+    limit: float = 900.0
+
+
+@dataclass
+class Record:
+    seconds: float
+    trace: list[dict[str, Any]]
+    cuts: list[tuple[float, str]]
+    summary: dict[str, Any]
+    throttles: int
+    world: World = field(repr=False)
+
+    def series(self, key: str) -> list[tuple[float, float]]:
+        return [(row["t"], row.get(key, math.nan)) for row in self.trace]
+
+
+class _Cuts(logging.Handler):
+    def __init__(self, world: World) -> None:
+        super().__init__(logging.INFO)
+        self.world, self.seen = world, list[tuple[float, str]]()
+
+    def emit(self, record: logging.LogRecord) -> None:
+        msg = record.getMessage()
+        if " -> " in msg:
+            self.seen.append((self.world.t - START, msg))
+
+
+def backend(uri: str, store: Store) -> Any:
+    return SimpleNamespace(spec=Spec(uri), caps=POSIX if store.local else S3, endpoint=uri,
+                           network=not store.local)
+
+
+@contextlib.contextmanager
+def simulated(world: World) -> Iterator[FakeRay]:
+    fake = FakeRay(world)
+    clock = SimpleNamespace(monotonic=lambda: world.t, sleep=world.advance)
+    with contextlib.ExitStack() as stack:
+        for name in ("wait", "get", "cancel", "kill", "cluster_resources", "available_resources"):
+            stack.enter_context(mock.patch.object(dispatch.ray, name, getattr(fake, name)))
+        stack.enter_context(mock.patch.object(dispatch, "time", clock))
+        stack.enter_context(mock.patch.object(dispatch, "run_unit", fake))
+        stack.enter_context(mock.patch.object(cluster, "alive_nodes", world.alive))
+        yield fake
+
+
+def run(sc: Scenario, state_dir: str, dt: float = 0.02) -> Record:
+    world = World(sc.machines, sc.stores, sc.src, sc.dst, dt=dt, limit=sc.limit)
+    src, dst = backend(sc.src, sc.stores[sc.src]), backend(sc.dst, sc.stores[sc.dst])
+    local = sc.stores[sc.dst].local
+    route = Route(sc.src, sc.dst, src.network, dst.network, sc.copy, False, False, dst.caps)
+    cfg = ScanConfig(overwrite="if-different", run_start=0.0, dst_dirs=local)
+    handler = _Cuts(world)
+    log = logging.getLogger("rayferry")
+    old = log.level
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    try:
+        with simulated(world):
+            state = State(Spec(state_dir), sc.src, sc.dst, {})
+            disp = Traced(src, dst, route, cfg, state, Model(), verify=False, move=False,
+                          max_bps=None)
+            disp.trace = []
+            found = {}
+            for node, m in sc.machines.items():
+                probe = SimpleNamespace(counters=SimpleNamespace(
+                    remote=lambda node=node: Ref(counters=world.counters(node))))
+                pf = Preflight(ok=True, cpu_limit=float(m.cpus), mem_limit=int(m.memory),
+                               disk_w_bps=m.probed_disk_w if local else None)
+                found[node] = (info(node, m), probe, pf)
+            disp.add_nodes(found)
+            disp.plan.add(sc.files)
+            disp.run([])
+            summary = disp.summary()
+    finally:
+        log.removeHandler(handler)
+        log.setLevel(old)
+    return Record(world.t - START, disp.trace, handler.seen, summary, world.throttles, world)
+
+
+# -- scenarios: each a scaled-down run from the logs ------------------------------------------
+
+
+def mixed(rng: random.Random, classes: list[tuple[int, int, int]], ext: str = ".bin",
+          ) -> list[FileMeta]:
+    """Files whose sizes are spread evenly in log scale within each (count, low, high) class."""
+    out = []
+    for count, low, high in classes:
+        for _ in range(count):
+            size = int(math.exp(rng.uniform(math.log(low), math.log(high))))
+            rel = f"d{len(out) % 97:02}/f{len(out):07}{ext}"
+            out.append(FileMeta(rel, size, version="v1", type_key=type_of(rel, None)))
+    return out
+
+
+def s3_to_disk() -> Scenario:
+    """S3 to the NVMe disk of one m6id.8xlarge: 47,302 files, 50 GB. JuiceFS took 37-40 s;
+    Rayferry 52-57 s, with the disk's estimate cut below what the network card carries."""
+    files = mixed(random.Random(1), [(40_000, 4096, 64 * 1024), (5_000, 64 * 1024, MiB),
+                                     (2_000, MiB, 16 * MiB), (300, 16 * MiB, 256 * MiB),
+                                     (2, 5 * GiB, 5 * GiB + 1)])
+    return Scenario("s3-to-disk", {node_id(0): Machine(probed_disk_w=1.16e9)},
+                    # Spread over a hundred prefixes, which S3 serves 5,500 reads a second each.
+                    {"s3://src": Store(reads=50_000), "file:///mnt/local_storage/bench": nvme()},
+                    "s3://src", "file:///mnt/local_storage/bench", files)
+
+
+def streamed(nodes: int = 8, total: float = 400e9) -> Scenario:
+    """Parquet files of ~94 MB between S3 buckets, every byte through eight m6i.8xlarge. On
+    1.1 TB JuiceFS took 101-109 s and Rayferry 117-146, with the source bucket's estimate cut
+    from 11.7 to 7.5 GB/s in 16 s."""
+    n = int(total / 94e6)
+    files = mixed(random.Random(3), [(n, 60_000_000, 140_000_000)], ".parquet")
+    return Scenario(f"streamed-{nodes}", {node_id(i): Machine() for i in range(nodes)},
+                    {"s3://src": Store(), "s3://dst": Store()}, "s3://src", "s3://dst", files)
+
+
+def small_copies(count: int = 100_000) -> Scenario:
+    """Small objects copied inside S3, which allows 3,500 writes a second to a prefix."""
+    files = mixed(random.Random(4), [(count, 4096, 64 * 1024)])
+    return Scenario("small-copies", {node_id(0): Machine()},
+                    {"s3://src": Store(), "s3://dst": Store()}, "s3://src", "s3://dst", files,
+                    copy=True)
+
+
+def far_store(nodes: int = 4, bandwidth: float = 2e9, total: float = 120e9) -> Scenario:
+    """A source that gives the cluster less than its network cards take: another region."""
+    files = mixed(random.Random(5), [(int(total / 94e6), 60_000_000, 140_000_000)], ".parquet")
+    return Scenario("far-store", {node_id(i): Machine() for i in range(nodes)},
+                    {"s3://src": Store(first_byte=0.08, bandwidth=bandwidth), "s3://dst": Store()},
+                    "s3://src", "s3://dst", files)
+
+
+def coarse(total: float = 60e9) -> Scenario:
+    """Eight CPUs and a 12.5 Gbit/s card: units take coarse shares of the node, which fills its
+    CPUs well before its network card."""
+    files = mixed(random.Random(6), [(int(total / 300e6), 150_000_000, 600_000_000)], ".parquet")
+    return Scenario("coarse", {node_id(0): Machine(cpus=8, memory=64e9)},
+                    {"s3://src": Store(), "s3://dst": Store()}, "s3://src", "s3://dst", files)
+
+
+SCENARIOS = {f.__name__: f for f in (s3_to_disk, streamed, small_copies, far_store, coarse)}
+
+
+def show(sc: Scenario, out: Record, every: int = 2) -> None:
+    gb = sum(f.size for f in sc.files) / 1e9
+    print(f"== {sc.name}: {len(sc.files)} files, {gb:.1f} GB, {out.seconds:.1f} s simulated, "
+          f"{out.throttles} throttled requests, status {out.summary['status']}")
+    print("units:", out.summary["units"])
+    nodes = list(sc.machines)
+    eps = [k for k in out.trace[-1] if "|" in k and not k.endswith(".used")]
+    for row in out.trace[::every]:
+        parts = [f"t {row['t']:5.1f} done {row['done'] / 1e9:6.1f}"]
+        for dim in ("rx", "tx", "disk_w", "cpu"):  # carried/admitted/estimate, GB/s or cores
+            unit = 1.0 if dim == "cpu" else 1e9
+            used, adm, cap = (sum(row[f"{n}.{dim}{x}"] for n in nodes) / unit
+                              for x in (".used", ".admitted", ""))
+            if used or adm:
+                parts.append(f"{dim} {used:.3g}/{adm:.3g}/{cap:.3g}")
+        parts.append(f"held {sum(row[f'{n}.held'] for n in nodes):.1f} "
+                     f"run {sum(row[f'{n}.running'] for n in nodes)}")
+        for k in eps:
+            if math.isfinite(row[k]):
+                parts.append(f"{k} {row[f'{k}.used']:.3g}/{row[k]:.3g}")
+        print(" | ".join(parts))
+    for t, msg in out.cuts:
+        print(f"  cut at {t:5.1f}: {msg}")
+
+
+def main(names: list[str]) -> None:
+    for name in names or list(SCENARIOS):
+        sc = SCENARIOS[name]()
+        began = time.perf_counter()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = run(sc, tmp)
+        print(f"({time.perf_counter() - began:.1f} s to simulate)")
+        show(sc, out)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
