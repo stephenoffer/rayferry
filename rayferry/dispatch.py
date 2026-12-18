@@ -12,6 +12,7 @@ import logging
 import math
 import os
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -110,6 +111,8 @@ class Dispatcher:
         self.nodes: dict[str, cluster.Node] = {}
         self.flights: dict[Any, Flight] = {}
         self.ep_res: dict[str, Resource] = {}
+        self.ep_moved: dict[str, float] = {}  # bytes units reported against each, this tick
+        self.ep_rates: dict[str, deque[float]] = {}  # and per second, in the last five ticks
         self.ep_used: dict[str, float] = {}
         self.ep_users: dict[str, int] = {}
         self.ep_sig: dict[tuple[str, str], Signal] = {}
@@ -130,11 +133,14 @@ class Dispatcher:
         self.claimed = False
         self.stopping = ""
         self.lost_since = 0.0
-        for ep, side in ((route.src_ep, "r"), (route.dst_ep, "w")):
+        for ep, side, net in ((route.src_ep, "r", route.src_net),
+                              (route.dst_ep, "w", route.dst_net)):
+            self.ep_sig[(ep, side)] = Signal()
+            if not net:  # a node's own disk: its estimates are the node's disk_r and disk_w
+                continue
             prior = OPS_PRIORS.get(ep.split("://", 1)[0], (math.inf, math.inf))
             self.ep_res[f"{ep}|{side}|ops"] = Resource(prior[side == "w"], floor=5.0)
             self.ep_res[f"{ep}|{side}|bytes"] = Resource(math.inf, floor=1e6)
-            self.ep_sig[(ep, side)] = Signal()
         self.capped = f"{route.dst_ep}|w|bytes" if max_bps else ""  # by --max-gbps
         if max_bps:
             self.ep_res[self.capped] = Resource(max_bps, floor=1e6, ceiling=max_bps)
@@ -380,6 +386,9 @@ class Dispatcher:
         if not self.listing.busy and not self.claimed:
             self.claimed = True
             self.plan.finish_earlier(self.src.caps.delete_batch)
+        if self.plan.waits():  # work waits while every unit slot is taken
+            for n in self.nodes.values():
+                n.blocked |= n.held_back(byte_dims(self.route))
         # The least busy node first. One that finds nothing it has room for is not asked again
         # this time: each unit that goes out leaves less room, and fewer files.
         ready = [(n.held / n.limit, i, n) for i, n in enumerate(self.nodes.values())
@@ -406,7 +415,7 @@ class Dispatcher:
         """Whether the stores have requests to spare for a twin. What hung units were to ask
         for is not counted, as they send nothing: one could keep its own twin waiting."""
         for k, need in cand.demand.items():
-            if k.endswith("|ops"):
+            if k.endswith("|ops") and k in self.ep_res:
                 used = self.ep_used.get(k, 0.0) - sum(f.cand.demand.get(k, 0.0) for f in hung)
                 if used > 1e-6 and used + need > self.ep_res[k].cap:
                     return False
@@ -489,6 +498,10 @@ class Dispatcher:
         for dim, n in zip(byte_dims(self.route), (result.bytes_read, result.bytes_written),
                           strict=True):
             node.carried[dim] = node.carried.get(dim, 0.0) + n + inside
+        for key, n in ((f"{self.route.src_ep}|r|bytes", result.bytes_read),
+                       (f"{self.route.dst_ep}|w|bytes", result.bytes_written)):
+            if key in self.ep_res:
+                self.ep_moved[key] = self.ep_moved.get(key, 0.0) + n + inside
         moved = max(result.bytes_read, result.bytes_written)
         node.peak_unit = max(node.peak_unit, moved / max(result.duration, 1e-3))
         self._learn(result, node, flight.sent)
@@ -554,6 +567,24 @@ class Dispatcher:
     def _tick(self, now: float) -> None:
         self._read_counters()
         dt, self.ticked = now - self.ticked, now
+        binding = self._step_nodes(now, dt)
+        self._share()
+        self._step_endpoints(now, dt, binding)
+        self.throttled.clear()
+        self.blocked.clear()
+        self._report(now)
+        if now >= self.next_discover:
+            self.next_discover = now + 5.0
+            self._discover()
+        self.state.flush(now)
+        self.ledger.timeline(now - self.started, self.nodes, self.ep_res, self.ep_used,
+                             self.ep_users)
+        self.tell()
+
+    def _step_nodes(self, now: float, dt: float) -> bool:
+        """One control step for each node's estimates. Returns whether any of them limits the
+        work: 85% used, by what was admitted or by what its counter shows, or holding a unit
+        back. Then a slowdown is not the stores'."""
         binding = False
         for node in self.nodes.values():
             if not node.alive:
@@ -566,11 +597,11 @@ class Dispatcher:
             retrans, measured = 0.85 if node.losing else None, node.measured(dt)
             for dim in (*cluster.RATES, "cpu"):
                 admitted, r = node.demand.get(dim, 0.0), node.res[dim]
-                binding |= admitted >= 0.85 * r.cap
                 step(f"node {node.id[:8]} {dim}", r, admitted, node.sig,
                       hard=retrans if dim == "tx" else None,  # what a node resends, it sent
                       blocked=dim in node.blocked, measured=measured.get(dim, 0.0),
                       units=node.users.get(dim, 0))
+                binding |= r.binding
             mem = node.res["mem"]
             if not node.oom and ("mem" in node.blocked or node.mem_held >= 0.85 * mem.cap):
                 mem.cap = min(mem.cap * 1.05, mem.ceiling)
@@ -578,18 +609,7 @@ class Dispatcher:
             step(f"node {node.id[:8]} proc", node.res["proc"], node.peak_unit, node.sig,
                   units=2)  # one unit's threads can reach a process's ceiling on their own
             node.oom, node.peak_unit = False, 0.0
-        self._share()
-        self._step_endpoints(now, binding)
-        self.throttled.clear()
-        self.blocked.clear()
-        self._report(now)
-        if now >= self.next_discover:
-            self.next_discover = now + 5.0
-            self._discover()
-        self.state.flush(now)
-        self.ledger.timeline(now - self.started, self.nodes, self.ep_res, self.ep_used,
-                             self.ep_users)
-        self.tell()
+        return binding
 
     def tell(self, last: bool = False) -> None:
         """Report progress, about once a second, and the last word when all is done."""
@@ -635,7 +655,7 @@ class Dispatcher:
             if time.monotonic() - self.lost_since > NO_NODES_GRACE:
                 self.stopping = "no live nodes for five minutes"
 
-    def _step_endpoints(self, now: float, binding: bool) -> None:
+    def _step_endpoints(self, now: float, dt: float, binding: bool) -> None:
         """One control step for each endpoint estimate. A slowdown that no node estimate explains
         gives an endpoint with no estimate its first one, but only for what the work running
         against it presses on: set from the same moment, the other would hold back later work of
@@ -648,12 +668,21 @@ class Dispatcher:
             pressed = self._pressed(ep, side)
             for kind in ("ops", "bytes"):
                 key = f"{ep}|{side}|{kind}"
+                if key not in self.ep_res:
+                    continue
                 hard = 0.7 if kind == "ops" and (ep, side) in self.throttled else None
                 if step(key, self.ep_res[key], self.ep_used.get(key, 0.0), sig, hard=hard,
                         remote=not binding and kind == pressed, units=self.ep_users.get(key, 0),
                         blocked=key in self.blocked,
-                        measured=self._served(ep, side) if kind == "ops" else None):
+                        measured=self._served(ep, side) if kind == "ops" else self._moved(key, dt)):
                     self.cut_at[key] = now
+
+    def _moved(self, key: str, dt: float) -> float:
+        """Bytes a second that units moved against an endpoint, over the last five ticks: each
+        reports its bytes when it ends, so one tick alone comes in bursts."""
+        seen = self.ep_rates.setdefault(key, deque(maxlen=5))
+        seen.append(self.ep_moved.pop(key, 0.0) / max(dt, 1e-3))
+        return sum(seen) / len(seen)
 
     def _pressed(self, ep: str, side: str) -> str:
         """"bytes" if the work running against an endpoint spends, by the model, more of its time

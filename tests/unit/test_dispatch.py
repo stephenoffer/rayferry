@@ -18,11 +18,13 @@ from rayferry.dispatch import Dispatcher, Flight
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, OpKind, OpResult, Outcome, Spec, Stats
 from rayferry.model import Model
-from rayferry.pack import alignment
+from rayferry.pack import Route, alignment
 from rayferry.plan import Plan
 from rayferry.probe import Preflight
 from rayferry.roots import RootLost
+from rayferry.scan import ScanConfig
 from rayferry.state import State
+from tests.unit.test_pack import POSIX
 from tests.unit.test_plan import ROUTE, Source
 
 EP = "file:///data|w|bytes"
@@ -133,10 +135,11 @@ def test_requests_served_are_counted_where_they_are_timed() -> None:
     assert d._served("s3://src", "r") == pytest.approx(100, rel=0.01)
 
 
-def slowed(ep: str, side: str, used: dict[str, float]) -> Any:
+def slowed(ep: str, side: str, used: dict[str, float], moved: float = 0.0) -> Any:
     """A dispatcher whose work against one endpoint, with no estimates yet, has just slowed down
-    with no node estimate full."""
+    with no node estimate full, after units reported `moved` bytes there in the last second."""
     d, _ = learner()
+    d.ep_moved = {f"{ep}|{side}|bytes": moved}
     sig = Signal()
     for _ in range(20):  # warm, at the model's pace
         sig.add(1.0, 1.0, 100)
@@ -146,7 +149,7 @@ def slowed(ep: str, side: str, used: dict[str, float]) -> Any:
     d.ep_res = {f"{ep}|{side}|{k}": Resource(math.inf, floor=1.0) for k in ("ops", "bytes")}
     d.ep_used = {f"{ep}|{side}|{k}": v for k, v in used.items()}
     d.ep_users = dict.fromkeys(d.ep_used, 16)
-    d._step_endpoints(0.0, binding=False)
+    d._step_endpoints(0.0, 1.0, binding=False)
     return d
 
 
@@ -162,6 +165,44 @@ def test_a_slowdown_of_small_writes_limits_requests_not_bytes() -> None:
     d = slowed("s3://dst", "w", {"ops": 2000.0, "bytes": 2000.0 * 2**16})
     assert d.ep_res["s3://dst|w|ops"].cap == pytest.approx(0.85 * 2000.0)
     assert math.isinf(d.ep_res["s3://dst|w|bytes"].cap)
+
+
+def test_a_stores_first_byte_estimate_is_no_less_than_what_units_moved_there() -> None:
+    """Eight nodes' cards were full, and the slowdown was blamed on the source bucket, whose
+    estimate went from 11.7 to 7.5 GB/s in 16 s, 60% of the cards: no counter stopped it. The
+    bytes units report moving to a store are its counter."""
+    d = slowed("s3://dst", "w", {"ops": 7.0, "bytes": 7.0 * 2**26}, moved=8.0 * 2**26)
+    assert d.ep_res["s3://dst|w|bytes"].cap == 8.0 * 2**26
+    assert not d.ep_moved  # counted once
+
+
+def test_a_nodes_own_disk_gets_no_store_estimates(tmp_path: Path) -> None:
+    """S3 to each node's NVMe disk: the disk was every node's disk_w estimate, with a counter,
+    and also a store's, without one. A full card's slowdown was blamed on the second, which was
+    cut to 0.83 GB/s while the node held 18.6 of 32 CPUs. A node's own disk is its disk_w."""
+    route = Route("s3://a", "file:///data", True, False, False, False, False, POSIX)
+    src, dst = (cast(Any, SimpleNamespace(spec=Spec(u), caps=POSIX))
+                for u in ("s3://a", "file:///data"))
+    state = State(Spec(str(tmp_path / "state")), "s3://a", "file:///data", {})
+    d = Dispatcher(src, dst, route, ScanConfig("always", 0), state, Model(), False, False, None)
+    assert sorted(d.ep_res) == ["s3://a|r|bytes", "s3://a|r|ops"]
+    assert ("file:///data", "w") in d.ep_sig  # its slowdowns are still measured
+    d._step_endpoints(0.0, 1.0, binding=False)
+
+
+def test_a_card_its_counter_shows_full_explains_a_slowdown(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The card's estimate had grown past the card, so with the card full nothing on the node
+    looked binding, and the slowdown was blamed on a store. A counter at 85% of it is enough."""
+    d, _ = learner()
+    node = cluster.new_node(cluster.NodeInfo("n", 32, 1e11, ""), None,
+                            Preflight(ok=True, nic_bps=1.6e9, mem_limit=10**11))
+    d.nodes = {"n": node}
+    full = 0.9 * node.res["rx"].cap
+    monkeypatch.setattr(node, "measured", lambda dt: {"rx": full})
+    assert d._step_nodes(0.0, 1.0)
+    monkeypatch.setattr(node, "measured", lambda dt: {"rx": 0.5 * full})
+    assert not d._step_nodes(1.0, 1.0)
 
 
 def test_a_lost_node_gets_no_more_work_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -332,6 +373,7 @@ def test_early_units_are_short() -> None:
 def learner() -> tuple[Any, Node]:
     d = cast(Any, object.__new__(Dispatcher))
     d.model, d.ep_sig, d.throttled, d.cut_at = Model(), {}, set(), {}
+    d.ep_moved, d.ep_rates = {}, {}
     d.route = SimpleNamespace(dst_ep="s3://dst")
     d.nodes, d.max_cpus, d.max_connections, d.capped = {}, None, None, ""
     d.listing = SimpleNamespace(running={})

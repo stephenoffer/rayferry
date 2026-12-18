@@ -166,6 +166,15 @@ class Node:
         badly, and rounding its num_cpus up the ladder wastes up to 30% of it."""
         return min(self.res["proc"].cap, *(self.res[d].cap / UNIT_SHARE for d in dims))
 
+    def held_back(self, dims: tuple[str, ...]) -> set[str]:
+        """The estimates that hold the work back when every unit slot is taken, one a CPU: a
+        unit may be sized for an eighth of each, and from one below the hardware it is too
+        small to fill it, with no slot for another. Eight units of 8 CPUs filled a node at 80%
+        of an estimate a quarter of its card's speed, and it never grew."""
+        if self.running < self.cpu:
+            return set()
+        return {d for d in dims if self.res[d].cap / UNIT_SHARE < self.res["proc"].cap}
+
     def absorb(self, c: Counters) -> None:
         """Turn the probe's cumulative counters into per-second rates."""
         p = self.last

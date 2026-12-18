@@ -44,19 +44,16 @@ def within(out: sim.Record, best: float, start: float = 4.0) -> None:
     assert out.seconds <= 1.15 * best + start, (out.seconds, best)
 
 
-@pytest.mark.xfail(strict=True, reason="estimates outgrow and undergrow the hardware")
-def test_one_node_fills_its_network_card_and_blames_nothing_else() -> None:
+def test_one_nodes_card_estimate_stays_near_the_card_and_no_store_takes_the_blame() -> None:
     """S3 to a local NVMe disk: the card's estimate grew to 2.81 GB/s on a 1.56 GB/s card, no
     node estimate was full any more, and the slowdown of the full card was blamed on the disk,
     whose estimate was cut to 0.83 GB/s while the node held 18.6 of 32 CPUs."""
     sc, out = ran("s3_to_disk")
     assert max(node_estimates(sc, out, "rx")) <= 1.6 * NIC
     assert min(store_bytes(out), default=math.inf) >= 0.9 * NIC
-    within(out, gigabytes(sc) * 1e9 / NIC)
 
 
-@pytest.mark.xfail(strict=True, reason="estimates outgrow and undergrow the hardware")
-def test_eight_nodes_stream_at_what_their_cards_carry() -> None:
+def test_eight_nodes_card_estimates_stay_near_the_cards_and_no_bucket_is_cut_below_them() -> None:
     """Every byte through eight nodes: the source bucket's estimate went from 11.7 to 7.5 GB/s
     in 16 s, 60% of the cards, and the units running fell from 256 to 177."""
     sc, out = ran("streamed")
@@ -64,17 +61,33 @@ def test_eight_nodes_stream_at_what_their_cards_carry() -> None:
     for dim in ("rx", "tx"):
         assert max(node_estimates(sc, out, dim)) <= 1.6 * NIC
     assert min(store_bytes(out), default=math.inf) >= 0.9 * cards
-    within(out, gigabytes(sc) * 1e9 / cards, start=6.0)
 
 
-@pytest.mark.xfail(strict=True, reason="estimates outgrow and undergrow the hardware")
 def test_a_node_with_few_cpus_grows_its_estimate_to_its_card() -> None:
     """Eight CPUs and a card whose speed the OS does not tell: the estimate starts at a quarter
     of the card. One unit a CPU, each sized for an eighth of the estimate, filled the node at
-    80% of it, which never counted as holding work back, so the estimate never grew."""
+    80% of it, which never counted as holding work back, so the estimate never grew: 67 GB
+    took 205 s where the card allowed 44."""
     sc, out = ran("coarse")
-    assert max(node_estimates(sc, out, "rx")) <= 1.6 * NIC
-    within(out, gigabytes(sc) * 1e9 / NIC, start=10.0)
+    assert NIC <= max(node_estimates(sc, out, "rx")) <= 1.6 * NIC
+
+
+SLOWER_THAN_THE_CARDS = pytest.mark.xfail(strict=True, reason=(
+    "A worker thread reads a whole file before it writes any of it, so it uses one direction of "
+    "its card at a time, and a unit holds CPUs by its largest share, which leaves a node short "
+    "of units. In tests/sim.py, streaming each read into its write took eight nodes from 61 s "
+    "to 37 s, and one CPU a unit took S3 to a local disk from 51 s to 38 s."))
+
+
+@pytest.mark.parametrize(("name", "start"), [
+    pytest.param("s3_to_disk", 4.0, marks=SLOWER_THAN_THE_CARDS),
+    pytest.param("streamed", 6.0, marks=SLOWER_THAN_THE_CARDS),
+    pytest.param("coarse", 10.0, marks=SLOWER_THAN_THE_CARDS),
+])
+def test_bytes_through_the_nodes_move_as_fast_as_their_cards_allow(name: str,
+                                                                   start: float) -> None:
+    sc, out = ran(name)
+    within(out, gigabytes(sc) * 1e9 / (len(sc.machines) * NIC), start=start)
 
 
 def test_requests_settle_at_what_the_store_serves() -> None:

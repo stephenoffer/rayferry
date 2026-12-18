@@ -5,7 +5,7 @@ import statistics
 from collections import deque
 from collections.abc import Callable
 
-from rayferry.control import BASELINE, WARMUP, Breaker, Resource, Signal
+from rayferry.control import BASELINE, ROOM, WARMUP, Breaker, Resource, Signal
 
 
 def simulate(capacity: Callable[[int], float], ticks: int, start: float,
@@ -234,10 +234,10 @@ def test_one_unit_alone_does_not_shrink_an_estimate() -> None:
 
 def test_decreases_wait_for_the_last_one_to_take_effect() -> None:
     res, sig, reasons = Resource(1000.0, floor=1.0), congested_signal(), []
-    for _ in range(20):  # binding, delivering and congested throughout: cuts at 0, 5, 10, 15
+    for _ in range(20):  # binding and congested throughout: cuts at 0, 5, 10, 15
         sig.add(3.0, 1.0, 100)
         sig.tick()
-        reasons.append(res.tick(res.cap, sig, measured=res.cap))
+        reasons.append(res.tick(res.cap, sig))  # no counter: with one, cuts stop at its peak
     assert [r for r in reasons if r] == ["congested, 2 units"] * 4
     assert math.isclose(res.cap, 1000.0 * 0.85**4)
 
@@ -264,3 +264,61 @@ def test_an_estimate_that_held_work_back_grows_while_the_hardware_keeps_up() -> 
     behind.tick(800.0, sig, measured=500.0, blocked=True)  # the hardware is the limit
     idle.tick(800.0, sig, measured=790.0)  # nothing waited on it
     assert keeps_up.cap > 1000.0 and behind.cap == idle.cap == 1000.0
+
+
+def test_a_slowdown_does_not_cut_an_estimate_below_what_its_counter_carried() -> None:
+    """A full card slows every op through it. Cut by 15% every 5 s, a 1.56 GB/s card's estimate
+    fell to 1.16 GB/s while it carried 1.5: work it could have taken was held back. Cuts stop
+    at the most the counter showed in 10 s; with no counter, they go on as before."""
+    counted, uncounted, sig = Resource(1000.0), Resource(1000.0), congested_signal()
+    for _ in range(30):
+        sig.add(3.0, 1.0, 100)
+        sig.tick()
+        counted.tick(1000.0, sig, measured=900.0)
+        uncounted.tick(1000.0, sig)
+    assert counted.cap == 900.0
+    assert math.isclose(uncounted.cap, 1000.0 * 0.85**6)
+
+
+def test_an_estimate_grows_no_further_than_room_past_what_it_carried() -> None:
+    """Units fill a node short of its estimates, so a card's estimate that held work back went
+    on growing while the card kept up with what was admitted: to 2.81 GB/s on a 1.56 GB/s card.
+    Then nothing on the node looked full, and its slowdown was blamed on a store."""
+    sig = Signal()
+    ticks(sig, [1.0] * 12)
+    res = Resource(1000.0)
+    for _ in range(30):
+        res.tick(0.8 * res.cap, sig, measured=min(0.8 * res.cap, 1560.0), blocked=True)
+    assert 1560.0 < res.cap <= ROOM * 1560.0
+
+
+def test_a_counter_lets_an_estimate_grow_before_its_signal_is_ready() -> None:
+    """Units of large parts finish a few ops a second, too few for the signal: a node's card
+    estimate, a quarter of the card, never grew. What the counter shows is evidence enough."""
+    sig = Signal()
+    ticks(sig, [1.0] * 30, ops=1)
+    assert not sig.ready
+    counted, uncounted = Resource(400.0), Resource(400.0)
+    counted.tick(400.0, sig, measured=400.0)
+    uncounted.tick(400.0, sig)
+    assert counted.cap == 500.0 and uncounted.cap == 400.0
+
+
+def test_a_first_estimate_from_a_slowdown_elsewhere_is_no_less_than_what_was_carried() -> None:
+    sig = congested_signal()
+    counted, uncounted = Resource(math.inf), Resource(math.inf)
+    counted.tick(1000.0, sig, remote=True, measured=950.0)
+    uncounted.tick(1000.0, sig, remote=True)
+    assert counted.cap == 950.0 and uncounted.cap == 850.0
+
+
+def test_a_counter_in_full_use_marks_the_estimate_binding_but_does_not_grow_it() -> None:
+    """Whatever was admitted, an estimate whose counter shows it 85% used explains a slowdown.
+    It grows only on what was admitted: what the counter shows may be someone else's load."""
+    sig = Signal()
+    ticks(sig, [1.0] * 12)
+    full, light = Resource(1000.0), Resource(1000.0)
+    full.tick(100.0, sig, measured=900.0)
+    light.tick(100.0, sig, measured=500.0)
+    assert full.binding and not light.binding
+    assert full.cap == light.cap == 1000.0

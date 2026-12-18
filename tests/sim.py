@@ -156,10 +156,12 @@ class Running:
             return 0.0
         self.tokens = min(self.burst, self.tokens + (now - self.stamp) * rate)
         self.stamp = now
-        if self.tokens >= 1.0:
-            self.tokens -= 1.0
+        if self.tokens >= 1.0 - 1e-9:
+            self.tokens = max(0.0, self.tokens - 1.0)
             return 0.0
-        return (1.0 - self.tokens) / rate
+        # At least a microsecond: a shorter wait can be lost in the clock's rounding, and then
+        # no token ever comes.
+        return max((1.0 - self.tokens) / rate, 1e-6)
 
 
 class Ref:
@@ -471,6 +473,7 @@ class Traced(Dispatcher):
         for key, r in self.ep_res.items():
             row[key] = r.cap
             row[f"{key}.used"] = self.ep_used.get(key, 0.0)
+            row[f"{key}.measured"] = r.peaks[-1] if r.peaks else 0.0
         self.trace.append(row)
 
 
@@ -632,7 +635,7 @@ def show(sc: Scenario, out: Record, every: int = 2) -> None:
           f"{out.throttles} throttled requests, status {out.summary['status']}")
     print("units:", out.summary["units"])
     nodes = list(sc.machines)
-    eps = [k for k in out.trace[-1] if "|" in k and not k.endswith(".used")]
+    eps = [k for k in out.trace[-1] if "|" in k and "." not in k.rsplit("|", 1)[1]]
     for row in out.trace[::every]:
         parts = [f"t {row['t']:5.1f} done {row['done'] / 1e9:6.1f}"]
         for dim in ("rx", "tx", "disk_w", "cpu"):  # carried/admitted/estimate, GB/s or cores
@@ -644,8 +647,9 @@ def show(sc: Scenario, out: Record, every: int = 2) -> None:
         parts.append(f"held {sum(row[f'{n}.held'] for n in nodes):.1f} "
                      f"run {sum(row[f'{n}.running'] for n in nodes)}")
         for k in eps:
-            if math.isfinite(row[k]):
-                parts.append(f"{k} {row[f'{k}.used']:.3g}/{row[k]:.3g}")
+            if math.isfinite(row[k]):  # measured/admitted/estimate
+                parts.append(f"{k} {row[f'{k}.measured']:.3g}/{row[f'{k}.used']:.3g}/"
+                             f"{row[k]:.3g}")
         print(" | ".join(parts))
     for t, msg in out.cuts:
         print(f"  cut at {t:5.1f}: {msg}")

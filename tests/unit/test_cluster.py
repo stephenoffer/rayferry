@@ -64,6 +64,22 @@ def test_a_node_runs_at_most_one_unit_per_cpu() -> None:
     assert not node.takes(0.0)
 
 
+def test_a_node_with_every_unit_slot_taken_is_held_back_by_estimates_too_low_to_fill() -> None:
+    """Eight units on an 8-CPU node, each sized for an eighth of an estimate a quarter of its
+    card's speed, filled it at 80% of that estimate. With no slot for a ninth, no unit was ever
+    refused for want of room, the estimate never grew, and 67 GB took 205 s where the card
+    allowed 44. An estimate is held back when units sized from it cannot fill the node."""
+    node = cluster.new_node(cluster.NodeInfo("n", 8, 1e11, ""), None,
+                            cluster.Preflight(ok=True, nic_bps=1.6e9, mem_limit=10**11))
+    node.res["rx"].cap = 0.36e9
+    node.running = 7
+    assert node.held_back(("rx", "disk_w")) == set()  # a free slot: a unit can still be sent
+    node.running = 8
+    assert node.held_back(("rx", "disk_w")) == {"rx", "disk_w"}
+    node.res["rx"].cap = cluster.UNIT_SHARE * node.res["proc"].cap  # each unit fills a process
+    assert node.held_back(("rx", "disk_w")) == {"disk_w"}
+
+
 @pytest.mark.parametrize(("limits", "most"), [
     ({"threads": 4096}, 64), ({"files": 1024}, 924), ({"threads": 8, "files": 64}, 1)])
 def test_a_unit_keeps_to_the_nodes_limits_on_threads_and_files(limits: dict[str, Any],

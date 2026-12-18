@@ -15,6 +15,12 @@ CONGESTED = 1.3
 MIN_OPS = 8.0
 WARMUP = 10  # ticks a signal must be ready before it can report congestion
 COOLDOWN = 5  # ticks between decreases: about one unit's run, so the last cut can show
+# How far past the most it carried in 10 s an estimate with a counter may grow. Without a limit a
+# 1.56 GB/s card's estimate grew to 2.81, and with nothing on the node looking full, the card's
+# slowdown was blamed on the disk behind it. Units fill a node at 2/3 to 4/5 of its estimates, so
+# with much less room an estimate could not grow at all. In the simulated runs of tests/sim.py,
+# 1.5, 2, 3 or no limit changed run times by under 10%.
+ROOM = 1.5
 
 log = logging.getLogger("rayferry")
 
@@ -79,6 +85,7 @@ class Resource:
     slow_start: bool = True
     cooldown: int = 0  # ticks until the next decrease may happen
     peaks: deque[float] = field(default_factory=lambda: deque(maxlen=10))
+    binding: bool = False  # in the last step: 85% used, by what was admitted or counted
 
     def tick(self, admitted: float, sig: Signal, hard: float | None = None,
              remote: bool = False, measured: float | None = None, units: int = 2,
@@ -91,10 +98,13 @@ class Resource:
 
         An estimate is binding when it is 85% used or `blocked`, the reason a waiting unit was not
         sent: units are coarse, and CPU shares rounded up the ladder fill a node at ~80% of its
-        estimates. Grow a binding estimate while the hardware keeps up with what was admitted (85%
-        of it, judged on the latest second or the ~5 s mean, as counters are bursty) and nothing
-        is congested: x1.25 in slow start, then +5%. Once the hardware saturates it falls behind,
-        and the estimate stays within ~1.2x of what it delivers.
+        estimates. `self.binding` also counts one whose counter shows it 85% used, whatever was
+        admitted: a slowdown then is its own, not a store's. Grow a binding estimate
+        while the hardware keeps up with what was admitted (85% of it, judged on the latest second
+        or the ~5 s mean, as counters are bursty) and nothing is congested: x1.25 in slow start,
+        then +5%, and where a counter exists to no more than ROOM times what it carried in 10 s.
+        A counter is evidence enough without the signal, which needs a few ops a second: units
+        of large parts send fewer, and an estimate a quarter of its card's speed never grew.
 
         Decrease only an estimate that is binding, with `units` (at least two) running
         against it, at most once per COOLDOWN ticks: x0.85 when congested, or down to the
@@ -103,8 +113,9 @@ class Resource:
         what limits the work. A remote bottleneck gives an endpoint with no estimate yet its
         first one, 85% of the load it carries. Hard signals (throttles, retransmits) multiply
         directly, also once per COOLDOWN: a unit reports throttles when it finishes, up to a
-        unit's run after the load that drew them, and those were answered by the last cut. They
-        stop at the 10 s peak where a counter gives one: the hardware did carry that much.
+        unit's run after the load that drew them, and those were answered by the last cut. No
+        decrease goes below the 10 s peak where a counter gives one: the hardware did carry that
+        much, and an estimate cut below it sends less than the hardware takes, for no gain.
         Returns why the estimate went down, or "".
         """
         counted, measured = measured is not None, admitted if measured is None else measured
@@ -112,7 +123,9 @@ class Resource:
         self.cooldown = max(0, self.cooldown - 1)
         old, unknown = self.cap, math.isinf(self.cap)
         peak = max(self.peaks)
+        carried = peak if counted else 0.0
         binding = not unknown and (blocked or admitted >= BINDING * old)
+        self.binding = binding or (counted and not unknown and measured >= BINDING * old)
         recent = list(self.peaks)[-5:]
         delivering = max(measured, sum(recent) / len(recent)) >= BINDING * min(old, admitted)
         cut = sig.congested and not self.cooldown and units > 1
@@ -121,15 +134,16 @@ class Resource:
             base = measured if unknown else old
             if base <= 0 or self.cooldown:
                 return ""
-            self.cap, why = max(base * hard, min(base, peak) if counted else 0.0), "hard signal"
+            self.cap, why = max(base * hard, min(base, carried)), "hard signal"
         elif cut and binding and peak > 0 and old > 1.5 * peak:
             self.cap, why = peak, f"congested, down to the 10 s peak, {units} units"
         elif cut and binding:
-            self.cap, why = old * 0.85, f"congested, {units} units"
+            self.cap, why = max(old * 0.85, min(old, carried)), f"congested, {units} units"
         elif cut and remote and unknown and admitted > 0:
-            self.cap, why = 0.85 * admitted, f"congested elsewhere, {units} units"
-        elif binding and delivering and sig.ready and not sig.congested:
-            self.cap = old * (1.25 if self.slow_start else 1.05)
+            self.cap, why = max(0.85 * admitted, carried), f"congested elsewhere, {units} units"
+        elif binding and delivering and (sig.ready or counted) and not sig.congested:
+            grown = old * (1.25 if self.slow_start else 1.05)
+            self.cap = min(grown, max(old, ROOM * peak)) if counted else grown
         else:
             return ""
         if self.cap < old:
