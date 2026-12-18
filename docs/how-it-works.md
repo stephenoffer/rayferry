@@ -5,6 +5,11 @@ few huge ones is limited by bandwidth. Most real datasets hold both. A tool that
 kind at a time leaves the other limit idle, so Rayferry runs them side by side and keeps adjusting
 the mix.
 
+<img src="../assets/architecture.gif" width="800" alt="Animation of a copy from Amazon S3 to Google Cloud Storage. Ray tasks compare both listings, the driver batches small files and splits large ones into parts, and three Ray nodes copy them in parallel while reporting back to the driver.">
+
+This is a copy from S3 to Google Cloud Storage. When both ends are in the same store, the store can
+do the copying itself, and the bytes never reach your nodes.
+
 ## List both sides together
 
 Each listing task takes a range of names, lists it at the source and the destination, and keeps

@@ -6,6 +6,7 @@ A chart is asked for by a comment above a table whose columns include Tool, How 
 
 It is written to assets/bench-NAME-light.svg and -dark.svg: one bar per row with a time,
 Rayferry's in color, and any bar striped where the Missing column says the copy was not complete.
+A table with a "Times faster" column instead gets one bar per copy, as long as that number.
 
     python benchmarks/charts.py
 """
@@ -72,12 +73,40 @@ def draw(title: str, subtitle: str, table: str, theme: str) -> str:
     return "\n".join(out) + "\n"
 
 
+def draw_faster(title: str, subtitle: str, table: str, theme: str) -> str:
+    """One bar per copy: how many times as fast as the fastest other tool, with both times."""
+    ink, quiet, ours, _, line = THEMES[theme]
+    races = sorted(rows(table), key=lambda r: -float(r["Times faster"]))
+    scale = (WIDTH - LEFT - RIGHT) / max(float(r["Times faster"]) for r in races)
+    height = TOP + ROW * len(races) + 8
+    out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 0 {WIDTH + 4} {height}" '
+           f'font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" role="img">',
+           f"<title>{escape(title)}</title>",
+           f'<text x="0" y="22" font-size="19" font-weight="600" fill="{ink}">'
+           f"{escape(title)}</text>",
+           f'<text x="0" y="46" font-size="14" fill="{quiet}">{escape(subtitle)}</text>']
+    for i, race in enumerate(races):
+        y, times = TOP + ROW * i, float(race["Times faster"])
+        note = f'{race["Rayferry"]} vs {race["Fastest other tool"]}, {race["Their time"]}'
+        width = max(times * scale, 3)
+        out += [f'<text x="{LEFT - 14}" y="{y + 9}" font-size="14" text-anchor="end" '
+                f'fill="{ink}" font-weight="600">{escape(race["Copy"])}</text>',
+                f'<text x="{LEFT - 14}" y="{y + 26}" font-size="12" text-anchor="end" '
+                f'fill="{quiet}">{escape(note)}</text>',
+                bar(LEFT, y + 3, width, ours),
+                f'<text x="{LEFT + width + 8:.1f}" y="{y + 17}" font-size="14" fill="{ink}" '
+                f'font-weight="600">{times:g}x</text>']
+    out += [f'<path stroke="{line}" d="M{LEFT - .5} {TOP - 4}V{height - 8}"/>', "</svg>"]
+    return "\n".join(out) + "\n"
+
+
 def main() -> None:
     pages = "".join((ROOT / page).read_text() for page in ("README.md", "docs/benchmarks.md"))
     for name, title, subtitle, _, table in CHART.findall(pages):
         for theme in THEMES:
             path = ROOT / f"assets/bench-{name}-{theme}.svg"
-            path.write_text(draw(title, subtitle, table, theme))
+            kind = draw_faster if "Times faster" in rows(table)[0] else draw
+            path.write_text(kind(title, subtitle, table, theme))
             print(path.relative_to(ROOT))
 
 
