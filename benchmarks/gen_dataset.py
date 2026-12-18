@@ -151,15 +151,17 @@ def main() -> None:
     root = args.root.rstrip("/")
     started, pending = time.time(), []
     fs, base = filesystem(root)
+    planned = [(group, files_of(group, args.scale, int(args.max_gib * GiB))) for group in MIX]
     if isinstance(fs, pafs.S3FileSystem):  # a killed run's parts are invisible but billed
         bucket, _, prefix = base.partition("/")
-        abort_uploads(boto3.client("s3", region_name=fs.region), bucket, prefix + "/")
+        top = f"{prefix}/" if prefix else ""
+        abort_uploads(boto3.client("s3", region_name=fs.region), bucket, top,
+                      {f"{top}{key}" for _, files in planned for key, _, _ in files})
     found = fs.get_file_info(pafs.FileSelector(base, recursive=True, allow_not_found=True))
     existing = {i.path[len(base) + 1:]: i.size for i in found if i.type == pafs.FileType.File}
     print(f"{len(existing)} files already there", flush=True)
-    for group in MIX:
-        files = [(key, size, ctype, existing.get(key) == size)
-                 for key, size, ctype in files_of(group, args.scale, int(args.max_gib * GiB))]
+    for group, wanted in planned:
+        files = [(key, size, ctype, existing.get(key) == size) for key, size, ctype in wanted]
         if group.hi <= 8 * MiB:  # many files per task; few such tasks at once (num_cpus=4)
             for i in range(0, len(files), SMALL_BATCH):
                 pending.append(write_batch.options(num_cpus=4).remote(

@@ -100,6 +100,14 @@ def _version(st: os.stat_result) -> str:
     return f"{st.st_ino}:{st.st_mtime_ns}:{st.st_size}"
 
 
+def _version_at(path: str) -> str | None:
+    """The version of what a name holds now: None if nothing."""
+    try:
+        return _version(os.stat(path))
+    except FileNotFoundError:
+        return None
+
+
 def _there(path: str) -> bool:
     """os.path.lexists, which takes any error for a no."""
     try:
@@ -473,7 +481,9 @@ class Posix:
                 raise
             finally:
                 os.close(dfd)
-            if meta.version and _version(os.fstat(sfd)) != meta.version:
+            # By its name: what was read may since have been replaced, or deleted by a move
+            # that copied a newer version, and the file still open looks unchanged.
+            if meta.version and _version_at(src.path(rel)) != meta.version:
                 os.unlink(tmp)
                 raise SourceChanged(rel)
         finally:

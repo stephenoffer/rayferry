@@ -7,8 +7,11 @@ of uploads that a tool stopped halfway left open: S3 bills for them but does not
 from __future__ import annotations
 
 import contextlib
+import os
 import shutil
 import sys
+import uuid
+from collections.abc import Container
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -18,6 +21,13 @@ from botocore.config import Config
 from botocore.exceptions import ClientError
 
 PASSES = 5  # a DeleteObjects call can succeed while failing some of its keys
+
+
+def own_folder(src: str, dst: str) -> str:
+    """A new folder under dst for one script to fill and wipe, so it can delete nothing else."""
+    if f"{dst.rstrip('/')}/".startswith(f"{src.rstrip('/')}/"):
+        raise ValueError(f"{dst} is inside the source, so the copies would be copied too")
+    return f"{dst.rstrip('/')}/run-{uuid.uuid4().hex[:12]}"
 
 
 def wipe(uri: str) -> None:
@@ -30,8 +40,11 @@ def wipe(uri: str) -> None:
         _wipe_gcs(bucket, prefix)
         return
     fs, path = pafs.FileSystem.from_uri(uri)
+    if not path.strip("/"):
+        raise ValueError(f"{uri}: refusing to delete all of it")
     if isinstance(fs, pafs.LocalFileSystem):
-        shutil.rmtree(path, ignore_errors=True)
+        if os.path.exists(path):
+            shutil.rmtree(path)  # an error stops the benchmark: the next copy would find files
     else:
         fs.delete_dir_contents(path, missing_dir_ok=True)
 
@@ -80,9 +93,9 @@ def _wipe_gcs(bucket: str, prefix: str) -> None:
     raise RuntimeError(f"gs://{bucket}/{prefix}: objects left after {PASSES} passes")
 
 
-def abort_uploads(s3: Any, bucket: str, prefix: str) -> None:
-    """Abort the uploads open under prefix, where the role may list them (one test cloud's may
-    not, and nothing copied depends on it)."""
+def abort_uploads(s3: Any, bucket: str, prefix: str, keys: Container[str] | None = None) -> None:
+    """Abort the uploads open under prefix, or only those of these keys, where the role may list
+    them (one test cloud's may not, and nothing copied depends on it)."""
     def abort(upload: dict[str, Any]) -> None:
         with contextlib.suppress(s3.exceptions.NoSuchUpload):  # it ended by itself
             s3.abort_multipart_upload(Bucket=bucket, Key=upload["Key"],
@@ -93,7 +106,8 @@ def abort_uploads(s3: Any, bucket: str, prefix: str) -> None:
         with ThreadPoolExecutor(32) as pool:
             for page in s3.get_paginator("list_multipart_uploads").paginate(Bucket=bucket,
                                                                              Prefix=prefix):
-                aborted += len(list(pool.map(abort, page.get("Uploads", []))))
+                aborted += len(list(pool.map(abort, [
+                    u for u in page.get("Uploads", []) if keys is None or u["Key"] in keys])))
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") != "AccessDenied":
             raise

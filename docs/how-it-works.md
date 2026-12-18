@@ -5,11 +5,19 @@ few huge ones is limited by bandwidth. Most real datasets hold both. A tool that
 kind at a time leaves the other limit idle, so Rayferry runs them side by side and keeps adjusting
 the mix.
 
+<img src="../assets/architecture.gif" width="800" alt="Animation of a copy from Amazon S3 to Google Cloud Storage. Ray tasks compare both listings, the driver batches small files and splits large ones into parts, and three Ray nodes copy them in parallel while reporting back to the driver.">
+
+This is a copy from S3 to Google Cloud Storage. When both ends are in the same store, the store can
+do the copying itself, and the bytes never reach your nodes.
+
 ## List both sides together
 
 Each listing task takes a range of names, lists it at the source and the destination, and keeps
-only the files that need work. Nobody has to compare two full listings. Copying starts when the
-first ranges come back, while the rest are still being listed.
+only the files that need work. Nobody has to compare two full listings. On S3 and Google Cloud
+Storage the first task lists one page of names, and copying starts as soon as that page comes back.
+On a store that is walked, it lists folders until it has 1,000 names, and a folder always comes
+whole. What it hands back is listed with four times as many names a task, up to 20,000, while the
+first files are copied.
 
 S3 and Google Cloud Storage are split by key range, so a flat folder with a million files lists in
 parallel. Other stores are walked directory by directory. When only the source is split this way,

@@ -19,7 +19,7 @@ import google_crc32c
 import ray
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import MISREAD, Backend
+from rayferry.backends.base import MISREAD, Backend, SourceChanged
 from rayferry.meta import (
     Classified,
     FileMeta,
@@ -210,6 +210,19 @@ def _compare(f: FileMeta, crc: int | None, x: Ctx) -> None:
         raise PhaseError("r", x.src.endpoint, Classified(Kind.TRANSIENT), ValueError(MISREAD))
 
 
+def _unchanged(f: FileMeta, x: Ctx) -> None:
+    """In a move, just before a copy goes in place: raise unless the source is still the
+    version that was read. A unit given up for lost may still run, and write long after; by
+    then a newer version may have been copied and its source deleted, and only that copy is
+    left. A read pins the version, but only while it reads."""
+    if not (x.unit.move and f.version):
+        return
+    now = x.meter.timed(x.src, "m", "", 0, x.src.head, f.rel)
+    if now is None or now.version != f.version:
+        raise PhaseError("r", x.src.endpoint, Classified(
+            Kind.NOT_FOUND if now is None else Kind.PRECONDITION), SourceChanged(f.rel))
+
+
 def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     tkey = f.type_key
     # Nothing to read in an empty file, unless its attributes are still to come, as from S3.
@@ -217,6 +230,7 @@ def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     data, attrs = (b"", {}) if bare else _read(x, f)
     crc = _crc(data, x.unit.verify)
     _compare(f, crc, x)
+    _unchanged(f, x)
     x.meter.timed(x.dst, "w", tkey, len(data), x.dst.write, f.rel, data,
                   {**dict(f.attrs), **attrs}, f, x.unit.no_clobber, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc)
@@ -274,6 +288,7 @@ def _start(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 
 
 def _finalize(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    _unchanged(f, x)
     x.meter.timed(x.dst, "m", "", 0, x.dst.mpu_complete, f.rel, op.upload_id, op.parts,
                   dict(op.attrs), f, op.crc32c, x.unit.no_clobber)
     return OpResult(i, Outcome.DONE)
@@ -325,6 +340,7 @@ def _stream(f: FileMeta, x: Ctx) -> int | None:
                 crc = google_crc32c.extend(crc, data)
             meter.timed(dst, "w", f.type_key, len(data), writer.write, data)
         _compare(f, crc, x)
+        _unchanged(f, x)
         meter.timed(dst, "m", "", 0, writer.commit, x.unit.no_clobber)
     except BaseException:
         with contextlib.suppress(Exception):

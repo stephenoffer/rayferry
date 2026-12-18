@@ -24,6 +24,7 @@ azure = ["azure-storage-blob>=12.20", "azure-identity>=1.15", "requests>=2.31", 
 sftp = ["paramiko>=3"]
 all = ["rayferry[s3,gcs,azure,sftp]"]
 test = ["pytest>=8", "hypothesis>=6.100"]
+bench = ["rayferry[s3]", "ray[data]"]  # for the scripts in benchmarks/
 
 [project.urls]
 Repository = "https://github.com/stephenoffer/rayferry"
@@ -50,6 +51,8 @@ pythonVersion = "3.11"
 typeCheckingMode = "standard"
 venvPath = "."
 venv = ".venv"
+extraPaths = ["benchmarks"]  # scripts that import each other, and that the tests import
 
 [tool.pytest.ini_options]
 testpaths = ["tests/unit"]
+pythonpath = ["benchmarks"]

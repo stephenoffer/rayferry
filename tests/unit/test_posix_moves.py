@@ -138,6 +138,27 @@ def test_a_source_replaced_during_that_copy_stays(sides: Sides,
     assert (src / "f").read_text() == "newer"
 
 
+@pytest.mark.parametrize("then", ["deleted", "replaced"])
+def test_a_copy_does_not_land_once_its_source_is_gone_or_replaced(
+        sides: Sides, monkeypatch: pytest.MonkeyPatch, then: str) -> None:
+    """The file still open looked the same, so an old copy went over a newer one that a move
+    had made and whose source it had deleted."""
+    s, d, src, dst = sides
+    before, kernel_copy = meta(s), posixfs._kernel_copy
+
+    def meanwhile(*args: Any) -> None:
+        kernel_copy(*args)
+        (src / "f").unlink()
+        if then == "replaced":
+            (src / "f").write_text("newer")
+
+    (dst / "f").write_text("newer")
+    monkeypatch.setattr(posixfs, "_kernel_copy", meanwhile)
+    with pytest.raises(SourceChanged):
+        d.copy(s, "f", before, False)
+    assert os.listdir(dst) == ["f"] and (dst / "f").read_text() == "newer"
+
+
 def test_a_no_clobber_rename_works_without_hard_links(sides: Sides,
                                                       monkeypatch: pytest.MonkeyPatch) -> None:
     """Files on exFAT or many FUSE mounts could not be moved with --overwrite never."""

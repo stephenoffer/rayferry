@@ -31,19 +31,23 @@ command-line tools run on one of the nodes that take work, or on all of them for
 and never on a head node that may be smaller. The Ray Data pipelines are set up as a careful
 user would: S3 clients that wait out throttling, one request per small file, tasks that are
 retried when they fail, rather than failing the job, and an hour without progress before Ray
-Data gives up, as it reads a 50 GB file in one stream. Each returns a tool's exit code, if it
-has one. run_bench installs the tools before any timing, and lists what landed after it, so a
-tool that copies some files and fails others shows both.
+Data gives up, as it reads a 50 GB file in one stream. They and naive run as a command of their
+own, so that every method is timed from start to exit and can be ended when it takes too long.
+Each returns its exit code. run_bench installs the tools before any timing, and lists what landed
+after it, so a tool that copies some files and fails others shows both.
 """
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import heapq
 import io
 import os
+import platform
 import random
 import shutil
+import signal
 import subprocess
 import sys
 import tarfile
@@ -59,8 +63,8 @@ import pyarrow.fs as pafs
 import ray
 from boto3.s3.transfer import TransferConfig
 from botocore.config import Config
-from ray.data._internal.datasource.binary_datasource import BinaryDatasource
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+from verify import listing  # beside this script
 
 from rayferry.cluster import alive_nodes
 
@@ -95,24 +99,10 @@ S3P = ("s3p@3.7.2", "--before=2026-12-01")  # the date settles its dependencies'
 # Where the two buckets are, when they differ: each tool is told in its own way. The job sets
 # these, so they reach the nodes that run the tools.
 SRC_REGION, DST_REGION = os.environ.get("BENCH_SRC_REGION"), os.environ.get("BENCH_DST_REGION")
-TIMEOUT: float | None = None  # seconds a command-line tool may run (set by run_bench)
+TIMEOUT: float | None = None  # seconds a method may run (set by run_bench)
+GRACE = 30.0  # seconds it then has to end by itself
 TIMED_OUT = 124  # the exit code `timeout` uses
 STALLED = 3600.0  # seconds without progress before a Ray Data pipeline fails
-
-
-def listing(uri: str) -> list[tuple[str, int]]:
-    if uri.startswith("gs://anonymous@"):  # a public bucket, from a machine with no account there
-        fs, root = pafs.GcsFileSystem(anonymous=True), uri.removeprefix("gs://anonymous@").rstrip("/")
-    else:
-        fs, root = pafs.FileSystem.from_uri(uri.rstrip("/"))
-    infos = fs.get_file_info(pafs.FileSelector(root, recursive=True, allow_not_found=True))
-    return [(i.path[len(root) + 1:], i.size or 0) for i in infos
-            if i.type == pafs.FileType.File]
-
-
-def landed(dst: str) -> dict[str, Any]:
-    files = listing(dst)
-    return {"files": len(files), "bytes": sum(s for _, s in files)}
 
 
 def _fetch(name: str) -> bytes:
@@ -193,7 +183,18 @@ def _on(node_id: str, function: Callable[..., Any], *args: Any) -> Any:
 def on_worker(run: Callable[[str, str], dict[str, Any]]) -> Callable[[str, str], dict[str, Any]]:
     """Run a command-line tool on one of the nodes that take work, the machines Rayferry
     uses: the head node this script runs on may be smaller and would hold the tool back."""
-    return lambda src, dst: ray.get(_on(next(iter(alive_nodes())), run, src, dst))
+    return lambda src, dst: _wait(_on(next(iter(alive_nodes())), run, src, dst))
+
+
+def _wait(refs: Any) -> Any:
+    """What tasks that run a tool return. Its own limit comes first, unless a node hangs."""
+    return ray.get(refs, timeout=TIMEOUT and TIMEOUT + 2 * GRACE)
+
+
+def disposable() -> list[str]:
+    """The nodes a script may break: not the one it runs on, nor the one that tools start on."""
+    here = ray.get_runtime_context().get_node_id()
+    return [node for node in list(alive_nodes())[1:] if node != here]
 
 
 def install(methods: Iterable[str]) -> None:
@@ -202,13 +203,58 @@ def install(methods: Iterable[str]) -> None:
         ray.get([_on(node, needed) for node in alive_nodes()])
 
 
-def _run(cmd: list[str], env: dict[str, str] | None = None) -> int:
-    """Run a tool to the end or TIMEOUT; what landed by then is still counted."""
+def stop_tools() -> None:
+    """End what a tool that ran out of time, or its node, left running anywhere: it would write
+    into the next method's copy."""
+    ray.get([_on(node, subprocess.run, ["pkill", "-9", "-f", f"{TOOLS}/"])
+             for node in alive_nodes()], timeout=120)
+
+
+def machine() -> dict[str, Any]:
+    """The size of the node this runs on and, on AWS, its type and region."""
+    out: dict[str, Any] = {
+        "cpus": os.cpu_count(), "system": platform.platform(),
+        "memory": os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")}
+
+    def ask(path: str, method: str, **headers: str) -> str:
+        request = urllib.request.Request(f"http://169.254.169.254/latest/{path}", method=method,
+                                         headers={f"X-aws-ec2-metadata-{k.replace('_', '-')}": v
+                                                  for k, v in headers.items()})
+        with urllib.request.urlopen(request, timeout=2) as response:
+            return response.read().decode()
+
+    with contextlib.suppress(OSError):  # not on AWS
+        token = ask("api/token", "PUT", token_ttl_seconds="60")
+        for name in ("instance-type", "placement/region"):
+            out[name] = ask(f"meta-data/{name}", "GET", token=token)
+    return out
+
+
+def machines() -> list[dict[str, Any]]:
+    return ray.get([_on(node, machine) for node in alive_nodes()], timeout=120)
+
+
+def run_command(cmd: list[str], env: dict[str, str] | None = None) -> int:
+    """Run a command to its end or TIMEOUT, and the processes it started with it; what landed by
+    then is still counted."""
+    process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, env=env, start_new_session=True)
     try:
-        return subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, env=env,
-                              timeout=TIMEOUT).returncode
+        return process.wait(TIMEOUT)
     except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGTERM)  # rayferry writes its summary, then
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(GRACE)
         return TIMED_OUT
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):  # none is left
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+def in_own_process(method: str) -> Callable[[str, str], dict[str, Any]]:
+    """One of PIPELINES, run as a user's script would be."""
+    return lambda src, dst: {"exit": run_command(
+        [sys.executable, os.path.abspath(__file__), method, src, dst])}
 
 
 def _regions(src_flag: str, dst_flag: str) -> list[str]:
@@ -217,9 +263,9 @@ def _regions(src_flag: str, dst_flag: str) -> list[str]:
 
 
 def run_s5cmd(src: str, dst: str, command: str = "cp") -> dict[str, Any]:
-    return {"exit": _run([tool("s5cmd"), "--numworkers", "256", command,
-                          *_regions("--source-region", "--destination-region"),
-                          src.rstrip("/") + "/*", dst.rstrip("/") + "/"])}
+    return {"exit": run_command([tool("s5cmd"), "--numworkers", "256", command,
+                                 *_regions("--source-region", "--destination-region"),
+                                 src.rstrip("/") + "/*", dst.rstrip("/") + "/"])}
 
 
 def run_s5cmd_sync(src: str, dst: str) -> dict[str, Any]:
@@ -230,7 +276,7 @@ def _s5cmd_commands(lines: list[str]) -> int:
     path = f"/tmp/s5cmd-{uuid.uuid4().hex}.txt"
     with open(path, "w") as f:
         f.write("\n".join(lines) + "\n")
-    return _run([tool("s5cmd"), "--numworkers", "256", "run", path])
+    return run_command([tool("s5cmd"), "--numworkers", "256", "run", path])
 
 
 def run_s5cmd_nodes(src: str, dst: str) -> dict[str, Any]:
@@ -238,23 +284,23 @@ def run_s5cmd_nodes(src: str, dst: str) -> dict[str, Any]:
     nodes = list(alive_nodes())
     loads = [(0, i) for i in range(len(nodes))]
     shards: list[list[str]] = [[] for _ in nodes]
-    for rel, size in sorted(listing(src), key=lambda f: -f[1]):
+    for rel, size in sorted(listing(src).items(), key=lambda f: -f[1]):
         load, i = heapq.heappop(loads)
         shards[i].append(f'cp "{src.rstrip("/")}/{rel}" "{dst.rstrip("/")}/{rel}"')
         heapq.heappush(loads, (load + size, i))
-    codes = ray.get([_on(node, _s5cmd_commands, lines)
-                     for node, lines in zip(nodes, shards, strict=True) if lines])
-    return {"exit": max(codes, default=0)}
+    codes = _wait([_on(node, _s5cmd_commands, lines)
+                   for node, lines in zip(nodes, shards, strict=True) if lines])
+    return {"exit": max(codes, key=abs, default=0)}  # one killed by a signal has a negative code
 
 
-def run_awscli(src: str, dst: str) -> dict[str, Any]:
-    return {"exit": _run([aws_path(), "s3", "cp", "--recursive", "--only-show-errors",
-                          *_regions("--source-region", "--region"), src, dst])}
+def run_awscli(src: str, dst: str, env: dict[str, str] | None = None,
+               command: tuple[str, ...] = ("cp", "--recursive")) -> dict[str, Any]:
+    return {"exit": run_command([aws_path(), "s3", *command, "--only-show-errors",
+                                 *_regions("--source-region", "--region"), src, dst], env)}
 
 
 def run_awscli_sync(src: str, dst: str) -> dict[str, Any]:
-    return {"exit": _run([aws_path(), "s3", "sync", "--only-show-errors",
-                          *_regions("--source-region", "--region"), src, dst])}
+    return run_awscli(src, dst, command=("sync",))
 
 
 def run_awscli_tuned(src: str, dst: str) -> dict[str, Any]:
@@ -262,9 +308,7 @@ def run_awscli_tuned(src: str, dst: str) -> dict[str, Any]:
     with open(config, "w") as f:
         f.write("[default]\ns3 =\n  max_concurrent_requests = 64\n  max_queue_size = 10000\n"
                 "  preferred_transfer_client = crt\n  target_bandwidth = 12.5Gb/s\n")
-    return {"exit": _run([aws_path(), "s3", "cp", "--recursive", "--only-show-errors",
-                          *_regions("--source-region", "--region"), src, dst],
-                         env={**os.environ, "AWS_CONFIG_FILE": config})}
+    return run_awscli(src, dst, {**os.environ, "AWS_CONFIG_FILE": config})
 
 
 def _rclone_target(uri: str, region: str | None = None) -> str:
@@ -289,32 +333,32 @@ def run_rclone(src: str, dst: str, *flags: str) -> dict[str, Any]:
            "RCLONE_S3_REGION": os.environ.get("AWS_REGION", "us-east-1"),
            # The machine's own credentials, and buckets that have no per-object ACLs.
            "RCLONE_GCS_ENV_AUTH": "true", "RCLONE_GCS_BUCKET_POLICY_ONLY": "true"}
-    return {"exit": _run([tool("rclone"), "copy", _rclone_target(src, SRC_REGION),
-                          _rclone_target(dst, DST_REGION), *flags],
-                         env=env)}
+    return {"exit": run_command([tool("rclone"), "copy", _rclone_target(src, SRC_REGION),
+                                 _rclone_target(dst, DST_REGION), *flags], env)}
 
 
 def run_s3sync(src: str, dst: str) -> dict[str, Any]:
     inside = ["--server-side-copy"] if src.startswith("s3://") and dst.startswith("s3://") else []
-    return {"exit": _run([tool("s3sync"), *inside, *_regions("--source-region", "--target-region"),
-                          "--worker-size", "256",
-                          "--max-parallel-uploads", "32", src.rstrip("/") + "/",
-                          dst.rstrip("/") + "/"])}
+    return {"exit": run_command([tool("s3sync"), *inside,
+                                 *_regions("--source-region", "--target-region"),
+                                 "--worker-size", "256", "--max-parallel-uploads", "32",
+                                 src.rstrip("/") + "/", dst.rstrip("/") + "/"])}
 
 
 def run_gcloud(src: str, dst: str) -> dict[str, Any]:
     """gcloud storage at its defaults, which pick processes and threads from the machine."""
-    env = {**os.environ, "CLOUDSDK_CORE_DISABLE_PROMPTS": "1"}
-    return {"exit": _run([gcloud_path(), "storage", "cp", "--recursive", "--verbosity=error",
-                          src.rstrip("/") + "/*", dst.rstrip("/") + "/"], env=env)}
+    return {"exit": run_command([gcloud_path(), "storage", "cp", "--recursive",
+                                 "--verbosity=error", src.rstrip("/") + "/*",
+                                 dst.rstrip("/") + "/"],
+                                {**os.environ, "CLOUDSDK_CORE_DISABLE_PROMPTS": "1"})}
 
 
 def run_s3p(src: str, dst: str) -> dict[str, Any]:
     (sbucket, _, sroot), (dbucket, _, droot) = (
         u.removeprefix("s3://").rstrip("/").partition("/") for u in (src, dst))
-    return {"exit": _run([s3p_path(), "cp", "--bucket", sbucket, "--prefix", f"{sroot}/",
-                          "--to-bucket", dbucket, "--to-prefix", f"{droot}/",
-                          "--large-copy-threshold", str(5 << 30)], env=_s3p_env())}
+    return {"exit": run_command([s3p_path(), "cp", "--bucket", sbucket, "--prefix", f"{sroot}/",
+                                 "--to-bucket", dbucket, "--to-prefix", f"{droot}/",
+                                 "--large-copy-threshold", str(5 << 30)], _s3p_env())}
 
 
 def run_juicefs(src: str, dst: str, workers: list[str] | None = None,
@@ -324,9 +368,9 @@ def run_juicefs(src: str, dst: str, workers: list[str] | None = None,
     if workers:
         env["PATH"] = f"{_remote_shell()}:{env.get('PATH', '')}"
         cluster = ["--worker", ",".join(workers)]
-    return {"exit": _run([tool("juicefs"), "sync", *flags, *cluster,
-                          _juicefs_target(src, SRC_REGION), _juicefs_target(dst, DST_REGION)],
-                         env=env)}
+    return {"exit": run_command([tool("juicefs"), "sync", *flags, *cluster,
+                                 _juicefs_target(src, SRC_REGION),
+                                 _juicefs_target(dst, DST_REGION)], env)}
 
 
 def _juicefs_target(uri: str, region: str | None) -> str:
@@ -340,7 +384,7 @@ def _juicefs_target(uri: str, region: str | None) -> str:
 
 def run_juicefs_nodes(src: str, dst: str, flags: Iterable[str] = JUICEFS) -> dict[str, Any]:
     first, *others = alive_nodes().values()
-    return ray.get(_on(first.id, run_juicefs, src, dst, [n.ip for n in others], flags))
+    return _wait(_on(first.id, run_juicefs, src, dst, [n.ip for n in others], flags))
 
 
 SSH = """#!{python}
@@ -376,16 +420,7 @@ def _remote_shell() -> str:
 def run_msc_nodes(src: str, dst: str) -> dict[str, Any]:
     if not (msc := shutil.which("msc")):
         raise RuntimeError("msc is not installed: see the top of baselines.py")
-    return {"exit": _run([msc, "sync", src, "--target-url", dst, "--ray-cluster", "auto"])}
-
-
-class StoredBytes(BinaryDatasource):
-    """read_binary_files' datasource, reading the bytes as stored. Ray takes compression=None
-    to mean "infer it from the name", so read_binary_files gunzips anything named *.gz (and
-    fails on a .gz that is not gzip): it cannot copy such files byte for byte."""
-
-    def resolve_compression(self, path: str, open_args: dict[str, Any]) -> str | None:
-        return None
+    return {"exit": run_command([msc, "sync", src, "--target-url", dst, "--ray-cluster", "auto"])}
 
 
 def patient(uri: str) -> tuple[pafs.FileSystem, str]:
@@ -402,7 +437,17 @@ def patient(uri: str) -> tuple[pafs.FileSystem, str]:
 
 
 def run_raydata(src: str, dst: str, num_cpus: float | None = None,
-                shuffle: Literal["files"] | None = None) -> dict[str, Any]:
+                shuffle: Literal["files"] | None = None) -> None:
+    from ray.data._internal.datasource.binary_datasource import BinaryDatasource
+
+    class StoredBytes(BinaryDatasource):
+        """read_binary_files' datasource, reading the bytes as stored. Ray takes compression=None
+        to mean "infer it from the name", so read_binary_files gunzips anything named *.gz (and
+        fails on a .gz that is not gzip): it cannot copy such files byte for byte."""
+
+        def resolve_compression(self, path: str, open_args: dict[str, Any]) -> str | None:
+            return None
+
     ray.data.DataContext.get_current().execution_no_progress_timeout_s = STALLED
     sfs, root = patient(src)
 
@@ -421,10 +466,9 @@ def run_raydata(src: str, dst: str, num_cpus: float | None = None,
                                   ray_remote_args={"retry_exceptions": True})
     ds.map_batches(write, batch_format="pyarrow", num_cpus=num_cpus,
                    retry_exceptions=True).materialize()
-    return {}
 
 
-def run_raydata_copy(src: str, dst: str) -> dict[str, Any]:
+def run_raydata_copy(src: str, dst: str) -> None:
     (sbucket, _, sroot), (dbucket, _, droot) = (
         u.removeprefix("s3://").rstrip("/").partition("/") for u in (src, dst))
     ray.data.DataContext.get_current().execution_no_progress_timeout_s = STALLED
@@ -444,12 +488,11 @@ def run_raydata_copy(src: str, dst: str) -> dict[str, Any]:
             s3.copy(source, dbucket, f"{droot}/{row['rel']}", Config=wide)
         return row
 
-    files = [{"rel": rel, "size": size} for rel, size in listing(src)]
+    files = [{"rel": rel, "size": size} for rel, size in listing(src).items()]
     random.Random(0).shuffle(files)  # in listing order the largest files share one task
     # About three files a block, so the tasks, not the blocks, limit concurrency.
     ds = ray.data.from_items(files, override_num_blocks=max(1, min(len(files) // 3, 20_000)))
     ds.map(copy, num_cpus=0.1, retry_exceptions=True).materialize()
-    return {}
 
 
 @ray.remote(num_cpus=1, max_retries=3, retry_exceptions=True)
@@ -469,13 +512,16 @@ def _naive_copy(src: str, dst: str, rel: str) -> int:
     return moved
 
 
-def run_naive(src: str, dst: str) -> dict[str, Any]:
-    refs = [_naive_copy.remote(src, dst, rel) for rel, _ in listing(src)]
+def run_naive(src: str, dst: str) -> None:
+    refs = [_naive_copy.remote(src, dst, rel) for rel in listing(src)]
     for i in range(0, len(refs), 10_000):  # a file that fails after its retries is missing
         ray.wait(refs[i:i + 10_000], num_returns=len(refs[i:i + 10_000]))
-    return {}
 
 
+PIPELINES: dict[str, Callable[[str, str], None]] = {
+    "raydata": run_raydata, "naive": run_naive, "raydata-copy": run_raydata_copy,
+    "raydata-io": lambda src, dst: run_raydata(src, dst, num_cpus=0.25, shuffle="files"),
+}
 RUNNERS: dict[str, Callable[[str, str], dict[str, Any]]] = {
     "s5cmd": on_worker(run_s5cmd), "s5cmd-nodes": run_s5cmd_nodes,
     "s5cmd-sync": on_worker(run_s5cmd_sync), "awscli-sync": on_worker(run_awscli_sync),
@@ -489,8 +535,7 @@ RUNNERS: dict[str, Callable[[str, str], dict[str, Any]]] = {
         src, dst, ("--threads", "32", *JUICEFS[2:])),
     "juicefs-nodes-default": lambda src, dst: run_juicefs_nodes(src, dst, ()),
     "msc-nodes": on_worker(run_msc_nodes),
-    "raydata": run_raydata, "naive": run_naive, "raydata-copy": run_raydata_copy,
-    "raydata-io": lambda src, dst: run_raydata(src, dst, num_cpus=0.25, shuffle="files"),
+    **{method: in_own_process(method) for method in PIPELINES},
 }
 _programs = {name: (lambda name=name: tool(name)) for name in RELEASES}
 NEEDS: dict[str, Callable[[], str]] = {
@@ -500,3 +545,7 @@ NEEDS: dict[str, Callable[[], str]] = {
         "s5cmd", "s5cmd-nodes", "s5cmd-sync", "rclone", "rclone-default", "rclone-stream", "s3sync",
         "juicefs", "juicefs-nodes", "juicefs-nodes-32", "juicefs-nodes-default")},
 }
+
+if __name__ == "__main__":  # for in_own_process
+    ray.init(address="auto")
+    PIPELINES[sys.argv[1]](sys.argv[2], sys.argv[3])

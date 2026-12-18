@@ -164,6 +164,7 @@ class Unit:
     memory: int = 0
     node: str = ""
     bytes_rate: float = math.inf  # bytes per second it may write, for --max-gbps
+    move: bool = False  # a copy goes in place only while its source is the version it read
 
 
 @dataclass(slots=True)
