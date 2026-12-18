@@ -10,7 +10,7 @@ import os
 import re
 import socket
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from typing import Protocol
@@ -19,6 +19,7 @@ from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec
 
 Attrs = Mapping[str, str]
 MiB = 1 << 20
+PIECE = MiB  # what read_chunks hands on at a time
 POOL = 256  # connections a worker process keeps open: one for each thread a unit can have. With
 # 512, one machine copied 11 TB inside S3 more slowly, and 1.1 TB no faster.
 GiB = 1 << 30
@@ -59,6 +60,8 @@ class Caps:
     always_crc: bool = False  # is sent that CRC32C with every write, --verify checksum or not
     checks: bool = True  # a write that comes with a CRC32C fails if something else arrived
     pool: int = POOL  # connections kept: a thread without one makes a new one for each request
+    pipe_from: bool = False  # reads a file a piece at a time (read_chunks): see rayferry.pipe
+    pipe_to: bool = False  # writes from a body as it arrives (write_from, part_from)
 
 
 class Writer(Protocol):
@@ -154,6 +157,44 @@ class Backend(Protocol):
         ...
 
     def classify(self, exc: BaseException) -> Classified: ...
+
+
+class Body(Protocol):
+    """Bytes for a write that arrive as they are read: exactly len(body) of them."""
+
+    # None if no CRC32C is wanted; else that of the bytes, whole once they have all been read
+    crc: int | None
+
+    def __len__(self) -> int: ...
+
+    def read(self, n: int | None = -1) -> bytes: ...
+
+
+class Pipes(Protocol):
+    """A backend whose caps say pipe_from reads a file a piece at a time; one whose caps say
+    pipe_to writes from a Body. A copy between two such stores uses both directions of the
+    network card at once (rayferry.pipe)."""
+
+    def read_chunks(
+        self, rel: str, start: int, end: int | None, version: str | None,
+    ) -> tuple[Iterator[bytes], dict[str, str]]:
+        """read(), as it arrives: content headers at once, then the bytes, in pieces of up to
+        PIECE. The pieces raise SourceChanged if the file changed while it was read."""
+        ...
+
+    def write_from(
+        self, rel: str, body: Body, attrs: Attrs, meta: FileMeta, no_clobber: bool,
+        crc: int | None,
+    ) -> None:
+        """write(), from a Body. Nothing lands unless every byte came, and, with crc or a
+        CRC32C kept by the body, unless what landed matches it."""
+        ...
+
+    def part_from(
+        self, rel: str, upload_id: str, number: int, offset: int, body: Body, crc: int | None,
+    ) -> str:
+        """mpu_part(), from a Body."""
+        ...
 
 
 def option(spec: Spec, name: str, default: str | None = None) -> str | None:

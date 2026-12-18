@@ -107,16 +107,23 @@ def test_an_estimate_that_holds_work_back_is_binding() -> None:
     assert d.blocked == {key}
 
 
-def test_a_full_node_marks_the_estimate_that_set_the_refused_units_share() -> None:
+@pytest.mark.parametrize(("held", "used", "full"), [
+    (1.0, {"rx": 1.7e9, "cpu": 1.0}, {"rx"}),  # its card's estimate has no room for 0.2 GB/s
+    (31.8, {"rx": 1e8, "cpu": 1.0}, {"cpu"}),  # its card has, but it holds every CPU
+])
+def test_a_node_refuses_a_unit_an_estimate_has_no_room_for_and_marks_it(
+        held: float, used: dict[str, float], full: set[str]) -> None:
+    """A unit holds the CPUs it uses; the node's card and disks are held to their estimates
+    as a store's are, and an estimate that refuses a unit is one that holds work back."""
     d, _ = learner()
     d.ep_res, d.ep_used, d.blocked = {}, {}, set()
     node = cluster.new_node(cluster.NodeInfo("n", 32, 1e11, ""), None,
                             Preflight(ok=True, cpu_limit=32.0, nic_bps=2e9, mem_limit=10**11))
-    node.held, node.running = 31.0, 5
+    node.held, node.running, node.demand = held, 5, dict(used)
     d._candidates = lambda n: [SimpleNamespace(queue=0, demand={"rx": 2e8, "cpu": 0.5},
-                                               memory=1)]
-    assert d._choose(node, 0.0) is None  # 32 x 0.2 / 1.8 GB/s rounds up to 4: no room
-    assert node.blocked == {"rx"}
+                                               memory=1, threads=1)]
+    assert d._choose(node, 0.0) is None
+    assert node.blocked == full
 
 
 def test_requests_served_are_counted_where_they_are_timed() -> None:

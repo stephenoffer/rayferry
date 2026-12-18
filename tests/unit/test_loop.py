@@ -72,20 +72,14 @@ def test_a_node_with_few_cpus_grows_its_estimate_to_its_card() -> None:
     assert NIC <= max(node_estimates(sc, out, "rx")) <= 1.6 * NIC
 
 
-SLOWER_THAN_THE_CARDS = pytest.mark.xfail(strict=True, reason=(
-    "A worker thread reads a whole file before it writes any of it, so it uses one direction of "
-    "its card at a time, and a unit holds CPUs by its largest share, which leaves a node short "
-    "of units. In tests/sim.py, streaming each read into its write took eight nodes from 61 s "
-    "to 37 s, and one CPU a unit took S3 to a local disk from 51 s to 38 s."))
-
-
-@pytest.mark.parametrize(("name", "start"), [
-    pytest.param("s3_to_disk", 4.0, marks=SLOWER_THAN_THE_CARDS),
-    pytest.param("streamed", 6.0, marks=SLOWER_THAN_THE_CARDS),
-    pytest.param("coarse", 10.0, marks=SLOWER_THAN_THE_CARDS),
-])
+@pytest.mark.parametrize(("name", "start"), [("s3_to_disk", 4.0), ("streamed", 6.0),
+                                             ("coarse", 10.0)])
 def test_bytes_through_the_nodes_move_as_fast_as_their_cards_allow(name: str,
                                                                    start: float) -> None:
+    """They took a third longer while a worker thread read a whole file before writing any of
+    it, using one direction of its card at a time (streamed: 61 s), and while a unit reserved
+    its largest share of the node in CPUs, which ran out before the card did (S3 to a disk:
+    51 s; eight CPUs: 76 s)."""
     sc, out = ran(name)
     within(out, gigabytes(sc) * 1e9 / (len(sc.machines) * NIC), start=start)
 

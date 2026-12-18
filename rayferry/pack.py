@@ -18,6 +18,7 @@ from itertools import islice
 from rayferry.backends.base import POOL, Caps, MiB
 from rayferry.meta import FileMeta, Op, OpKind
 from rayferry.model import Model
+from rayferry.pipe import HELD
 
 KiB = 1024
 LIMITS = (64 * KiB, MiB, 16 * MiB, 256 * MiB)  # queues 0-3 hold whole files below these sizes
@@ -36,6 +37,7 @@ CONNECTIONS = 220  # so many: threads past that share what the others have alloc
 STREAM_CHUNK = 64 * MiB  # what a STREAM op reads and writes at a time
 _STREAMED = (OpKind.FILE, OpKind.PART, OpKind.STREAM)
 _SERVER = (OpKind.COPY, OpKind.COPY_PART, OpKind.RENAME)
+PIPED_FROM = MiB  # a smaller file comes in a read or two: there is nothing to overlap
 
 
 def queue_of(size: int) -> int:
@@ -97,10 +99,18 @@ class Route:
     copy_bytes: bool  # copies still move bytes through the node (POSIX kernel copies)
     rename: bool  # same-filesystem rename (moves only)
     caps: Caps  # destination limits
+    piped: bool = False  # reads go to their writes as they arrive (rayferry.pipe)
 
     @property
     def name(self) -> str:
         return "rename" if self.rename else ("server-side" if self.copy else "streamed")
+
+
+def pipes(op: Op, size: int, piped: bool) -> bool:
+    """Whether this op's read goes to its write as it arrives, on a route where they can. Not a
+    whole file that has no version: its size is only a guess until it has been read."""
+    return piped and size >= PIPED_FROM and (op.kind is OpKind.PART or (
+        op.kind is OpKind.FILE and op.file is not None and bool(op.file.version)))
 
 
 def op_cost(op: Op, route: Route, model: Model) -> tuple[float, float, int, int, int, int]:
@@ -115,6 +125,9 @@ def op_cost(op: Op, route: Route, model: Model) -> tuple[float, float, int, int,
         chunks = size / chunk if chunk else 1.0
         tr, cr = model.predict(route.src_ep, "r", tkey, chunk)
         tw, cw = model.predict(route.dst_ep, "w", tkey, chunk)
+        if pipes(op, size, route.piped):  # the write starts with the read's first bytes
+            first, _ = model.predict(route.src_ep, "r", tkey, 0)
+            return max(tr, first + tw), cr + cw, size, min(size, HELD), 1, 1
         n = math.ceil(chunks)
         return (tr + tw) * chunks, (cr + cw) * chunks, size, chunk, n if size else 0, n
     if op.kind in _SERVER:
@@ -214,14 +227,19 @@ def slow(cand: Candidate, times: float) -> Candidate:
                    demand={k: v / times for k, v in cand.demand.items()})
 
 
-def tightest(cand: Candidate, caps: dict[str, float]) -> tuple[float, str]:
-    """The unit's largest share of a node estimate, and which resource that is."""
-    return max(((cand.demand.get(d, 0.0) / caps[d], d) for d in NODE_DIMS
-                if 0 < caps.get(d, math.inf) < math.inf), default=(0.0, ""))
-
-
 def num_cpus(cand: Candidate, cpu: float, caps: dict[str, float]) -> float:
-    return ladder(cpu * tightest(cand, caps)[0], cpu)
+    """The CPUs the unit will use, as its share of the node's CPU estimate. What it moves
+    through the node's network card and disk is held to their estimates by the dispatcher
+    (short_of). Reserving its largest share of any of them instead, rounded up the ladder, held
+    every CPU of a node while its card was at 80%: S3 to a local disk, in tests/sim.py."""
+    cap = caps.get("cpu", math.inf)
+    return ladder(cpu * cand.demand.get("cpu", 0.0) / cap if 0 < cap < math.inf else 0.0, cpu)
+
+
+def short_of(cand: Candidate, caps: dict[str, float], used: dict[str, float]) -> set[str]:
+    """The node estimates without room for the unit. A node running nothing takes any one."""
+    return {d for d in NODE_DIMS if used.get(d, 0.0) > 0
+            and caps.get(d, math.inf) - used[d] < cand.demand.get(d, 0.0)}
 
 
 def alignment(cand: Candidate, caps: dict[str, float], used: dict[str, float]) -> float | None:

@@ -43,12 +43,16 @@ the start, while Rayferry is still learning, and at the end, so nodes finish tog
 ## Give each task the right share
 
 Each batch has a predicted use of five things on its node: network in, network out, disk reads, disk
-writes and CPU. The largest of those, as a fraction of what the node can do, sets the task's
-`num_cpus`.
+writes and CPU. A node takes a batch only while each of its estimates has room for it, as a store
+does for requests. A node running nothing takes any one batch, however large.
 
-Say a batch would use an eighth of a 32-CPU node's network and almost no CPU. It asks Ray for 4
-CPUs, and Ray's normal scheduling then stops a ninth such batch from landing there. The number is
-rounded up to one of a fixed set of values so that Ray can reuse its worker processes.
+The task asks Ray for the CPUs it is predicted to use, rounded up to one of a fixed set of values so
+that Ray can reuse its worker processes. A batch that moves an eighth of a 32-CPU node's network at
+a tenth of a core asks for an eighth of a CPU. Until December 2026 its share of the network set its
+CPUs, 4 of them, and eight such batches held every CPU of a node whose network card was at 80%.
+
+A batch is sized for at most an eighth of each estimate of its node, so that batches pack finely. On
+a node with fewer than 16 CPUs it may take more, as one batch per CPU must still fill the node.
 
 When a node has room, Rayferry picks the batch that best fits what is left on the node and at the
 stores.
@@ -58,6 +62,22 @@ makes the copy, a task moves no bytes and only waits for replies, so it may keep
 at once: enough to give the store its estimated rate for 5 seconds, shared among all the CPUs in the
 cluster, from 128 to 256 a task. With at most 128, a single machine left most of its CPUs idle.
 Memory, a short queue and the limits below can give a task fewer.
+
+## Read and write at once
+
+A file of 1 MiB or more, and each part of a larger one, is written while it is read. One thread reads
+it into a buffer of 8 MiB, and the task's thread sends on what has arrived, so the network card
+carries the file in and out at once. In a simulated run of eight nodes copying between buckets, this
+took the copy from 61 s to 38 s, where the network cards allowed 33.
+
+The last bytes go out only once the read has ended well and, with checksums, has matched the
+source's CRC32C, so a store never keeps a copy whose read failed. Both stores must support it: S3
+over HTTPS, and filesystems. An S3 bucket that checks a CRC32C sent with each write, as AWS buckets
+do by default, also needs `awscrt`, which `rayferry[s3]` installs. Without it, and between other
+stores, a file is read whole and then written. Uploads to S3 over HTTPS are sent unsigned, as the
+AWS SDKs send streamed uploads: TLS and the CRC32C protect them.
+
+## Keep to the limits
 
 A task also keeps to `--max-connections`, to the connections a store's client holds open (`max_pool`
 for S3), and to the threads and open files its node allows. A container can allow few.

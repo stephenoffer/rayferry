@@ -16,7 +16,9 @@ import google_crc32c
 import psutil
 
 from rayferry.backends.base import (
+    PIECE,
     Attrs,
+    Body,
     Caps,
     ChecksumMismatch,
     SourceChanged,
@@ -226,7 +228,7 @@ class Posix:
         self.caps = Caps(
             multipart=True, min_part=1, max_part=1 << 62, max_parts=1 << 31, max_object=1 << 62,
             seekable=False, conditional=True, native_crc=False, key_limit=4095,
-            delete_batch=1000, copy_part=True, dirs=True,
+            delete_batch=1000, copy_part=True, dirs=True, pipe_from=True, pipe_to=True,
         )
         self._dirs: set[str] = set()
 
@@ -329,6 +331,26 @@ class Posix:
         finally:
             os.close(fd)
 
+    def read_chunks(
+        self, rel: str, start: int, end: int | None, version: str | None,
+    ) -> tuple[Iterator[bytes], dict[str, str]]:
+        st = os.stat(self.path(rel))  # a file that is missing or has changed says so now
+        if version and _version(st) != version:
+            raise SourceChanged(rel)
+        return self._pieces(rel, start, st.st_size if end is None else end, _version(st)), {}
+
+    def _pieces(self, rel: str, start: int, stop: int, version: str) -> Iterator[bytes]:
+        fd = os.open(self.path(rel), os.O_RDONLY)  # only once read: one never read leaks none
+        try:
+            if _version(os.fstat(fd)) != version:
+                raise SourceChanged(rel)
+            for off in range(start, stop, PIECE):
+                yield _pread(fd, off, min(PIECE, stop - off))
+            if _version(os.fstat(fd)) != version:
+                raise SourceChanged(rel)
+        finally:
+            os.close(fd)
+
     def _tmp(self, final: str, tag: str) -> str:
         """A name beside final, not made from its name, which may be as long as names can be."""
         return os.path.join(os.path.dirname(final), f".rayferry-{tag}.tmp")
@@ -372,17 +394,31 @@ class Posix:
         self, rel: str, data: bytes, attrs: Attrs, meta: FileMeta, no_clobber: bool,
         crc: int | None,
     ) -> None:
+        self._write(rel, (data,), len(data), meta, no_clobber, lambda: crc)
+
+    def write_from(
+        self, rel: str, body: Body, attrs: Attrs, meta: FileMeta, no_clobber: bool,
+        crc: int | None,
+    ) -> None:
+        self._write(rel, iter(lambda: body.read(PIECE), b""), len(body), meta, no_clobber,
+                    lambda: body.crc if crc is None else crc)
+
+    def _write(self, rel: str, pieces: Iterable[bytes], size: int, meta: FileMeta,
+               no_clobber: bool, crc: Callable[[], int | None]) -> None:
+        """Into a temp file, then in place. crc: what it must hold, once all of it is in."""
         final = self.path(rel)
         tmp = self._tmp(final, uuid.uuid4().hex[:12])
         fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         try:
             if meta.sparse:
-                os.ftruncate(fd, len(data))
-                _write_holes(fd, data, 0)
-            else:
-                _write_all(fd, data, 0)
+                os.ftruncate(fd, size)
+            at = 0
+            for piece in pieces:
+                (_write_holes if meta.sparse else _write_all)(fd, piece, at)
+                at += len(piece)
             os.fsync(fd)
-            if crc is not None and _crc_of(fd, 0, len(data)) != crc:
+            want = crc()
+            if want is not None and _crc_of(fd, 0, at) != want:
                 raise ChecksumMismatch(rel)
         except BaseException:
             os.close(fd)
@@ -424,10 +460,23 @@ class Posix:
     def mpu_part(
         self, rel: str, upload_id: str, number: int, offset: int, data: bytes, crc: int | None,
     ) -> str:
+        return self._part(rel, upload_id, number, offset, (data,), len(data))
+
+    def part_from(
+        self, rel: str, upload_id: str, number: int, offset: int, body: Body, crc: int | None,
+    ) -> str:
+        return self._part(rel, upload_id, number, offset, iter(lambda: body.read(PIECE), b""),
+                          len(body))
+
+    def _part(self, rel: str, upload_id: str, number: int, offset: int,
+              pieces: Iterable[bytes], size: int) -> str:
         fd = os.open(self._tmp(self.path(rel), upload_id), os.O_WRONLY)
         try:
-            _write_holes(fd, data, offset)
-            _sync_part(fd, offset, len(data), self.network)
+            at = offset
+            for piece in pieces:
+                _write_holes(fd, piece, at)
+                at += len(piece)
+            _sync_part(fd, offset, size, self.network)
         finally:
             os.close(fd)
         return str(number)

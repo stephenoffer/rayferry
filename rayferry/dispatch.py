@@ -52,11 +52,11 @@ from rayferry.pack import (
     num_cpus,
     range_candidate,
     rung,
+    short_of,
     slow,
     take_files,
     take_meta,
     take_parts,
-    tightest,
 )
 from rayferry.plan import Plan
 from rayferry.probe import Preflight
@@ -276,9 +276,12 @@ class Dispatcher:
                 continue  # wait for more room than that, rather than crawl
             if times > 1:
                 cand = slow(cand, times)
+            if full := short_of(cand, node_caps, node.demand):
+                node.blocked |= full
+                continue
             nc = self._num_cpus(cand, node)
             if node.held + nc > node.limit + 1e-9:
-                node.blocked.add(tightest(cand, node_caps)[1])  # what set its num_cpus
+                node.blocked.add("cpu")
                 continue
             if nc > left or not self._connects(cand.threads):
                 continue

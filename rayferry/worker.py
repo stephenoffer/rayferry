@@ -13,13 +13,13 @@ import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from typing import Any, TypeVar, cast
 
 import google_crc32c
 import ray
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import MISREAD, Backend, SourceChanged
+from rayferry.backends.base import MISREAD, Backend, Pipes, SourceChanged
 from rayferry.meta import (
     Classified,
     FileMeta,
@@ -34,7 +34,8 @@ from rayferry.meta import (
     Unit,
     UnitResult,
 )
-from rayferry.pack import LIMITS, STREAM_CHUNK
+from rayferry.pack import LIMITS, PIPED_FROM, STREAM_CHUNK, pipes
+from rayferry.pipe import Pipe
 from rayferry.roots import confirm
 
 log = logging.getLogger("rayferry")
@@ -204,6 +205,64 @@ def _read(x: Ctx, f: FileMeta, start: int = 0, end: int | None = None,
     return data, attrs
 
 
+def _piped(x: Ctx, f: FileMeta, start: int, end: int | None,
+           write: Callable[[Pipe, dict[str, str]], T]) -> tuple[T, int | None]:
+    """Read bytes [start, end) of f on a thread of their own, and write them as they arrive:
+    write(body, attrs). As with _read, nothing is written from a read given up on; and a whole
+    file is checked, as _file checks one, before its last bytes go. Returns what write did and
+    the CRC32C of the bytes, if the unit keeps them."""
+    size = (f.size if end is None else end) - start
+    x.pace.pay(size)
+    me = threading.get_ident()  # the op's thread, which _results watches
+    x.due[me] = time.monotonic() + PATIENCE + size / CRAWL
+    pipe, heard = Pipe(size, x.unit.verify), Future[dict[str, str]]()
+
+    def read() -> None:
+        pieces, attrs = cast(Pipes, x.src).read_chunks(f.rel, start, end, f.version)
+        heard.set_result(attrs)
+        got = 0
+        try:
+            for piece in pieces:
+                got += len(piece)
+                if got > size:
+                    break
+                pipe.put(piece)
+        finally:
+            close = getattr(pieces, "close", None)
+            if close is not None:
+                close()
+        if got != size:
+            raise PhaseError("r", x.src.endpoint, Classified(Kind.PRECONDITION),
+                             ValueError(f"got {got:,} bytes or more, not {size:,}"))
+
+    def pump() -> None:
+        try:
+            try:
+                x.meter.timed(x.src, "r", f.type_key, size, read)
+            finally:
+                if x.due.pop(me, None) is None:  # taken by _results: only one of the two can
+                    raise GivenUp
+            if end is None:
+                _compare(f, pipe.crc, x)
+                _unchanged(f, x)
+        except BaseException as exc:
+            if not heard.done():
+                heard.set_exception(exc)
+            pipe.end(exc)
+        else:
+            pipe.end()
+
+    threading.Thread(target=pump, name="rayferry-read", daemon=True).start()
+    try:
+        return write(pipe, heard.result()), pipe.crc
+    except BaseException as exc:
+        if pipe.error is not None and pipe.error is not exc:  # the read failed first
+            raise pipe.error from exc
+        raise
+    finally:
+        pipe.stop()
+
+
 def _compare(f: FileMeta, crc: int | None, x: Ctx) -> None:
     """Raise if a whole file that was read is not what the source says it holds."""
     if crc is not None and f.crc32c is not None and f.version and crc != f.crc32c:
@@ -223,8 +282,19 @@ def _unchanged(f: FileMeta, x: Ctx) -> None:
             Kind.NOT_FOUND if now is None else Kind.PRECONDITION), SourceChanged(f.rel))
 
 
+def _pipes(op: Op, size: int, x: Ctx) -> bool:
+    """As the packer assumed, unless this node lacks what one of the stores needs to."""
+    return size >= PIPED_FROM and pipes(op, size, x.src.caps.pipe_from and x.dst.caps.pipe_to)
+
+
 def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     tkey = f.type_key
+    if _pipes(op, f.size, x):
+        known = f.crc32c if x.unit.verify and f.version else None  # for the store to check
+        _, crc = _piped(x, f, 0, None, lambda body, attrs: x.meter.timed(
+            x.dst, "w", tkey, f.size, cast(Pipes, x.dst).write_from, f.rel, body,
+            {**dict(f.attrs), **attrs}, f, x.unit.no_clobber, known))
+        return OpResult(i, Outcome.DONE, crc32c=crc)
     # Nothing to read in an empty file, unless its attributes are still to come, as from S3.
     bare = f.size == 0 and f.version and (f.attrs or not (x.src.network and x.dst.network))
     data, attrs = (b"", {}) if bare else _read(x, f)
@@ -237,6 +307,12 @@ def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 
 
 def _part(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    size = op.end - op.start
+    if _pipes(op, size, x):
+        etag, crc = _piped(x, f, op.start, op.end, lambda body, _: x.meter.timed(
+            x.dst, "w", f.type_key, size, cast(Pipes, x.dst).part_from, f.rel, op.upload_id,
+            op.part, op.start, body, None))
+        return OpResult(i, Outcome.DONE, etag=etag, crc32c=crc)
     data, _ = _read(x, f, op.start, op.end)
     crc = _crc(data, x.unit.verify)
     etag = x.meter.timed(x.dst, "w", f.type_key, len(data), x.dst.mpu_part, f.rel,

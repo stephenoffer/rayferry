@@ -7,7 +7,7 @@ import functools
 import hashlib
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
@@ -16,6 +16,7 @@ from urllib.parse import urlencode, urlparse
 import boto3
 import botocore.session
 from botocore import UNSIGNED
+from botocore.compat import HAS_CRT
 from botocore.config import Config
 from botocore.credentials import (
     AssumeRoleCredentialFetcher,
@@ -35,8 +36,10 @@ from botocore.exceptions import ConnectionError as BotoConnectionError
 
 from rayferry.backends.base import (
     CHANGED,
+    PIECE,
     POOL,
     Attrs,
+    Body,
     Caps,
     GiB,
     MiB,
@@ -91,6 +94,13 @@ def _restored(obj: dict[str, Any]) -> bool:
     status = obj.get("RestoreStatus", {})
     return 'ongoing-request="false"' in obj.get("Restore", "") or (
         "RestoreExpiryDate" in status and not status.get("IsRestoreInProgress"))
+
+
+def _pieces(body: Any) -> Iterator[bytes]:
+    try:
+        yield from body.iter_chunks(PIECE)
+    finally:
+        body.close()  # one given up: its connection is not put back with bytes still to come
 
 
 def _attrs_from(resp: dict[str, Any]) -> dict[str, str]:
@@ -201,6 +211,13 @@ class S3:
         # As resolved: an option and AWS_ENDPOINT_URL name one store, and AWS has one namespace.
         host = urlparse(self.client.meta.endpoint_url).netloc
         self.aws = ".amazonaws.com" in host
+        # A signed payload is read twice, once to sign it: a body that arrives as it is sent
+        # cannot be. Over TLS botocore leaves streamed bodies unsigned, when it sees a checksum
+        # sent with them; it does not see ours, so it is told. Over plain HTTP, bodies are sent
+        # whole and signed.
+        self.streams = urlparse(self.client.meta.endpoint_url).scheme == "https"
+        if self.streams:
+            self.client.meta.config.s3["payload_signing_enabled"] = False
         host = "" if self.aws else host
         self.endpoint = f"s3://{host + '/' if host else ''}{self.bucket}"
         self.network = True
@@ -235,6 +252,8 @@ class S3:
             # Stores that only resemble S3 may not know the header: there, when asked to.
             always_crc=flag(spec, "checksums", self.aws and not express),
             checks=flag(spec, "checksums", True),
+            pipe_from=True,
+            pipe_to=self.streams and (HAS_CRT or not flag(spec, "checksums", True)),
         )
 
     def key(self, rel: str) -> str:
@@ -331,9 +350,8 @@ class S3:
                                                **self.read_kw)["TagSet"]
         return {"tags": urlencode([(t["Key"], t["Value"]) for t in found])} if found else {}
 
-    def read(
-        self, rel: str, start: int, end: int | None, version: str | None,
-    ) -> tuple[bytes, dict[str, str]]:
+    def _get(self, rel: str, start: int, end: int | None, version: str | None,
+             ) -> tuple[Any, dict[str, str]]:
         kw: dict[str, Any] = {"Bucket": self.bucket, "Key": self.key(rel), **self.read_kw,
                               **self.sse_c}
         if version:
@@ -341,13 +359,37 @@ class S3:
         if start or end is not None:
             kw["Range"] = f"bytes={start}-{'' if end is None else end - 1}"
         resp = self.client.get_object(**kw)
-        data = resp["Body"].read()
-        if end is not None and len(data) != end - start:
-            raise SourceChanged(f"{rel}: expected {end - start} bytes, got {len(data)}")
         # Not only if it says that there are tags: without the permission it says nothing. The
         # attributes of a file read in parts come from head().
         tags = self._tags(rel) if self.tags and end is None else {}
-        return data, _attrs_from(resp) | tags
+        return resp["Body"], _attrs_from(resp) | tags
+
+    def read(
+        self, rel: str, start: int, end: int | None, version: str | None,
+    ) -> tuple[bytes, dict[str, str]]:
+        body, attrs = self._get(rel, start, end, version)
+        data = body.read()
+        if end is not None and len(data) != end - start:
+            raise SourceChanged(f"{rel}: expected {end - start} bytes, got {len(data)}")
+        return data, attrs
+
+    def read_chunks(
+        self, rel: str, start: int, end: int | None, version: str | None,
+    ) -> tuple[Iterator[bytes], dict[str, str]]:
+        body, attrs = self._get(rel, start, end, version)
+        return _pieces(body), attrs
+
+    def _piped(self, body: Body, crc: int | None) -> dict[str, str] | None:
+        """What to send with a body as it is read, for the store to check: the CRC32C if it is
+        known, or where one is kept, to have botocore work it out as it sends and send it after
+        the bytes. None where the body must be sent whole: over plain HTTP, and where that
+        CRC32C is wanted but botocore can work one out only with awscrt (botocore[crt])."""
+        if not self.streams:
+            return None
+        if crc is not None or body.crc is None or not self.caps.native_crc:
+            return {"ChecksumCRC32C": b64crc(crc)} if (
+                crc is not None and self.caps.native_crc) else {}
+        return {"ChecksumAlgorithm": "CRC32C"} if HAS_CRT else None
 
     def _exists_error(self, exc: ClientError, rel: str, no_clobber: bool) -> BaseException:
         """A 412 on a no-clobber write means the destination exists, not that the source moved."""
@@ -379,6 +421,23 @@ class S3:
         except ClientError as exc:
             raise self._exists_error(exc, rel, no_clobber) from exc
 
+    def write_from(
+        self, rel: str, body: Body, attrs: Attrs, meta: FileMeta, no_clobber: bool,
+        crc: int | None,
+    ) -> None:
+        sums = self._piped(body, crc)
+        if sums is None:
+            data = body.read()
+            self.write(rel, data, attrs, meta, no_clobber, body.crc if crc is None else crc)
+            return
+        kw = {"Bucket": self.bucket, "Key": self.key(rel), "Body": body,
+              "ContentLength": len(body), **_headers(attrs), **self.write_kw,
+              **self._absent(rel, no_clobber), **sums}
+        try:
+            self.client.put_object(**kw)
+        except ClientError as exc:
+            raise self._exists_error(exc, rel, no_clobber) from exc
+
     def open_write(self, rel: str, attrs: Attrs, meta: FileMeta) -> Writer:
         raise NotImplementedError("S3 uses multipart uploads for large files")
 
@@ -393,6 +452,19 @@ class S3:
         if crc and self.caps.native_crc:
             kw.update(ChecksumAlgorithm="CRC32C", ChecksumType="FULL_OBJECT")
         return self.client.create_multipart_upload(**kw)["UploadId"]
+
+    def part_from(
+        self, rel: str, upload_id: str, number: int, offset: int, body: Body, crc: int | None,
+    ) -> str:
+        sums = self._piped(body, crc)
+        if sums is None:
+            data = body.read()
+            return self.mpu_part(rel, upload_id, number, offset, data,
+                                 body.crc if crc is None else crc)
+        kw = {"Bucket": self.bucket, "Key": self.key(rel), "UploadId": upload_id,
+              "PartNumber": number, "Body": body, "ContentLength": len(body), **self.read_kw,
+              **self.sse_c, **sums}
+        return self.client.upload_part(**kw)["ETag"]
 
     def mpu_part(
         self, rel: str, upload_id: str, number: int, offset: int, data: bytes, crc: int | None,

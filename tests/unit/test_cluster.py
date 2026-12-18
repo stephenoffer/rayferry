@@ -53,6 +53,14 @@ def test_a_unit_is_sized_to_an_eighth_of_the_node_it_runs_on() -> None:
     assert node.unit_cap(("rx", "tx")) == 0.9 * 1.6e9 / cluster.UNIT_SHARE
 
 
+def test_a_small_nodes_units_are_sized_so_its_slots_can_fill_it() -> None:
+    """One unit a CPU: eight units of an eighth each, threads rounded down, filled an 8-CPU
+    node's slots and half its card."""
+    node = cluster.new_node(cluster.NodeInfo("n", 8, 1e11, ""), None,
+                            cluster.Preflight(ok=True, nic_bps=1.6e9, mem_limit=10**11))
+    assert node.unit_cap(("rx", "tx")) == 0.9 * 1.6e9 / 4
+
+
 def test_a_node_runs_at_most_one_unit_per_cpu() -> None:
     """Copies inside a store claim 1/64 of a CPU: by CPU alone a 32-CPU node would start
     thousands of worker processes."""

@@ -6,7 +6,8 @@ are replaced by a fluid model of the hardware, so that a test can watch a whole 
 
 Each of a unit's threads does one request at a time, as a worker's do: a first-byte latency, then
 its bytes at the slowest of its connection's speed and an equal share of each thing they pass
-through (the node's network card or disk, the store's bandwidth, its worker process). A store
+through (the node's network card or disk, the store's bandwidth, its worker process). A read piped
+into its write is one request through both sides, which starts after the read's first byte. A store
 answers SlowDown, at random, to the share of requests over its limit, and the op starts again after
 a backoff, as S3 and the worker do. Probes count the bytes through each node, as the kernel does.
 
@@ -36,7 +37,7 @@ from rayferry.dispatch import Dispatcher
 from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome, Spec, Stats, Unit, UnitResult
 from rayferry.meta import type_key as type_of
 from rayferry.model import PRIORS, Model, endpoint_kind
-from rayferry.pack import STREAM_CHUNK, Route
+from rayferry.pack import STREAM_CHUNK, Route, pipes
 from rayferry.probe import Counters, Preflight
 from rayferry.scan import ScanConfig
 from rayferry.state import State
@@ -80,18 +81,20 @@ def nvme() -> Store:
 @dataclass(frozen=True, slots=True)
 class Req:
     ep: str
-    side: str  # r, w, c or m: as the worker times it
+    side: str  # r, w, c or m: as the worker times it; p: a read piped into its write
     cls: str  # r or w: the store limit it counts against
     tkey: str
     size: int
     keys: int = 1  # requests it is to the store: a batch delete is one per key
 
 
-def requests(op: Op, src: str, dst: str) -> list[Req]:
+def requests(op: Op, src: str, dst: str, piped: bool = False) -> list[Req]:
     """The requests a worker makes for an op, in order."""
     f, k = op.file, op.kind
     tkey = f.type_key if f else ""
     size = op.end - op.start if k in (OpKind.PART, OpKind.COPY_PART) else (f.size if f else 0)
+    if pipes(op, size, piped):
+        return [Req(src, "p", "r", tkey, size)]  # and one to the destination: see World
     if k in (OpKind.FILE, OpKind.PART):
         return [Req(src, "r", "r", tkey, size), Req(dst, "w", "w", tkey, size)]
     if k is OpKind.STREAM:
@@ -122,12 +125,13 @@ NEXT, TOKEN, WAIT, LATENCY, BYTES, DONE = range(6)
 
 
 class Thread:
-    __slots__ = ("at", "attempt", "dims", "finished", "index", "left", "op", "reqs", "since",
-                 "speed", "state", "weight")
+    __slots__ = ("at", "attempt", "dims", "finished", "first", "index", "left", "op", "reqs",
+                 "since", "speed", "state", "weight")
 
     def __init__(self) -> None:
         self.state, self.left, self.at, self.attempt = NEXT, 0.0, 0, 0
         self.index, self.since, self.finished, self.speed, self.weight = -1, 0.0, 0.0, 0.0, 1.0
+        self.first = 0.0  # of a piped request: the read's first-byte latency
         self.op: Op | None = None
         self.reqs: list[Req] = []
         self.dims: list[tuple[str, ...]] = []
@@ -183,8 +187,10 @@ class Overtime(Exception):
 
 class World:
     def __init__(self, machines: dict[str, Machine], stores: dict[str, Store], src: str,
-                 dst: str, dt: float = 0.02, seed: int = 1, limit: float = 900.0) -> None:
+                 dst: str, dt: float = 0.02, seed: int = 1, limit: float = 900.0,
+                 piped: bool = False) -> None:
         self.machines, self.stores, self.src, self.dst = machines, stores, src, dst
+        self.piped = piped  # reads go to their writes as they arrive, as the route says
         self.t, self.dt, self.deadline = START, dt, START + limit
         self.rng = random.Random(seed)
         self.units: list[Running] = []
@@ -287,6 +293,13 @@ class World:
     def _dims(self, req: Req, r: Running) -> tuple[list[tuple[str, ...]], float]:
         store, node = self.stores[req.ep], r.unit.node
         spread = self.rng.uniform(0.7, 1.3)  # connections differ in speed
+        if req.side == "p":  # through the read's side and the write's, at the slower's speed
+            dst = self.stores[self.dst]
+            dims = [("proc", node, str(r.unit.uid)), ("disk_r" if store.local else "rx", node),
+                    ("disk_w" if dst.local else "tx", node)]
+            dims += [("out", req.ep)] if math.isfinite(store.bandwidth) else []
+            dims += [("in", self.dst)] if math.isfinite(dst.bandwidth) else []
+            return dims, min(store.stream, dst.stream) * spread
         if req.side == "c":
             return ([("copy", req.ep)] if math.isfinite(store.copy_bandwidth) else []), (
                 store.copy_stream * spread)
@@ -310,13 +323,22 @@ class World:
     def _issue(self, th: Thread, r: Running, now: float) -> None:
         """Send the thread's next request; a throttled one starts the op again later."""
         req = th.reqs[th.at]
-        store, key = self.stores[req.ep], (req.ep, req.cls)
-        self.issued[key] = self.issued.get(key, 0.0) + req.keys
-        r.requests[(req.ep, req.side)] = r.requests.get((req.ep, req.side), 0) + 1
-        limit = store.reads if req.cls == "r" else store.writes
-        load = self.load.get(key, 0.0)
-        latency = self._latency(req, load, limit)
-        if load > limit and self.rng.random() > limit / load:
+        sent = [req] if req.side != "p" else [Req(req.ep, "r", "r", req.tkey, req.size),
+                                              Req(self.dst, "w", "w", req.tkey, req.size)]
+        latency, throttled = 0.0, False
+        for one in sent:  # a piped read's write starts after its first byte
+            store, key = self.stores[one.ep], (one.ep, one.cls)
+            self.issued[key] = self.issued.get(key, 0.0) + one.keys
+            r.requests[(one.ep, one.side)] = r.requests.get((one.ep, one.side), 0) + 1
+            limit = store.reads if one.cls == "r" else store.writes
+            load = self.load.get(key, 0.0)
+            latency += self._latency(one, load, limit)
+            th.first = latency if one.side == "r" else th.first
+            throttled |= load > limit and self.rng.random() > limit / load
+            if throttled:
+                req = one
+                break
+        if throttled:
             self.throttles += 1
             r.throttled[(req.ep, req.side)] = now
             if th.attempt + 1 >= ATTEMPTS:
@@ -331,15 +353,20 @@ class World:
 
     def _complete(self, th: Thread, r: Running, now: float) -> None:
         req = th.reqs[th.at]
-        p = PRIORS[endpoint_kind(req.ep)][req.side]
-        cpu = p.c0 + p.c1 * req.size  # what the worker spends is what the prior says it does
-        r.stats.setdefault((req.ep, req.side, req.tkey), Stats()).add(req.size, now - th.since,
-                                                                      cpu)
-        self.counted[r.unit.node]["cpu"] += cpu
-        if req.side == "r":
-            r.read += req.size
-        elif req.side == "w":
-            r.written += req.size
+        # As the worker times them: a piped read until its last byte, and its write from the
+        # read's first byte on.
+        timed = [(req, now - th.since)] if req.side != "p" else [
+            (Req(req.ep, "r", "r", req.tkey, req.size), now - th.since),
+            (Req(self.dst, "w", "w", req.tkey, req.size), now - th.since - th.first)]
+        for one, seconds in timed:
+            p = PRIORS[endpoint_kind(one.ep)][one.side]
+            cpu = p.c0 + p.c1 * one.size  # what the worker spends is what the prior says it does
+            r.stats.setdefault((one.ep, one.side, one.tkey), Stats()).add(one.size, seconds, cpu)
+            self.counted[r.unit.node]["cpu"] += cpu
+            if one.side == "r":
+                r.read += one.size
+            elif one.side == "w":
+                r.written += one.size
         th.at += 1
         if th.at < len(th.reqs):
             self._issue(th, r, now)
@@ -359,7 +386,7 @@ class World:
                     th.state, th.finished = DONE, now
                     return
                 th.index, th.op, th.attempt = r.next, r.unit.ops[r.next], 0
-                th.reqs = requests(th.op, self.src, self.dst)
+                th.reqs = requests(th.op, self.src, self.dst, self.piped)
                 r.next += 1
                 th.state = TOKEN
             elif s == TOKEN:
@@ -531,11 +558,15 @@ def simulated(world: World) -> Iterator[FakeRay]:
         yield fake
 
 
-def run(sc: Scenario, state_dir: str, dt: float = 0.02) -> Record:
-    world = World(sc.machines, sc.stores, sc.src, sc.dst, dt=dt, limit=sc.limit)
+def run(sc: Scenario, state_dir: str, dt: float = 0.02, piped: bool = True) -> Record:
+    """piped: whether the worker hands reads to writes as they arrive, as it does between
+    stores that can (S3 over HTTPS, with awscrt where it is to send a CRC32C, and disks)."""
     src, dst = backend(sc.src, sc.stores[sc.src]), backend(sc.dst, sc.stores[sc.dst])
     local = sc.stores[sc.dst].local
-    route = Route(sc.src, sc.dst, src.network, dst.network, sc.copy, False, False, dst.caps)
+    route = Route(sc.src, sc.dst, src.network, dst.network, sc.copy, False, False, dst.caps,
+                  piped and not sc.copy)
+    world = World(sc.machines, sc.stores, sc.src, sc.dst, dt=dt, limit=sc.limit,
+                  piped=route.piped)
     cfg = ScanConfig(overwrite="if-different", run_start=0.0, dst_dirs=local)
     handler = _Cuts(world)
     log = logging.getLogger("rayferry")

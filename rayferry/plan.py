@@ -391,4 +391,5 @@ def make_route(src: Backend, dst: Backend, move: bool, server_side: str) -> Rout
     if copy and server_side == "auto":
         copy = not getattr(dst, "streams_faster_from", lambda _: False)(src)
     return Route(src.endpoint, dst.endpoint, src.network, dst.network, copy,
-                 copy and d_root is not None, rename, dst.caps)
+                 copy and d_root is not None, rename, dst.caps,
+                 src.caps.pipe_from and dst.caps.pipe_to and not (copy or rename))

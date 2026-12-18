@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -11,6 +12,7 @@ from rayferry.pack import (
     LIMITS,
     MAX_PART,
     MIN_PART,
+    PIPED_FROM,
     RANGE,
     Candidate,
     Large,
@@ -19,9 +21,13 @@ from rayferry.pack import (
     files_candidate,
     ladder,
     mem_round,
+    num_cpus,
+    op_cost,
     queue_of,
+    short_of,
     take_files,
 )
+from rayferry.pipe import HELD
 
 S3 = Caps(multipart=True, min_part=5 * MiB, max_part=5 * GiB, max_parts=10_000,
           max_object=5 * TiB, seekable=True, conditional=True, native_crc=True,
@@ -129,3 +135,34 @@ def test_copies_inside_a_store_run_whole_waves_on_many_threads() -> None:
     cand = files_candidate(queues, 3, route, Model(), 5.0, 1 << 30, 5e8)
     assert cand.threads == 128
     assert cand.n % 128 == 0
+
+
+def test_a_piped_file_takes_as_long_as_its_slower_side_and_holds_little() -> None:
+    """Its write starts with the read's first bytes, and then each waits for the slower."""
+    model, size = Model(), 200 * MiB
+    plain = Route("s3://a", "file:///d", True, False, False, False, False, POSIX)
+    piped = replace(plain, piped=True)
+    f = FileMeta("f", size, version="v")
+    big = Op(OpKind.FILE, f)
+    tr, cr = model.predict("s3://a", "r", f.type_key, size)
+    tw, cw = model.predict("file:///d", "w", f.type_key, size)
+    first, _ = model.predict("s3://a", "r", f.type_key, 0)
+    assert op_cost(big, plain, model)[:4] == (tr + tw, cr + cw, size, size)
+    assert op_cost(big, piped, model)[:4] == (max(tr, first + tw), cr + cw, size, HELD)
+    # A small file comes in a read or two; a size without a version is only a guess.
+    for op in (Op(OpKind.FILE, FileMeta("f", PIPED_FROM - 1, version="v")),
+               Op(OpKind.FILE, FileMeta("f", size))):
+        assert op_cost(op, piped, model) == op_cost(op, plain, model)
+    part = Op(OpKind.PART, FileMeta("f", 2 * size), start=size, end=2 * size)
+    assert op_cost(part, piped, model)[0] < op_cost(part, plain, model)[0]
+
+
+def test_a_unit_reserves_the_cpus_it_uses_not_its_share_of_the_network() -> None:
+    """An eighth of a 32-CPU node's card, at a tenth of a core, reserved 4 CPUs: eight such
+    units held every CPU of a node while its card was at 80%."""
+    caps = {"rx": 1.6e9, "disk_w": 1.2e9, "cpu": 28.8}
+    cand = Candidate(queue=3, n=10, threads=2, seconds=5.0, memory=0,
+                     demand={"rx": 0.2e9, "disk_w": 0.2e9, "cpu": 0.1})
+    assert num_cpus(cand, 32, caps) == ladder(32 * 0.1 / 28.8, 32) < 0.2
+    assert short_of(cand, caps, {}) == set()  # a node running nothing takes any unit
+    assert short_of(cand, caps, {"rx": 1.0, "disk_w": 1.1e9, "cpu": 1.0}) == {"disk_w"}
