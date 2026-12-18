@@ -81,6 +81,10 @@ RELEASES = {
                 "79648a0a67145bf42ca4e8336578c13a5bbc9a0bd34df340b3b93dac1e975247"),
     "node": ("https://nodejs.org/dist/v26.15.0/node-v26.15.0-linux-x64.tar.gz",
              "a531f5c08156828506cb0db029ef0ed4c4411482a2961763bcb1408ff2dbc0c0"),
+    # Google publishes a checksum only for its latest archive, which was 595.0.0.
+    "gcloud": ("https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/"
+               "google-cloud-cli-595.0.0-linux-x86_64.tar.gz",
+               "f753f7f907002d1af745f53751e016b96f240e756bb27d939274e018d58d0b2d"),
 }
 AWSCLI = "awscli[crt]==1.46.3"
 RCLONE = ("--transfers", "64", "--checkers", "64")
@@ -152,6 +156,15 @@ def s3p_path() -> str:
         subprocess.run([f"{TOOLS}/node/bin/npm", "install", "--prefix", home, "--ignore-scripts",
                         "--no-audit", "--no-fund", *S3P], check=True, timeout=600, env=_s3p_env())
     return f"{home}/node_modules/.bin/s3p"
+
+
+def gcloud_path() -> str:
+    """The Google Cloud CLI, whole: its gcloud is a script that runs the rest of the SDK."""
+    if not os.path.exists(f"{TOOLS}/google-cloud-sdk/bin/gcloud"):
+        os.makedirs(TOOLS, exist_ok=True)
+        with tarfile.open(fileobj=io.BytesIO(_fetch("gcloud"))) as tar:
+            tar.extractall(TOOLS, filter="data")
+    return f"{TOOLS}/google-cloud-sdk/bin/gcloud"
 
 
 def _s3p_env() -> dict[str, str]:
@@ -230,21 +243,33 @@ def run_awscli_tuned(src: str, dst: str) -> dict[str, Any]:
 
 
 def _rclone_target(uri: str) -> str:
-    return ":s3:" + uri.removeprefix("s3://") if uri.startswith("s3://") else uri
+    for scheme, remote in (("s3://", ":s3:"), ("gs://", ":gcs:")):
+        if uri.startswith(scheme):
+            return remote + uri.removeprefix(scheme)
+    return uri
 
 
 def run_rclone(src: str, dst: str, *flags: str) -> dict[str, Any]:
     env = {**os.environ, "RCLONE_S3_PROVIDER": "AWS", "RCLONE_S3_ENV_AUTH": "true",
-           "RCLONE_S3_REGION": os.environ.get("AWS_REGION", "us-east-1")}
+           "RCLONE_S3_REGION": os.environ.get("AWS_REGION", "us-east-1"),
+           # The machine's own credentials, and buckets that have no per-object ACLs.
+           "RCLONE_GCS_ENV_AUTH": "true", "RCLONE_GCS_BUCKET_POLICY_ONLY": "true"}
     return {"exit": _run([tool("rclone"), "copy", _rclone_target(src), _rclone_target(dst), *flags],
                          env=env)}
 
 
 def run_s3sync(src: str, dst: str) -> dict[str, Any]:
-    inside = ["--server-side-copy"] if dst.startswith("s3://") else []
+    inside = ["--server-side-copy"] if src.startswith("s3://") and dst.startswith("s3://") else []
     return {"exit": _run([tool("s3sync"), *inside, "--worker-size", "256",
                           "--max-parallel-uploads", "32", src.rstrip("/") + "/",
                           dst.rstrip("/") + "/"])}
+
+
+def run_gcloud(src: str, dst: str) -> dict[str, Any]:
+    """gcloud storage at its defaults, which pick processes and threads from the machine."""
+    env = {**os.environ, "CLOUDSDK_CORE_DISABLE_PROMPTS": "1"}
+    return {"exit": _run([gcloud_path(), "storage", "cp", "--recursive", "--verbosity=error",
+                          src.rstrip("/") + "/*", dst.rstrip("/") + "/"], env=env)}
 
 
 def run_s3p(src: str, dst: str) -> dict[str, Any]:
@@ -410,7 +435,7 @@ RUNNERS: dict[str, Callable[[str, str], dict[str, Any]]] = {
     "rclone": on_worker(lambda src, dst: run_rclone(src, dst, *RCLONE)),
     "rclone-default": on_worker(run_rclone),
     "rclone-stream": on_worker(lambda src, dst: run_rclone(src, dst, *RCLONE, "--disable", "copy")),
-    "s3sync": on_worker(run_s3sync), "s3p": on_worker(run_s3p),
+    "s3sync": on_worker(run_s3sync), "s3p": on_worker(run_s3p), "gcloud": on_worker(run_gcloud),
     "juicefs": on_worker(run_juicefs), "juicefs-nodes": run_juicefs_nodes,
     "juicefs-nodes-32": lambda src, dst: run_juicefs_nodes(
         src, dst, ("--threads", "32", *JUICEFS[2:])),
@@ -421,7 +446,7 @@ RUNNERS: dict[str, Callable[[str, str], dict[str, Any]]] = {
 }
 _programs = {name: (lambda name=name: tool(name)) for name in RELEASES}
 NEEDS: dict[str, Callable[[], str]] = {
-    "awscli": aws_path, "awscli-tuned": aws_path, "s3p": s3p_path,
+    "awscli": aws_path, "awscli-tuned": aws_path, "s3p": s3p_path, "gcloud": gcloud_path,
     **{m: _programs[m.split("-")[0]] for m in (
         "s5cmd", "s5cmd-nodes", "rclone", "rclone-default", "rclone-stream", "s3sync",
         "juicefs", "juicefs-nodes", "juicefs-nodes-32", "juicefs-nodes-default")},
