@@ -229,7 +229,8 @@ Rayferry's driver beside it. Every tool was told both regions. Three runs each.
 | s5cmd 2.3.0 | 256 workers, its default | 813 (813-824) | 1 file | 5.9x faster |
 | AWS CLI 1.46.3 | its defaults | stopped at 30 min | about 35,000 files | |
 
-Between regions, S3 makes its own copies more slowly than one machine can stream them.
+Here JuiceFS, which streams every byte through the machine, was faster than every tool that had S3
+make the copy.
 
 ## From a local disk to S3
 
@@ -306,10 +307,10 @@ The sets were 11,651 Parquet files of ImageNet (1.1 TB); 640 JSON Lines files of
 TB); and 1,052,042 files we generated, from under 64 KB to 50 GB (1.2 TB).
 
 We timed each command from start to exit, with the tools already installed, and counted the copied
-files after the clock stopped. A tool that was still running after 30 minutes on the 11 TB, or an
-hour on the other sets, was stopped, and the table says how much it had copied. Rayferry ran with
-its defaults. We gave the other tools more requests at once where their guides suggest it, and
-[`benchmarks/baselines.py`](../benchmarks/baselines.py) has every setting.
+files after the clock stopped. A tool that was still running after 30 minutes on the 11 TB and
+between regions, or an hour on the other sets, was stopped, and the table says how much it had
+copied. Rayferry ran with its defaults. We gave the other tools more requests at once where their
+guides suggest it, and [`benchmarks/baselines.py`](../benchmarks/baselines.py) has every setting.
 
 Rayferry was timed on 17 December 2026, at commit `9116e57`. The races between clouds, from a local
 disk, of small copies, of syncs, inside Google Cloud Storage with Google Cloud making the copy, and
