@@ -67,7 +67,7 @@ def draw(title: str, subtitle: str, table: str, theme: str) -> str:
                 f'fill="{quiet}">{escape(note)}</text>',
                 bar(LEFT, y + 3, width, f"url(#part{fill[1:]})" if partial else fill),
                 f'<text x="{LEFT + width + 8:.1f}" y="{y + 17}" font-size="14" fill="{ink}" '
-                f'font-weight="{600 if mine else 400}">{seconds:,.0f} s</text>']
+                f'font-weight="{600 if mine else 400}">{seconds:,g} s</text>']
     out += [f'<path stroke="{line}" d="M{LEFT - .5} {TOP - 4}V{height - 8}"/>', "</svg>"]
     return "\n".join(out) + "\n"
 

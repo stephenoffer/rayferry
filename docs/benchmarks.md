@@ -1,141 +1,195 @@
 # Benchmarks
 
-Rayferry copies 1.1 TB between S3 buckets in 18 seconds on eight machines, and needs no settings to
-do it. Other cluster tools on the same machines took 102 seconds or more, unless we split up the
-files for them or wrote the copying code ourselves.
+Rayferry copied 11 TB from one S3 bucket to another in 51 seconds on eight machines. On one machine
+it copied the same 11 TB in 77 seconds, where the fastest other tool we tried, s3p, took 468.
 
-In the tables, a time is the median of several runs, with the range after it. Every tool had the
-same machines, and we compared every copy with its source, so a tool that left files behind shows
-it. [How we measured](#how-we-measured) has the versions and settings.
+Each time is the median of several runs, with the range after it. Within each set of files the tools
+took turns on the same machines, and we compared every copy with its source afterward, so a tool
+that left files behind shows it. The slowest tools ran once each, in a later job on the same kind
+of machine, and were stopped if they hadn't finished in 30 or 60 minutes. All of Rayferry's times are for commit `9116e57`. [How we
+measured](#how-we-measured) has the versions, settings and machines.
 
-## 1.1 TB between two S3 buckets
+## One machine
 
-<!-- chart even: 1.1 TB between S3 buckets in 18 seconds | 11,651 Parquet files. Every tool on the same eight machines. Shorter is better. -->
+The tools took turns on one m6i.8xlarge, copying from one S3 bucket to another in the same region.
+Every tool here has S3 make the copy, as Rayferry does, so no data crosses the machine's network.
+They differ in how many copies they keep going at once, and in how they handle a file too large for
+one request.
+
+### 1.1 TB of Parquet files
+
+<!-- chart one: 1.1 TB between S3 buckets in 22.5 seconds on one machine | 11,651 Parquet files. Each tool on one m6i.8xlarge. Shorter is better. -->
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-even-dark.svg">
-  <img src="../assets/bench-even-light.svg" width="800" alt="Seconds to copy 1.1 TB on eight machines. Rayferry 18, s5cmd split by hand 18, our own Ray Data pipeline 53, JuiceFS 102, Rayferry streaming 117, Ray Data tuned 126, Ray Data defaults 145.">
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-one-dark.svg">
+  <img src="../assets/bench-one-light.svg" width="800" alt="Seconds to copy 1.1 TB between S3 buckets on one machine. Rayferry 22.5, s3p 58, s5cmd 110, rclone 442, s3sync 1,055.">
 </picture>
 
 | Tool | How | Seconds | Rayferry is |
 |---|---|---|---|
-| **Rayferry** | copies inside S3, its default | 18 (17-21) | |
-| s5cmd 2.3.0 | inside S3, files split up by hand | 18 (15-18) | the same |
-| Ray Data, our own pipeline | inside S3, calls S3's copy | 53 (52-54) | 3x faster |
-| JuiceFS 1.4.2 sync | cluster mode, streams | 102 (100-106) | 5.7x faster |
-| **Rayferry, told to stream** | every byte through the machines | 117 (115-118) | |
-| Ray Data, tuned for I/O | streams | 126 (123-129) | 7x faster |
-| Ray Data, defaults | streams | 145 (144-147) | 8x faster |
+| **Rayferry** | its defaults | 22.5 (18-36) | |
+| s3p 3.7.2 | 500 copies at once, its default | 58 (54-60) | 2.6x faster |
+| s5cmd 2.3.0 | 256 workers, its default | 110 (100-119) | 4.9x faster |
+| rclone 1.76.1 | 64 transfers; its default is 4 | 442 (431-463) | 20x faster |
+| s3sync 1.65.0 | 256 workers; its default is 16 | 1,055 | 47x faster |
+| AWS CLI 1.46.3 | its defaults | stopped at 60 min, 11,118 of 11,651 files copied | |
+| rclone 1.76.1 | 4 transfers, its default | stopped at 60 min, 6,318 of 11,651 files copied | |
 
-Rayferry sees that both ends are in S3 and has S3 do the copying, so no data crosses the machines'
-network. JuiceFS and Ray Data's own reader always pull every byte through.
+Rayferry ran eight times here, five times alongside s3p and s5cmd and three alongside rclone. The
+others ran five times each and rclone three, except the last three rows, which ran once.
 
-s5cmd ties, once someone has listed the files, shared them out by size and started it on each
-machine. Our test script did that part.
+### 11 TB in files of 17.2 GB
 
-When a copy has to stream, as between two clouds, JuiceFS is about 13% faster than Rayferry. It
-keeps the network full from start to finish; Rayferry starts and ends more slowly.
+<!-- chart big: 11 TB between S3 buckets in 77 seconds on one machine | 640 JSON Lines files of 17.2 GB. Each tool on one m6i.8xlarge. Shorter is better. -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-big-dark.svg">
+  <img src="../assets/bench-big-light.svg" width="800" alt="Seconds to copy 11 TB between S3 buckets on one machine. Rayferry 77, s3p 468, rclone 1,201.">
+</picture>
 
-## 1.2 TB of mixed files, S3 to S3
+| Tool | How | Seconds | Rayferry is |
+|---|---|---|---|
+| **Rayferry** | its defaults | 77 (73-126) | |
+| s3p 3.7.2 | 500 copies at once, its default | 468 (453-495) | 6.1x faster |
+| rclone 1.76.1 | 64 transfers; its default is 4 | 1,201 | 16x faster |
+| rclone 1.76.1 | 4 transfers, its default | stopped at 30 min, 62 of 640 files copied | |
+| AWS CLI 1.46.3 | its defaults | stopped at 30 min, 35 of 640 files copied | |
+| s3sync 1.65.0 | 256 workers; its default is 16 | stopped at 30 min, 0 of 640 files copied | |
+| s5cmd 2.3.0 | 256 workers, its default | can't | |
 
-<!-- chart mixed: A million small files and 37 huge ones, none left behind | 1,052,042 files, 1.2 TB. The same eight machines. Striped: the copy was not complete. -->
+Rayferry and s3p ran three times each, and the rest once. When s3sync was stopped it was partway
+through 256 of the files and hadn't finished any. S3 copies at most 5 GB in one request, so a larger file has
+to be copied in parts. s5cmd doesn't do that inside S3: in an earlier run, on 16 December 2026, it
+copied none of these files.
+
+### A million files of mixed sizes
+
+<!-- chart mixed: A million files between S3 buckets in 268 seconds on one machine | 1,052,042 files from under 64 KB to 50 GB, 1.2 TB in all. Each tool on one m6i.8xlarge. Shorter is better. -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-mixed-dark.svg">
-  <img src="../assets/bench-mixed-light.svg" width="800" alt="Seconds to copy 1.2 TB of mixed files on eight machines. Rayferry streaming 304, Rayferry by default 425, both complete. s5cmd split by hand 565, missing 588 GB.">
+  <img src="../assets/bench-mixed-light.svg" width="800" alt="Seconds to copy a million files between S3 buckets on one machine. Rayferry 268, s5cmd 441 without 37 files of 588 GB, s3p 443, s3sync 872, rclone 2,109.">
 </picture>
 
 | Tool | How | Seconds | Missing | Rayferry is |
 |---|---|---|---|---|
-| **Rayferry, told to stream** | every byte through the machines | 304 (294-314) | none | |
-| **Rayferry** | copies inside S3, its default | 425 (425-425) | none | |
-| s5cmd 2.3.0 | inside S3, files split up by hand | 565 (495-635) | 588 GB | 1.3x faster |
+| **Rayferry** | its defaults | 268 (221-315) | none | |
+| s3p 3.7.2 | 500 copies at once, its default | 443 (441-445) | none | 1.7x faster |
+| s5cmd 2.3.0 | 256 workers, its default | 441 (436-446) | 37 files, 588 GB | |
+| s3sync 1.65.0 | 256 workers; its default is 16 | 872 | none | 3.3x faster |
+| rclone 1.76.1 | 64 transfers; its default is 4 | 2,109 | none | 7.9x faster |
+| AWS CLI 1.46.3 | its defaults | stopped at 60 min, 34,930 of 1,052,042 files copied | | |
+| rclone 1.76.1 | 4 transfers, its default | stopped at 60 min, 19,050 of 1,052,042 files copied | | |
 
-A million of these files are under 64 KB, and 37 are over 5 GB, up to 50 GB. Each kind is hard for a
-different reason, and Rayferry needs no settings for either.
+Rayferry, s3p and s5cmd ran twice each, so each of their times is the average of two, and the rest
+ran once. s5cmd failed on the 37 files over 5 GB, which hold 588 of the 1,215 GB. For about nine of
+the AWS CLI's 60 minutes, a test of copying to a local disk ran on another machine, reading from
+another folder of the same bucket.
 
-s5cmd asks S3 for one copy per file, and S3 refuses that above 5 GB. Those 37 files hold 588 of the
-1,215 GB, so it did about half the work. Against Rayferry told to stream, it took 1.9 times as long.
+## Eight machines
 
-JuiceFS is not in the chart yet. With 256 threads a machine, the setting we used above, it asked S3
-for more requests than S3 allows and left 188,023 files behind in one run and 393,195 in the other.
-It reported the failure both times. We are testing gentler settings.
-
-No tool can finish this set much under five minutes. S3 documents 3,500 writes a second for one key
-prefix, which makes a million files take 286 seconds.
-
-These are two runs each, taken in turn on one cluster. In earlier runs on clusters of its own,
-Rayferry took 362 to 416 seconds streaming and 430 to 439 by default.
-
-## 50 GB from S3 to one machine
-
-47,342 files of the same mix, copied to the local disk of one m6id.8xlarge. Three runs each.
-
-| Tool | Seconds | Rayferry is |
+| Copy | Rayferry | Runs |
 |---|---|---|
-| JuiceFS 1.4.2 sync, 256 threads | 36 (36-38) | 1.8x slower |
-| **Rayferry** | 63 (61-66) | |
-| s5cmd 2.3.0 | 72 (70-75) | 1.1x faster |
-| s3sync 1.65.0, 256 workers | 72 (71-73) | 1.1x faster |
-| rclone 1.76.1, 64 transfers | 88 (80-93) | 1.4x faster |
-| AWS CLI 1.46.3, tuned | 237 (223-250) | 3.8x faster |
-| AWS CLI 1.46.3, defaults | 303 (298-312) | 4.8x faster |
-| Ray Data, tuned for I/O | 354 (339-356) | 5.6x faster |
-| Ray Data, defaults | 740 (702-764) | 12x faster |
+| 11 TB, 640 files of 17.2 GB | 51 s (44-56) | 5 |
+| 1.1 TB, 11,651 Parquet files | 17 s (15-21) | 5 |
+| 1.2 TB, 1,052,042 files of mixed sizes | 272 s (234-311) | 2 |
 
-JuiceFS wins on one machine. Part of the gap is that it exits before the data is on the disk: in the
-run we looked at, 33.5 of the 49 GB had been written by then, and at the disk's 1.22 GB/s the rest
-needs about 13 seconds more. Rayferry waits until every file is stored. That still leaves JuiceFS
-ahead, because Rayferry takes several seconds to start and does not keep the disk busy throughout.
+All three went from one S3 bucket to another in the same region, with S3 making the copy. 11 TB in
+51 seconds is 1.7 Tbit/s.
 
-Ray Data is slow here because of the large files. It reads each one in a single task over one
-connection, at 57 to 70 MB/s, and the largest is 17.9 GB. By default, files next to each other in
-the listing also share a task, which put the two largest and all 90 of the next size down into one.
+None of the standard tools we tried spreads one copy inside S3 across several machines. In an
+earlier run, on 16 December 2026 with commit `112e36b`, we split the 1.1 TB by size ourselves and
+ran s5cmd on each of the eight machines: that took 18 seconds (15-18), the same as Rayferry then.
+
+The mixed set has a million files under 64 KB and 37 over 5 GB, up to 50 GB. The small ones make it
+a test of S3's request rate more than of the machines: 234 seconds is about 4,500 copies a second,
+and one machine took about as long as eight, 268 seconds against 272.
+
+## When the data passes through the machines
+
+<!-- chart streamed: When every byte passes through the machines, JuiceFS is faster | 1.1 TB, 11,651 Parquet files, on eight machines. Shorter is better. -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-streamed-dark.svg">
+  <img src="../assets/bench-streamed-light.svg" width="800" alt="Seconds to copy 1.1 TB on eight machines with every byte passing through them. JuiceFS 109, Rayferry 120.">
+</picture>
+
+| Tool | How | Seconds | Rayferry is |
+|---|---|---|---|
+| JuiceFS 1.4.2 sync | cluster mode, 256 threads a machine | 109 (105-118) | 10% slower |
+| **Rayferry, told to stream** | every byte through the machines | 120 (118-124) | |
+
+This is what a copy between two clouds has to do. JuiceFS keeps the network full from start to
+finish, and Rayferry starts and ends more slowly. On the mixed set, streaming took Rayferry 297
+seconds (295-300), against 272 when S3 made the copy.
+
+## From S3 to a local disk
+
+<!-- chart disk: From S3 to a local disk, JuiceFS was fastest | 47,342 files, 50 GB in all, to the NVMe disk of one m6id.8xlarge. Shorter is better. -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-disk-dark.svg">
+  <img src="../assets/bench-disk-light.svg" width="800" alt="Seconds to copy 50 GB from S3 to a local disk on one machine. JuiceFS 40, s3sync 70, s5cmd 74, rclone 80, Rayferry 85, AWS CLI 292.">
+</picture>
+
+| Tool | How | Seconds | Rayferry is |
+|---|---|---|---|
+| JuiceFS 1.4.2 sync | 256 threads; its default is 10 | 40 (39-41) | 2.1x slower |
+| s3sync 1.65.0 | 256 workers; its default is 16 | 70 (70-72) | 1.2x slower |
+| s5cmd 2.3.0 | 256 workers, its default | 74 (72-77) | 15% slower |
+| rclone 1.76.1 | 64 transfers; its default is 4 | 80 (76-81) | 6% slower |
+| **Rayferry** | its defaults | 85 (71-97) | |
+| AWS CLI 1.46.3 | its defaults | 292 (274-295) | 3.4x faster |
+
+Here every byte comes down the network to the disk, and Rayferry came fifth of six. The files are
+a 50 GB sample of the mixed set, and each tool ran three times.
 
 ## What it costs
 
 | For 1.1 TB within one AWS region | You pay for | Price |
 |---|---|---|
-| **Rayferry** | eight m6i.8xlarge for 18 seconds | $0.06 |
-| AWS DataSync, basic mode | $0.0125 per GB | about $13 |
+| **Rayferry** | eight m6i.8xlarge and an m6i.2xlarge driver for 17 seconds | $0.06 |
+| **Rayferry** | one m6i.8xlarge and an m6i.2xlarge driver for 22.5 seconds | about $0.01 |
+| AWS DataSync, basic mode | $0.0125 per GB | about $14 |
 
-That is for a cluster you already have running. One started just for this copy also bills while it
-starts and stops: ten minutes of all eight machines is $2.05. S3 charges for requests either way,
-about $0.06 here. Prices are AWS's list prices for us-west-2 in December 2026, and we have not timed
-DataSync. S3 Batch Operations is cheap too, at $0.25 a job and $1 per million files; we have not
-timed it either.
+That is for machines you already have running. A cluster started just for this copy also bills while
+it starts and stops: ten minutes of the eight machines and the driver is $2.11. S3 charges for the
+requests too, a few cents here, whichever tool makes them. Prices are AWS's list prices for
+us-west-2 in December 2026. We have not timed DataSync, or S3 Batch Operations, which costs $0.25 a
+job and $1 per million files.
 
 ## When to use something else
 
-On one machine, use JuiceFS or s5cmd. Each is a single program to install, and JuiceFS was faster
-than Rayferry. If you have a cluster and must stream large files of similar size, JuiceFS is a
-little faster there too.
+When every byte has to pass through your machines, as between two clouds, JuiceFS was faster on
+eight machines. From S3 to a local disk on one machine, JuiceFS, s3sync, s5cmd and rclone were
+all faster.
 
-Rayferry is for when the copy is too big for one machine, the files are a mixture, or you would
-rather not work out settings.
+Rayferry is for copies inside a store, on one machine or many, for files over 5 GB, and for sets
+that mix a million small files with huge ones, without working out settings for each.
 
 ## How we measured
 
-The cluster was eight m6i.8xlarge on AWS in us-west-2, each with 32 CPUs, 128 GB of memory and a
-12.5 Gbit/s network. The m6id.8xlarge is the same machine with a local NVMe disk.
+The machines were m6i.8xlarge on AWS in us-west-2, each with 32 CPUs, 128 GB of memory and a 12.5
+Gbit/s network. Rayferry's driver, which plans the copy and runs no copying, was on a smaller
+m6i.2xlarge beside them. The other tools ran on the machines that copied, JuiceFS in its cluster
+mode on all eight. The copies to a local disk ran on one m6id.8xlarge, which is an m6i.8xlarge
+with a local NVMe disk, and Rayferry's driver shared that machine.
+
+The sets were 11,651 Parquet files of ImageNet (1.1 TB); 640 JSON Lines files of 17.2 GB each (11
+TB); and 1,052,042 files we generated, from under 64 KB to 50 GB (1.2 TB).
 
 We timed each command from start to exit, with the tools already installed, and counted the copied
-files after the clock stopped. The Ray Data times do include that count. Tools took turns on one
-cluster, except Ray Data, which ran in a separate job on the same machines. Rayferry's one-machine
-time is for its streaming mode, the only one that applies there.
-
-Rayferry's times are for commit `112e36b`, before a fix that makes `sync` safer and adds checks to
-every copy. We are timing the new version.
-
-Rayferry ran without any tuning. We raised the other tools' limits where that helped, and
+files after the clock stopped. A tool that was still running after 30 minutes on the 11 TB, or an
+hour on the other sets, was stopped, and the table says how much it had copied. Rayferry ran with
+its defaults. We gave the other tools more requests at once where their guides suggest it, and
 [`benchmarks/baselines.py`](../benchmarks/baselines.py) has every setting.
+
+Rayferry was timed on 17 December 2026, at commit `9116e57`.
 
 ## Run them yourself
 
-You need a Ray cluster on AWS and a bucket in the same region. From a checkout on the head node:
+You need machines on AWS, a Ray cluster on them for Rayferry, and a bucket in the same region. From a
+checkout:
 
 ```bash
 python benchmarks/gen_dataset.py s3://my-bucket/rayferry/data --scale 0.045 --max-gib 20
 python benchmarks/run_bench.py s3://my-bucket/rayferry/data s3://my-bucket/rayferry/runs \
-  --methods full-server,full,s5cmd-nodes,juicefs-nodes --repeats 3 \
+  --methods full-server,s3p,s5cmd,rclone --repeats 3 \
   --out s3://my-bucket/rayferry/results.json
 ```
 

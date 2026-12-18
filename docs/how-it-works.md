@@ -80,11 +80,11 @@ carries it to other places too.
 Near the end, a batch running more than twice its predicted time can be sent a second time, and the
 first try to finish wins. Every write is atomic, so the two can't damage each other's files.
 
-When the bytes pass through the nodes, batches of whole files get a second try on another node in
-the last 5% of the work, as until then the network is busy with first tries. Parts of large files
-don't, and nothing does with a single node. Where the store makes the copy, a second try costs the
-nodes almost nothing, so files and parts get one as soon as everything has been sent, from another
-process if there is a single node.
+When the bytes pass through the nodes, or the destination is a filesystem, batches of whole files
+get a second try on another node in the last 5% of the work, as until then the network is busy with
+first tries. Parts of large files don't, and nothing does with a single node. Where an object store
+makes the copy, a second try costs the nodes almost nothing, so files and parts get one as soon as
+everything has been sent, from another process if there is a single node.
 
 Files sent whole get no second try with `--overwrite never`, and nothing does in a move within one
 filesystem, which renames. A second try needs a node with a CPU free, and waits while the store is
