@@ -101,7 +101,10 @@ STALLED = 3600.0  # seconds without progress before a Ray Data pipeline fails
 
 
 def listing(uri: str) -> list[tuple[str, int]]:
-    fs, root = pafs.FileSystem.from_uri(uri.rstrip("/"))
+    if uri.startswith("gs://anonymous@"):  # a public bucket, from a machine with no account there
+        fs, root = pafs.GcsFileSystem(anonymous=True), uri.removeprefix("gs://anonymous@").rstrip("/")
+    else:
+        fs, root = pafs.FileSystem.from_uri(uri.rstrip("/"))
     infos = fs.get_file_info(pafs.FileSelector(root, recursive=True, allow_not_found=True))
     return [(i.path[len(root) + 1:], i.size or 0) for i in infos
             if i.type == pafs.FileType.File]
@@ -327,8 +330,8 @@ def run_juicefs(src: str, dst: str, workers: list[str] | None = None,
 
 
 def _juicefs_target(uri: str, region: str | None) -> str:
-    """JuiceFS takes a bucket's region in its address."""
-    uri = uri.rstrip("/") + "/"
+    """JuiceFS takes a bucket's region in its address, and no account for a public bucket."""
+    uri = uri.rstrip("/").replace("://anonymous@", "://") + "/"
     if uri.startswith("s3://") and region:
         bucket, _, rest = uri.removeprefix("s3://").partition("/")
         return f"s3://{bucket}.s3.{region}.amazonaws.com/{rest}"
