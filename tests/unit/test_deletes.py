@@ -249,11 +249,13 @@ def test_other_s3_servers_are_looked_at_first(conditional: str, sent: dict[str, 
 
 @pytest.fixture
 def sftp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Fsspec, str]:
-    """A local directory treated as a store whose rename is one step."""
+    """A local directory treated as a store whose rename is one step. fsspec's own was a copy
+    and a delete before 2024.3, which gives the file a new time, and so a new version."""
     (tmp_path / "f").write_text("old")
     store = open_backend(Spec(f"local://{tmp_path}"))
     assert isinstance(store, Fsspec)
     monkeypatch.setattr("rayferry.backends.fsspec_._RENAMES", {"local"})
+    monkeypatch.setattr(store.fs, "mv", lambda old, new, **_: os.replace(old, new))
     meta = store.head("f")
     assert meta is not None and meta.version is not None
     return store, meta.version

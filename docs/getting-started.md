@@ -3,7 +3,8 @@
 ## Install
 
 You need Python 3.11 or newer. Ray 2.40 or newer is installed with the package; it's tested with
-Ray 2.61.
+Ray 2.40 and 2.61. With Ray 2.40 to 2.49, every machine also needs pandas, which Ray Data images
+have: those versions of Ray load it to send a table between machines.
 
 ```bash
 pip install "rayferry[all] @ git+https://github.com/stephenoffer/rayferry"

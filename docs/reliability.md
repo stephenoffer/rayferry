@@ -56,10 +56,22 @@ matched its CRC32C, and no uploads were left open. The second run found 192,298 
 and 100 GB of parts already uploaded, and sent neither again. We have run this once, in December
 2026.
 
+The script has since learned to check every byte itself, and to say so when a fault never happened,
+because such a run proves nothing. We have not repeated the run with it.
+
+The tests do the same on a small scale. They make up histories in which files change during a copy
+or a move, results get lost, tasks run twice and Rayferry is killed and restarted, and check after
+every step that the newest version of each file still exists.
+
 ## Moves
 
 `move` deletes a source file only after its copy has been written. With `--verify checksum` the copy
-must pass its check first. If the source can't be deleted, because of permissions or a hold, that
+must pass its check first. A copy goes in place only if its source is still the version that was
+read, which costs one look at the source per file. Without that, a task given up as lost that wakes
+up later could put an old version over a newer copy whose source the move had already deleted. For a
+file under 256 MB the look comes just before the file is written out, so a task that stalls in the
+middle of that one write could still land late. That needs the source to be changed, copied again
+and deleted while the write is under way. If the source can't be deleted, because of permissions or a hold, that
 file is reported and the rest of the move goes on.
 
 If a source file was replaced after it was copied, the new one is kept and reported.

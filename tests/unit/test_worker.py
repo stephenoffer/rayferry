@@ -106,8 +106,9 @@ def failing(kind: Kind, retry_after: float | None = None, scope: Scope = Scope.O
 
     src = SimpleNamespace(endpoint="s3://s", read=read,
                           classify=lambda exc: Classified(kind, scope, retry_after))
-    return Ctx(cast(Any, SimpleNamespace(verify=False, no_clobber=False)), cast(Any, src),
-               cast(Any, SimpleNamespace(endpoint="s3://d")), Meter(), Pace(math.inf))
+    unit = SimpleNamespace(verify=False, no_clobber=False, move=False)
+    return Ctx(cast(Any, unit), cast(Any, src), cast(Any, SimpleNamespace(endpoint="s3://d")),
+               Meter(), Pace(math.inf))
 
 
 def run(x: Ctx) -> Outcome:
@@ -153,7 +154,7 @@ def test_a_read_that_crawls_is_given_up_and_writes_nothing(
     src = SimpleNamespace(endpoint="s3://s", read=read,
                           classify=lambda exc: Classified(Kind.TRANSIENT))
     dst = SimpleNamespace(endpoint="s3://d", write=lambda rel, *_: written.append(rel))
-    unit = SimpleNamespace(verify=False, no_clobber=False, threads=2)
+    unit = SimpleNamespace(verify=False, no_clobber=False, move=False, threads=2)
     x = Ctx(cast(Any, unit), cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
 
     def outcomes(*names: str) -> list[Outcome]:
@@ -188,7 +189,7 @@ def test_an_op_that_still_runs_is_never_reported_lost(monkeypatch: pytest.Monkey
                           classify=lambda exc: Classified(Kind.TRANSIENT))
     dst = SimpleNamespace(endpoint="s3://d",
                           write=lambda rel, *_: over.wait(30) if rel == "long" else None)
-    unit = SimpleNamespace(verify=False, no_clobber=False, threads=2)
+    unit = SimpleNamespace(verify=False, no_clobber=False, move=False, threads=2)
     x = Ctx(cast(Any, unit), cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
     ops = [Op(OpKind.FILE, FileMeta(name, 5, version="v")) for name in ("slow1", "long", "slow2")]
     results = worker._results(ops, x, lambda i, op: worker._run_op(
@@ -268,7 +269,7 @@ def test_an_empty_object_keeps_its_attributes() -> None:
     src = SimpleNamespace(endpoint="s3://s", network=True, read=read)
     dst = SimpleNamespace(endpoint="s3://d", network=True,
                           write=lambda rel, data, attrs, *_: written.update({rel: attrs}))
-    unit = cast(Any, SimpleNamespace(verify=False, no_clobber=False))
+    unit = cast(Any, SimpleNamespace(verify=False, no_clobber=False, move=False))
     x = Ctx(unit, cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
     listed = FileMeta("listed", 0, version="v", attrs=(("content_type", "a/b"),))
     for f in (FileMeta("bare", 0, version="v"), listed):
@@ -277,13 +278,36 @@ def test_an_empty_object_keeps_its_attributes() -> None:
     assert written == {"bare": {"content_type": "text/csv"}, "listed": {"content_type": "a/b"}}
 
 
+@pytest.mark.parametrize(("now", "kind"), [
+    (None, Kind.NOT_FOUND), ("v2", Kind.PRECONDITION), ("v", None)])
+def test_a_move_puts_a_copy_in_place_only_while_its_source_is_that_version(
+        now: str | None, kind: Kind | None) -> None:
+    """An empty file is not read, so nothing checked it: a unit thought lost wrote an old one
+    over a newer copy, whose source the move had deleted."""
+    written: list[str] = []
+    f = FileMeta("f", 0, version="v")
+    src = SimpleNamespace(endpoint="file:///s", network=False,
+                          head=lambda rel: None if now is None else FileMeta(rel, 0, version=now))
+    dst = SimpleNamespace(endpoint="file:///d", network=False,
+                          write=lambda rel, *_: written.append(rel))
+    unit = cast(Any, SimpleNamespace(verify=False, no_clobber=False, move=True))
+    x = Ctx(unit, cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
+    if kind is None:
+        worker._file(0, Op(OpKind.FILE, f), f, x)
+        assert written == ["f"]
+        return
+    with pytest.raises(PhaseError) as err:
+        worker._file(0, Op(OpKind.FILE, f), f, x)
+    assert err.value.classified.kind is kind and written == []
+
+
 def test_a_stream_that_was_misread_is_not_put_in_place() -> None:
     ends = list[str]()
     src = SimpleNamespace(endpoint="gs://s", network=True, read=lambda *_: (b"12345", {}))
     writer = SimpleNamespace(write=lambda data: None, commit=lambda no_clobber: ends.append("in"),
                              abort=lambda: ends.append("gone"))
     dst = SimpleNamespace(endpoint="sftp://d", network=True, open_write=lambda *_: writer)
-    unit = cast(Any, SimpleNamespace(verify=True, no_clobber=False))
+    unit = cast(Any, SimpleNamespace(verify=True, no_clobber=False, move=False))
     x = Ctx(unit, cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
     right = google_crc32c.value(b"12345")
     assert worker._stream(FileMeta("f", 5, version="v", crc32c=right), x) == right

@@ -32,6 +32,18 @@ jobs:
           uv pip install "requests==2.32.3" "urllib3==1.26.20"
           .venv/bin/python -m pytest -q tests/unit/test_net.py
 
+  oldest:  # the lowest versions that pyproject.toml says will do
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5
+      # pyarrow 14 was built for NumPy 1, and does not say so. Ray before 2.50 needs pandas.
+      - run: >-
+          uv venv --python 3.11 &&
+          uv pip install --resolution lowest-direct -e ".[all,test]" "numpy>=1.26,<2" "pandas>=2.1"
+      - run: uv pip list
+      - run: .venv/bin/python -m pytest -q -rs tests/unit tests/e2e
+
   examples:
     runs-on: ubuntu-latest
     steps:
