@@ -1,5 +1,6 @@
 """What happens to each file as results come back: retries, multipart progress, resume."""
 
+import math
 import os
 from dataclasses import replace
 from pathlib import Path
@@ -10,7 +11,7 @@ import pytest
 
 from rayferry.backends.base import GiB, MiB
 from rayferry.ledger import Ledger
-from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome, Spec
+from rayferry.meta import Classified, FileMeta, Kind, Op, OpKind, OpResult, Outcome, Scope, Spec
 from rayferry.pack import Route
 from rayferry.plan import MAX_LOSSES, MAX_TRIES, Plan
 from rayferry.scan import FILTERED
@@ -141,6 +142,57 @@ def test_changed_source_is_planned_again_from_fresh_metadata(setup: Setup) -> No
     [op] = queued(plan)
     assert op.file == src.files["a"]
     assert ledger.planned_files == 1 and ledger.planned_bytes == 12
+
+
+class Refusing(Source):
+    """A source whose look-ups fail so many times first, classified as kind."""
+
+    def __init__(self, refusals: int, kind: Kind) -> None:
+        super().__init__()
+        self.refusals, self.kind = refusals, kind
+
+    def head(self, rel: str) -> FileMeta | None:
+        if self.refusals:
+            self.refusals -= 1
+            raise OSError("SlowDown")
+        return super().head(rel)
+
+    def classify(self, exc: BaseException) -> Classified:
+        return Classified(self.kind, Scope.ENDPOINT)
+
+
+def changed(tmp_path: Path, src: Refusing) -> tuple[Plan, Ledger]:
+    """A plan whose one file has changed in the source while it was copied."""
+    state = State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {})
+    ledger = Ledger(state)
+    plan = Plan(ROUTE, cast(Any, src), state, ledger, move=False, verify=True)
+    plan.add([FileMeta("a", 10, version="v1")])
+    src.files["a"] = FileMeta("a", 12, version="v2")
+    plan.outcome(plan.queues.take(0, 1)[0], OpResult(0, Outcome.CHANGED))
+    return plan, ledger
+
+
+def test_a_throttled_look_up_of_a_changed_source_is_tried_again_later(tmp_path: Path) -> None:
+    """The one look-up after a source changed failed the file if the store throttled it."""
+    src = Refusing(2, Kind.THROTTLED)
+    plan, ledger = changed(tmp_path, src)
+    assert not queued(plan) and plan.waits() and ledger.counts["failed"] == 0
+    plan.look_up_again(0.0)  # its wait is not over
+    assert src.refusals == 1
+    plan.look_up_again(math.inf)
+    plan.look_up_again(math.inf)
+    [op] = queued(plan)
+    assert op.file == src.files["a"] and not plan.lookups
+
+
+@pytest.mark.parametrize(("refusals", "kind"), [(1, Kind.PERMANENT), (100, Kind.THROTTLED)])
+def test_a_look_up_that_cannot_work_fails_the_file(tmp_path: Path, refusals: int,
+                                                    kind: Kind) -> None:
+    """At once if trying again cannot help, and after as many attempts as an op gets if not."""
+    plan, ledger = changed(tmp_path, Refusing(refusals, kind))
+    for _ in range(10):
+        plan.look_up_again(math.inf)
+    assert ledger.counts["failed"] == 1 and not plan.lookups and not plan.waits()
 
 
 @pytest.mark.parametrize(("outcome", "count"), [
@@ -330,6 +382,19 @@ def test_an_upload_that_does_not_fit_this_run_is_started_over(setup: Setup,
     state.uploads["big"] |= change
     version = None if change.get("version", 1) is None else "v1"
     plan.add([FileMeta("big", 300 * MiB, version=version)])
+    assert [op.kind for op in plan.queues.meta] == [OpKind.ABORT] and plan.waiting
+
+
+def test_an_upload_to_a_local_disk_is_started_over(tmp_path: Path) -> None:
+    """Its parts went to the disk by range, which a power loss or a kernel crash can undo after
+    they were recorded as done: a resumed run that kept them could place a file with holes."""
+    state = State(Spec(str(tmp_path / "state")), "s3://a", "file:///d", {})
+    route = replace(ROUTE, dst_ep="file:///d", dst_net=False)
+    plan = Plan(route, cast(Any, Source()), state, Ledger(state), move=False, verify=True)
+    state.upload_opened("big", "old", 300 * MiB, "v1", (), crc=True)
+    state.part_started("big", 1, 0, 100 * MiB)
+    state.part_done("big", 1, "e1", 7)
+    plan.add([FileMeta("big", 300 * MiB, version="v1")])
     assert [op.kind for op in plan.queues.meta] == [OpKind.ABORT] and plan.waiting
 
 

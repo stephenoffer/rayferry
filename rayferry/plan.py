@@ -6,6 +6,7 @@ import heapq
 import logging
 import math
 import os
+import time
 from collections import deque
 from collections.abc import Callable
 from typing import Any
@@ -13,10 +14,11 @@ from typing import Any
 from rayferry.backends.base import CHANGED, MISREAD, UNVERSIONED, Backend, GiB
 from rayferry.crc import crc32c_combine
 from rayferry.ledger import Ledger
-from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome
+from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome, Scope
 from rayferry.pack import LIMITS, Large, Queues, Route, footprint, part_size
 from rayferry.roots import local_root
 from rayferry.state import State
+from rayferry.worker import retry_delay
 
 log = logging.getLogger("rayferry")
 MAX_TRIES = 3
@@ -44,10 +46,12 @@ class Plan:
         self.tries: dict[tuple[str, int, Outcome], int] = {}  # by path, part and how it ended
         self.worked = 0  # ops done
         self.denied: dict[tuple[str, int, Outcome], int] = {}  # that, when last refused
+        # Source look-ups to try again: when, which attempt, when the first began, the file.
+        self.lookups: list[tuple[float, int, float, FileMeta]] = []
 
     def waits(self) -> bool:
         """Whether files wait to be copied. Deletes do not count: they wait for a full batch."""
-        return bool(not self.queues.empty() or self.waiting or self.streams)
+        return bool(not self.queues.empty() or self.waiting or self.streams or self.lookups)
 
     def empty(self) -> bool:
         return not self.waits() and not self.deletes
@@ -97,7 +101,11 @@ class Plan:
 
     def _usable(self, old: dict[str, Any], f: FileMeta) -> bool:
         """Whether an upload left open can go on: it is of this very version of the file, was
-        made as this run would make it, and its parts follow on from each other."""
+        made as this run would make it, and its parts follow on from each other. Not one to a
+        local disk: its parts went to the disk by range, which a power loss or a kernel crash
+        can undo after they were recorded as done, and the file would be placed with holes."""
+        if self.route.dst_ep.startswith("file://") and not self.route.dst_net:
+            return False
         crcs = any(crc is not None for _, crc in old["done"].values())  # 0.1 did not say
         ends = 0
         for i, (n, (start, end)) in enumerate(sorted((int(n), r) for n, r in old["parts"].items())):
@@ -296,17 +304,34 @@ class Plan:
 
     def _refresh(self, f: FileMeta, detail: str) -> None:
         """The source changed while it was copied: plan it again from fresh metadata."""
-        if not self._again(f, f"unstable: the source kept changing during the copy ({detail})"):
-            return
+        if self._again(f, f"unstable: the source kept changing during the copy ({detail})"):
+            self._look_up(f, 0, time.monotonic())
+
+    def _look_up(self, f: FileMeta, attempt: int, started: float) -> None:
+        """Plan f again as the source has it now. A throttle or a timeout is tried again after
+        the wait an op would get, by look_up_again(): waiting here would hold up the run."""
         try:
             fresh = self.src.head(f.rel)
         except Exception as exc:
-            self.ledger.settled(f, "failed", f"{type(exc).__name__}: {exc}")
+            c = self.src.classify(exc)
+            wait = retry_delay(attempt, started, c) if c.retryable and c.scope is not Scope.RUN \
+                else None
+            if wait is None:
+                self.ledger.settled(f, "failed", f"{type(exc).__name__}: {exc}")
+            else:
+                self.lookups.append((time.monotonic() + wait, attempt + 1, started, f))
             return
         if fresh is None:
             self.ledger.settled(f, "vanished")
             return
         self._renew(f, fresh)
+
+    def look_up_again(self, now: float) -> None:
+        """The source look-ups whose wait is over."""
+        due = [x for x in self.lookups if x[0] <= now]
+        self.lookups = [x for x in self.lookups if x[0] > now]
+        for _, attempt, started, f in due:
+            self._look_up(f, attempt, started)
 
     def _renew(self, f: FileMeta, fresh: FileMeta) -> None:
         """Plan a file again as it is now, if it is still one that this run copies."""

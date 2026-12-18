@@ -48,7 +48,7 @@ LOOK = 5.0  # seconds between looks for reads that have taken longer
 T = TypeVar("T")
 
 
-def _delay(attempt: int, started: float, c: Classified) -> float | None:
+def retry_delay(attempt: int, started: float, c: Classified) -> float | None:
     """How long to wait after a failed attempt, or None to give up."""
     delay = max(random.uniform(0, min(BACKOFF_CAP, BACKOFF_BASE * 2**attempt)),
                 c.retry_after or 0.0)
@@ -65,7 +65,7 @@ def patiently(b: Backend, fn: Callable[..., T], *args: Any) -> T:
             return fn(*args)
         except Exception as exc:
             c = b.classify(exc)
-            delay = _delay(attempt, started, c)
+            delay = retry_delay(attempt, started, c)
             if not c.retryable or c.scope is Scope.RUN or delay is None:
                 raise
             time.sleep(delay)
@@ -364,7 +364,7 @@ def _run_op(i: int, op: Op, x: Ctx, bucket: TokenBucket, stop: threading.Event) 
             if not err.classified.retryable or err.classified.scope is Scope.RUN:
                 return _outcome(i, op, err, stop, x.unit.no_clobber)
             x.meter.failed(err)
-            delay = _delay(attempt, started, err.classified)
+            delay = retry_delay(attempt, started, err.classified)
             if delay is None:
                 return _outcome(i, op, err, stop, x.unit.no_clobber)
             time.sleep(delay)

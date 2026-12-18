@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 0 804 362" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" role="img">
+<title>From S3 to a local disk, JuiceFS was fastest</title>
+<defs>
+<pattern id="partFF6F33" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="3" height="6" fill="#FF6F33"/></pattern>
+<pattern id="part6B7482" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="3" height="6" fill="#6B7482"/></pattern>
+</defs>
+<text x="0" y="22" font-size="19" font-weight="600" fill="#F2F4F7">From S3 to a local disk, JuiceFS was fastest</text>
+<text x="0" y="46" font-size="14" fill="#9AA3B2">47,342 files, 50 GB in all, to the NVMe disk of one m6id.8xlarge. Shorter is better.</text>
+<text x="316" y="87" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="400">JuiceFS 1.4.2 sync</text>
+<text x="316" y="104" font-size="12" text-anchor="end" fill="#9AA3B2">256 threads; its default is 10</text>
+<path fill="#6B7482" d="M330 81h51.6a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-51.6z"/>
+<text x="393.6" y="95" font-size="14" fill="#F2F4F7" font-weight="400">40 s</text>
+<text x="316" y="133" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="400">s3sync 1.65.0</text>
+<text x="316" y="150" font-size="12" text-anchor="end" fill="#9AA3B2">256 workers; its default is 16</text>
+<path fill="#6B7482" d="M330 127h93.3a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-93.3z"/>
+<text x="435.3" y="141" font-size="14" fill="#F2F4F7" font-weight="400">70 s</text>
+<text x="316" y="179" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="400">s5cmd 2.3.0</text>
+<text x="316" y="196" font-size="12" text-anchor="end" fill="#9AA3B2">256 workers, its default</text>
+<path fill="#6B7482" d="M330 173h98.9a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-98.9z"/>
+<text x="440.9" y="187" font-size="14" fill="#F2F4F7" font-weight="400">74 s</text>
+<text x="316" y="225" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="400">rclone 1.76.1</text>
+<text x="316" y="242" font-size="12" text-anchor="end" fill="#9AA3B2">64 transfers; its default is 4</text>
+<path fill="#6B7482" d="M330 219h107.2a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-107.2z"/>
+<text x="449.2" y="233" font-size="14" fill="#F2F4F7" font-weight="400">80 s</text>
+<text x="316" y="271" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="600">Rayferry</text>
+<text x="316" y="288" font-size="12" text-anchor="end" fill="#9AA3B2">its defaults</text>
+<path fill="#FF6F33" d="M330 265h114.2a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-114.2z"/>
+<text x="456.2" y="279" font-size="14" fill="#F2F4F7" font-weight="600">85 s</text>
+<text x="316" y="317" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="400">AWS CLI 1.46.3</text>
+<text x="316" y="334" font-size="12" text-anchor="end" fill="#9AA3B2">its defaults</text>
+<path fill="#6B7482" d="M330 311h402.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-402.0z"/>
+<text x="744.0" y="325" font-size="14" fill="#F2F4F7" font-weight="400">292 s</text>
+<path stroke="#3A414D" d="M329.5 74V354"/>
+</svg>

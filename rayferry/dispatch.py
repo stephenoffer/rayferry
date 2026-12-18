@@ -371,6 +371,7 @@ class Dispatcher:
         # and a node runs many units: what holds it back should be the store, not files to open.
         files = max(64 * len(self.nodes), self._most_threads()) if self.route.copy else max(
             8, 2 * len(self.nodes))
+        self.plan.look_up_again(now)
         self.plan.open_uploads(files, max(
             (n.ray_mem for n in self.nodes.values() if n.alive), default=math.inf))
         idle = not self.listing.busy and not self._waiting()
@@ -577,18 +578,7 @@ class Dispatcher:
                   units=2)  # one unit's threads can reach a process's ceiling on their own
             node.oom, node.peak_unit = False, 0.0
         self._share()
-        for (ep, side), sig in self.ep_sig.items():
-            sig.tick()
-            if "adapt" in ABLATE:
-                continue
-            for kind in ("ops", "bytes"):
-                key = f"{ep}|{side}|{kind}"
-                hard = 0.7 if kind == "ops" and (ep, side) in self.throttled else None
-                if step(key, self.ep_res[key], self.ep_used.get(key, 0.0), sig, hard=hard,
-                        remote=not binding, units=self.ep_users.get(key, 0),
-                        blocked=key in self.blocked,
-                        measured=self._served(ep, side) if kind == "ops" else None):
-                    self.cut_at[key] = now
+        self._step_endpoints(now, binding)
         self.throttled.clear()
         self.blocked.clear()
         self._report(now)
@@ -643,6 +633,33 @@ class Dispatcher:
             self.lost_since = self.lost_since or time.monotonic()
             if time.monotonic() - self.lost_since > NO_NODES_GRACE:
                 self.stopping = "no live nodes for five minutes"
+
+    def _step_endpoints(self, now: float, binding: bool) -> None:
+        """One control step for each endpoint estimate. A slowdown that no node estimate explains
+        gives an endpoint with no estimate its first one, but only for what the work running
+        against it presses on: set from the same moment, the other would hold back later work of
+        the other kind. A disk's request rate, set while a few 64 MiB writes filled it, once held
+        a run's small files to one task at a time."""
+        for (ep, side), sig in self.ep_sig.items():
+            sig.tick()
+            if "adapt" in ABLATE:
+                continue
+            pressed = self._pressed(ep, side)
+            for kind in ("ops", "bytes"):
+                key = f"{ep}|{side}|{kind}"
+                hard = 0.7 if kind == "ops" and (ep, side) in self.throttled else None
+                if step(key, self.ep_res[key], self.ep_used.get(key, 0.0), sig, hard=hard,
+                        remote=not binding and kind == pressed, units=self.ep_users.get(key, 0),
+                        blocked=key in self.blocked,
+                        measured=self._served(ep, side) if kind == "ops" else None):
+                    self.cut_at[key] = now
+
+    def _pressed(self, ep: str, side: str) -> str:
+        """"bytes" if the work running against an endpoint spends, by the model, more of its time
+        moving bytes than starting requests; "ops" otherwise."""
+        p = self.model.params(ep, side, "")
+        moved, reqs = (self.ep_used.get(f"{ep}|{side}|{k}", 0.0) for k in ("bytes", "ops"))
+        return "bytes" if moved * p.beta > reqs * p.a else "ops"
 
     def _served(self, ep: str, side: str) -> float:
         """Requests a second the endpoint has finished, over ~5 s. A copy inside the store is a
