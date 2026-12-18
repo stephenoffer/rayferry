@@ -31,6 +31,7 @@ from botocore.exceptions import (
     HTTPClientError,
     NoCredentialsError,
     PartialCredentialsError,
+    UnseekableStreamError,
 )
 from botocore.exceptions import ConnectionError as BotoConnectionError
 
@@ -649,4 +650,6 @@ class S3:
             return Classified(Kind.TRANSIENT, Scope.NODE)
         if isinstance(exc, (BotoConnectionError, HTTPClientError)):
             return Classified(Kind.TRANSIENT)
+        if isinstance(exc, UnseekableStreamError):  # sent again once part of a piped body had
+            return Classified(Kind.TRANSIENT)  # gone: read again, it goes whole
         return classify_os(exc)

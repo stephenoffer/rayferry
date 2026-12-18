@@ -330,6 +330,35 @@ def piped_put(monkeypatch: pytest.MonkeyPatch, store: S3, data: bytes, crc: int 
             for k, v in request.headers.items()}, body
 
 
+def test_a_piped_upload_goes_to_the_buckets_region_whole(monkeypatch: pytest.MonkeyPatch,
+                                                         ) -> None:
+    """A new client's first write to a bucket in another region is sent again, there: the
+    store says so before it takes the body, which may then start over. 8 of 4,209 files of a
+    copy within us-west-2 failed, each the first a worker wrote, as their bodies could not."""
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "k")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "s")
+    store, data, sent = bucket("b"), b"piped" * 1000, list[tuple[str, bytes]]()
+
+    def answer(request: Any, **_: Any) -> AWSResponse:
+        if not sent:  # as after Expect: 100-continue, before the body
+            sent.append((request.url, b""))
+            error = (b"<Error><Code>PermanentRedirect</Code><Message>m</Message>"
+                     b"<Endpoint>b.s3.us-west-2.amazonaws.com</Endpoint></Error>")
+            return AWSResponse(request.url, 301, {"x-amz-bucket-region": "us-west-2"},
+                               SimpleNamespace(stream=lambda *a, **k: iter([error])))
+        sent.append((request.url, request.body.read()))
+        return AWSResponse(request.url, 200, {"ETag": '"e"'},
+                           SimpleNamespace(stream=lambda *a, **k: iter([b""])))
+
+    store.client.meta.events.register("before-send.s3.PutObject", answer)
+    pipe = Pipe(len(data), crc=True)
+    pipe.put(data)
+    pipe.end()
+    store.write_from("f", pipe, {}, F, False, google_crc32c.value(data))
+    assert [("us-west-2" in url, body) for url, body in sent] == [(False, b""), (True, data)]
+
+
 def test_a_piped_upload_is_sent_as_it_is_read_unsigned_and_checked(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """A body that arrives as it is sent cannot be read twice, once to sign it; over TLS S3

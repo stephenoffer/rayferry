@@ -9,6 +9,7 @@ op's own thread writes from it, as a file-like body.
 from __future__ import annotations
 
 import contextlib
+import io
 import queue
 import threading
 
@@ -81,6 +82,17 @@ class Pipe:
 
     def __len__(self) -> int:
         return self.size
+
+    def tell(self) -> int:
+        return self._taken
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        """Back to the start, before any of it has been read. A store's client sends a request
+        again to the store's own region, which says so before it takes the body; without a
+        region of its own, each new client's first write to a bucket went there twice."""
+        if offset or whence != io.SEEK_SET or self._taken:
+            raise io.UnsupportedOperation("a pipe goes back to its start only before it is read")
+        return 0
 
     def read(self, n: int | None = -1) -> bytes:
         want = self.size - self._taken

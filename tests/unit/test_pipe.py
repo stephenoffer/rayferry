@@ -4,6 +4,7 @@ was given up on, or read a source that changed; and neither side waits forever o
 
 from __future__ import annotations
 
+import io
 import math
 import os
 import threading
@@ -308,3 +309,13 @@ def test_a_disk_reads_in_pieces_and_notices_a_change_while_it_reads(tmp_path: Pa
         list(pieces)
     with pytest.raises(SourceChanged):
         disk.read_chunks("f", 0, None, version)
+
+
+def test_a_pipe_goes_back_to_its_start_only_before_it_is_read() -> None:
+    """For a request sent again before the store took any of its body; after, it is read again
+    from the source, as a whole op."""
+    pipe = filled(100, b"y" * 100)
+    assert pipe.seek(0) == pipe.tell() == 0
+    pipe.read(10)
+    with pytest.raises(io.UnsupportedOperation):
+        pipe.seek(0)
