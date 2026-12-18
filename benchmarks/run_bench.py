@@ -91,6 +91,9 @@ def shape(rows: list[dict[str, float]], dim: str) -> dict[str, float]:
 
 def run_rayferry(src: str, dst: str, ablate: str, extra: list[str]) -> dict[str, Any]:
     env = {**os.environ, "RAYFERRY_ABLATE": ablate}
+    if src.startswith("gs://anonymous@"):  # pyarrow's way to say it; rayferry takes an option
+        src, extra = "gs://" + src.removeprefix("gs://anonymous@"), [*extra, "--src-opt",
+                                                                       "anonymous=true"]
     state = f"/tmp/rayferry-bench-state-{time.time_ns()}"
     code = subprocess.run([sys.executable, "-m", "rayferry.cli", "copy", src, dst,
                            "--state-dir", state, "-q", *extra], env=env, check=False,

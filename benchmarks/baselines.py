@@ -92,6 +92,9 @@ AWSCLI = "awscli[crt]==1.46.3"
 RCLONE = ("--transfers", "64", "--checkers", "64")
 JUICEFS = ("--threads", "256", "--list-threads", "16", "--list-depth", "3")
 S3P = ("s3p@3.7.2", "--before=2026-12-01")  # the date settles its dependencies' versions
+# Where the two buckets are, when they differ: each tool is told in its own way. The job sets
+# these, so they reach the nodes that run the tools.
+SRC_REGION, DST_REGION = os.environ.get("BENCH_SRC_REGION"), os.environ.get("BENCH_DST_REGION")
 TIMEOUT: float | None = None  # seconds a command-line tool may run (set by run_bench)
 TIMED_OUT = 124  # the exit code `timeout` uses
 STALLED = 3600.0  # seconds without progress before a Ray Data pipeline fails
@@ -205,14 +208,19 @@ def _run(cmd: list[str], env: dict[str, str] | None = None) -> int:
         return TIMED_OUT
 
 
-def run_s5cmd(src: str, dst: str) -> dict[str, Any]:
-    return {"exit": _run([tool("s5cmd"), "--numworkers", "256", "cp", src.rstrip("/") + "/*",
-                          dst.rstrip("/") + "/"])}
+def _regions(src_flag: str, dst_flag: str) -> list[str]:
+    return [*([src_flag, SRC_REGION] if SRC_REGION else []),
+            *([dst_flag, DST_REGION] if DST_REGION else [])]
+
+
+def run_s5cmd(src: str, dst: str, command: str = "cp") -> dict[str, Any]:
+    return {"exit": _run([tool("s5cmd"), "--numworkers", "256", command,
+                          *_regions("--source-region", "--destination-region"),
+                          src.rstrip("/") + "/*", dst.rstrip("/") + "/"])}
 
 
 def run_s5cmd_sync(src: str, dst: str) -> dict[str, Any]:
-    return {"exit": _run([tool("s5cmd"), "--numworkers", "256", "sync", src.rstrip("/") + "/*",
-                          dst.rstrip("/") + "/"])}
+    return run_s5cmd(src, dst, "sync")
 
 
 def _s5cmd_commands(lines: list[str]) -> int:
@@ -237,11 +245,13 @@ def run_s5cmd_nodes(src: str, dst: str) -> dict[str, Any]:
 
 
 def run_awscli(src: str, dst: str) -> dict[str, Any]:
-    return {"exit": _run([aws_path(), "s3", "cp", "--recursive", "--only-show-errors", src, dst])}
+    return {"exit": _run([aws_path(), "s3", "cp", "--recursive", "--only-show-errors",
+                          *_regions("--source-region", "--region"), src, dst])}
 
 
 def run_awscli_sync(src: str, dst: str) -> dict[str, Any]:
-    return {"exit": _run([aws_path(), "s3", "sync", "--only-show-errors", src, dst])}
+    return {"exit": _run([aws_path(), "s3", "sync", "--only-show-errors",
+                          *_regions("--source-region", "--region"), src, dst])}
 
 
 def run_awscli_tuned(src: str, dst: str) -> dict[str, Any]:
@@ -249,11 +259,22 @@ def run_awscli_tuned(src: str, dst: str) -> dict[str, Any]:
     with open(config, "w") as f:
         f.write("[default]\ns3 =\n  max_concurrent_requests = 64\n  max_queue_size = 10000\n"
                 "  preferred_transfer_client = crt\n  target_bandwidth = 12.5Gb/s\n")
-    return {"exit": _run([aws_path(), "s3", "cp", "--recursive", "--only-show-errors", src, dst],
+    return {"exit": _run([aws_path(), "s3", "cp", "--recursive", "--only-show-errors",
+                          *_regions("--source-region", "--region"), src, dst],
                          env={**os.environ, "AWS_CONFIG_FILE": config})}
 
 
-def _rclone_target(uri: str) -> str:
+def _rclone_target(uri: str, region: str | None = None) -> str:
+    """An on-the-fly remote. With a region, each side has its own, so rclone streams the bytes
+    between them: it copies inside S3 only within one remote. A public bucket is read with no
+    credentials, written as anonymous@bucket, as pyarrow takes it."""
+    if uri.startswith("s3://anonymous@"):
+        return (f":s3,provider=AWS,env_auth=false,region={region or 'us-west-2'}:"
+                + uri.removeprefix("s3://anonymous@"))
+    if uri.startswith("gs://anonymous@"):
+        return ":gcs,anonymous=true:" + uri.removeprefix("gs://anonymous@")
+    if uri.startswith("s3://") and region:
+        return f":s3,region={region}:" + uri.removeprefix("s3://")
     for scheme, remote in (("s3://", ":s3:"), ("gs://", ":gcs:")):
         if uri.startswith(scheme):
             return remote + uri.removeprefix(scheme)
@@ -265,13 +286,15 @@ def run_rclone(src: str, dst: str, *flags: str) -> dict[str, Any]:
            "RCLONE_S3_REGION": os.environ.get("AWS_REGION", "us-east-1"),
            # The machine's own credentials, and buckets that have no per-object ACLs.
            "RCLONE_GCS_ENV_AUTH": "true", "RCLONE_GCS_BUCKET_POLICY_ONLY": "true"}
-    return {"exit": _run([tool("rclone"), "copy", _rclone_target(src), _rclone_target(dst), *flags],
+    return {"exit": _run([tool("rclone"), "copy", _rclone_target(src, SRC_REGION),
+                          _rclone_target(dst, DST_REGION), *flags],
                          env=env)}
 
 
 def run_s3sync(src: str, dst: str) -> dict[str, Any]:
     inside = ["--server-side-copy"] if src.startswith("s3://") and dst.startswith("s3://") else []
-    return {"exit": _run([tool("s3sync"), *inside, "--worker-size", "256",
+    return {"exit": _run([tool("s3sync"), *inside, *_regions("--source-region", "--target-region"),
+                          "--worker-size", "256",
                           "--max-parallel-uploads", "32", src.rstrip("/") + "/",
                           dst.rstrip("/") + "/"])}
 
@@ -298,8 +321,18 @@ def run_juicefs(src: str, dst: str, workers: list[str] | None = None,
     if workers:
         env["PATH"] = f"{_remote_shell()}:{env.get('PATH', '')}"
         cluster = ["--worker", ",".join(workers)]
-    return {"exit": _run([tool("juicefs"), "sync", *flags, *cluster, src.rstrip("/") + "/",
-                          dst.rstrip("/") + "/"], env=env)}
+    return {"exit": _run([tool("juicefs"), "sync", *flags, *cluster,
+                          _juicefs_target(src, SRC_REGION), _juicefs_target(dst, DST_REGION)],
+                         env=env)}
+
+
+def _juicefs_target(uri: str, region: str | None) -> str:
+    """JuiceFS takes a bucket's region in its address."""
+    uri = uri.rstrip("/") + "/"
+    if uri.startswith("s3://") and region:
+        bucket, _, rest = uri.removeprefix("s3://").partition("/")
+        return f"s3://{bucket}.s3.{region}.amazonaws.com/{rest}"
+    return uri
 
 
 def run_juicefs_nodes(src: str, dst: str, flags: Iterable[str] = JUICEFS) -> dict[str, Any]:
