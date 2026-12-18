@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import errno
 import os
 import stat
+import sys
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from itertools import chain, islice, pairwise
@@ -45,6 +47,30 @@ SAMPLED = 64  # of so many names in a huge directory, one is kept to split it by
 RANGES = 64  # into at most so many parts: the task for each reads all of its names
 _NO_KERNEL_COPY = {errno.EXDEV, errno.EINVAL, errno.ENOSYS, errno.EOPNOTSUPP, errno.EBADF}
 _NO_LINK = {errno.EPERM, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EMLINK}
+
+
+_LIBC = ctypes.CDLL(None, use_errno=True) if sys.platform.startswith("linux") else None
+if _LIBC is not None and hasattr(_LIBC, "sync_file_range"):
+    _LIBC.sync_file_range.argtypes = (ctypes.c_int, ctypes.c_int64, ctypes.c_int64, ctypes.c_uint)
+else:
+    _LIBC = None
+_RANGE = 1 | 2 | 4  # SYNC_FILE_RANGE_WAIT_BEFORE | _WRITE | _WAIT_AFTER
+
+
+def _sync_part(fd: int, offset: int, length: int, network: bool) -> None:
+    """Write one part's bytes to disk before it counts as done. fsync would also wait for every
+    other part that threads are writing into the same file: each waited for all the others, and
+    a run's network sat idle for seconds at a time. The file's size went to disk when it was
+    made, and all of it does again before it gets its name. Network filesystems, and systems
+    without sync_file_range, get fsync."""
+    if _LIBC is None or network:
+        os.fsync(fd)
+        return
+    if _LIBC.sync_file_range(fd, offset, length, _RANGE) != 0:
+        err = ctypes.get_errno()
+        if err not in (errno.ENOSYS, errno.EINVAL, errno.ESPIPE, errno.EOPNOTSUPP):
+            raise OSError(err, os.strerror(err))
+        os.fsync(fd)
 
 
 def _umask() -> int:
@@ -380,6 +406,7 @@ class Posix:
                      0o600)
         try:
             os.ftruncate(fd, meta.size)
+            os.fsync(fd)  # the size, once: each part then writes only its own bytes to disk
         finally:
             os.close(fd)
         return upload_id
@@ -390,7 +417,7 @@ class Posix:
         fd = os.open(self._tmp(self.path(rel), upload_id), os.O_WRONLY)
         try:
             _write_holes(fd, data, offset)
-            os.fsync(fd)
+            _sync_part(fd, offset, len(data), self.network)
         finally:
             os.close(fd)
         return str(number)
@@ -401,13 +428,13 @@ class Posix:
     ) -> None:
         final = self.path(rel)
         tmp = self._tmp(final, upload_id)
-        if crc is not None:
-            fd = os.open(tmp, os.O_RDONLY)
-            try:
-                if _crc_of(fd, 0, meta.size) != crc:
-                    raise ChecksumMismatch(rel)
-            finally:
-                os.close(fd)
+        fd = os.open(tmp, os.O_RDONLY)
+        try:
+            os.fsync(fd)  # quick: the parts are on disk already, and this empties the drive's cache
+            if crc is not None and _crc_of(fd, 0, meta.size) != crc:
+                raise ChecksumMismatch(rel)
+        finally:
+            os.close(fd)
         self._place(tmp, final, meta, no_clobber)
 
     def mpu_abort(self, rel: str, upload_id: str) -> None:
@@ -461,7 +488,7 @@ class Posix:
             dfd = os.open(self._tmp(self.path(rel), upload_id), os.O_WRONLY)
             try:
                 _kernel_copy(sfd, dfd, start, end, start)
-                os.fsync(dfd)
+                _sync_part(dfd, start, end - start, self.network)
             finally:
                 os.close(dfd)
             if version and _version(os.fstat(sfd)) != version:

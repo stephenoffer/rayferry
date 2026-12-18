@@ -185,3 +185,22 @@ def test_a_part_of_a_file_that_changed_meanwhile_does_not_count(
     monkeypatch.setattr(posixfs, "_kernel_copy", then_changed)
     with pytest.raises(SourceChanged):
         d.copy_part(s, "f", upload, 1, 0, before.size, before.version)
+
+
+@pytest.mark.skipif(posixfs._LIBC is None, reason="sync_file_range is Linux's")
+def test_a_part_writes_only_its_own_bytes_to_disk(sides: Sides,
+                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    """fsync after each part waited for every other part being written into the file too, and
+    a run's network sat idle while they did. The size and the whole file still are, once each."""
+    _, d, _, dst = sides
+    synced: list[int] = []
+    real = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (synced.append(fd), real(fd)))
+    data = [bytes([65 + i]) * 1000 for i in range(4)]
+    f = FileMeta("big", 4000, mtime=1.0)
+    upload = d.mpu_start("big", {}, f, False)
+    parts = [(i + 1, d.mpu_part("big", upload, i + 1, 1000 * i, b, None), 1000, None)
+             for i, b in enumerate(data)]
+    d.mpu_complete("big", upload, parts, {}, f, None, False)
+    assert (dst / "big").read_bytes() == b"".join(data)
+    assert len(synced) == 2  # the size when it was made, and all of it before its name
