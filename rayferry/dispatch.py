@@ -370,6 +370,7 @@ class Dispatcher:
         # and a node runs many units: what holds it back should be the store, not files to open.
         files = max(64 * len(self.nodes), self._most_threads()) if self.route.copy else max(
             8, 2 * len(self.nodes))
+        self.plan.look_up_again(now)
         self.plan.open_uploads(files, max(
             (n.ray_mem for n in self.nodes.values() if n.alive), default=math.inf))
         idle = not self.listing.busy and not self._waiting()

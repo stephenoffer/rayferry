@@ -26,6 +26,7 @@ from rayferry.backends.base import Backend, ours, shown, unsafe
 from rayferry.meta import FileMeta, Spec
 from rayferry.pack import LIMITS, queue_of
 from rayferry.roots import confirm, leads_inside, local_root
+from rayferry.worker import patiently
 
 BUDGET = 20_000  # keys one task lists before handing the rest back
 LEAP = 999  # keys listed at a time beside a source page: one request, on S3 and on GCS
@@ -365,11 +366,11 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
         yield Page(_among(b, "", list(work.names)), [])
         return
     if cfg.single and not work.ranged:  # its directory may hold millions of others
-        found = b.head(cfg.single)
+        found = patiently(b, b.head, cfg.single)
         yield Page([found] if found else [], [], part=True)
         return
     if work.ranged:
-        files, more = b.list_range(work.lo, work.hi, work.budget)
+        files, more = patiently(b, b.list_range, work.lo, work.hi, work.budget)
         if more:
             left += [Work(lo=lo, hi=hi, ranged=True, budget=work.budget)
                      for lo, hi in pieces(files[0].rel, files[-1].rel, work.hi)]
@@ -379,7 +380,7 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
     rest = work.rest
     while stack and listed < work.budget and time.monotonic() < deadline:
         at = stack.pop()
-        files, dirs, more = b.list_some(at, rest, SPLIT if split else 1 << 62)
+        files, dirs, more = patiently(b, b.list_some, at, rest, SPLIT if split else 1 << 62)
         left += [Work(dirs=(at,), budget=work.budget, rest=part) for part in more]
         dirs = [d for d in dirs if not _under(d, cfg.skip, cfg)
                 and (cfg.folders is None or d in cfg.folders)]
@@ -404,7 +405,7 @@ def _beside(dst: Backend, page: Page, work: Work, cfg: ScanConfig) -> list[FileM
     if not rels:
         return []
     if not work.ranged and not page.part:
-        return dst.list_dir(page.at)[0]
+        return patiently(dst, dst.list_dir, page.at)[0]
     if dst.caps.seekable:
         return _among(dst, work.lo, rels)
     n = len(rels) // 16 + 1
@@ -426,7 +427,7 @@ def _among(dst: Backend, lo: str, rels: list[str]) -> list[FileMeta]:
     out: list[FileMeta] = []
     asked, i, more = set(rels), 0, True
     while more and i < len(rels):
-        files, more = dst.list_range(max(lo, _before(rels[i])), rels[-1], LEAP)
+        files, more = patiently(dst, dst.list_range, max(lo, _before(rels[i])), rels[-1], LEAP)
         out += [f for f in files if f.rel in asked]
         if files:
             lo = files[-1].rel
@@ -442,18 +443,18 @@ def _look(dst: Backend, rels: list[str]) -> list[FileMeta]:
         names, there = list(group), False
         asked = set(names)
         if not dst.caps.dirs and len(names) > FEW:  # a folder is no more than what is in it
-            files, _, more = dst.list_some(at, (), LEAP)
+            files, _, more = patiently(dst, dst.list_some, at, (), LEAP)
             if not more:
                 out += [f for f in files if f.rel in asked]
                 continue
         for rel in names:
             try:
-                found = dst.head(rel)
+                found = patiently(dst, dst.head, rel)
             except PermissionError:
                 found = FileMeta(rel, 0, special="permission-denied")
             if found is not None:
                 out.append(found)
-            elif dst.caps.dirs and not there and dst.head(at) is None:
+            elif dst.caps.dirs and not there and patiently(dst, dst.head, at) is None:
                 break
             there = True
     return out
