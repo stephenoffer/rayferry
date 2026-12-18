@@ -5,7 +5,8 @@ it copied the same 11 TB in 77 seconds, where the fastest other tool we tried, s
 
 Each time is the median of several runs, with the range after it. Within each set of files the tools
 took turns on the same machines, and we compared every copy with its source afterward, so a tool
-that left files behind shows it. All of Rayferry's times are for commit `9116e57`. [How we
+that left files behind shows it. The slowest tools ran once each, in a later job on the same kind
+of machine, and were stopped if they hadn't finished in 30 or 60 minutes. All of Rayferry's times are for commit `9116e57`. [How we
 measured](#how-we-measured) has the versions, settings and machines.
 
 ## One machine
@@ -17,10 +18,10 @@ one request.
 
 ### 1.1 TB of Parquet files
 
-<!-- chart one: 1.1 TB between S3 buckets in 22.5 seconds on one machine | 11,651 Parquet files. Each tool on the same m6i.8xlarge. Shorter is better. -->
+<!-- chart one: 1.1 TB between S3 buckets in 22.5 seconds on one machine | 11,651 Parquet files. Each tool on one m6i.8xlarge. Shorter is better. -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-one-dark.svg">
-  <img src="../assets/bench-one-light.svg" width="800" alt="Seconds to copy 1.1 TB between S3 buckets on one machine. Rayferry 22.5, s3p 58, s5cmd 110, rclone 442.">
+  <img src="../assets/bench-one-light.svg" width="800" alt="Seconds to copy 1.1 TB between S3 buckets on one machine. Rayferry 22.5, s3p 58, s5cmd 110, rclone 442, s3sync 1,055.">
 </picture>
 
 | Tool | How | Seconds | Rayferry is |
@@ -29,34 +30,42 @@ one request.
 | s3p 3.7.2 | 500 copies at once, its default | 58 (54-60) | 2.6x faster |
 | s5cmd 2.3.0 | 256 workers, its default | 110 (100-119) | 4.9x faster |
 | rclone 1.76.1 | 64 transfers; its default is 4 | 442 (431-463) | 20x faster |
+| s3sync 1.65.0 | 256 workers; its default is 16 | 1,055 | 47x faster |
+| AWS CLI 1.46.3 | its defaults | stopped at 60 min, 11,118 of 11,651 files copied | |
+| rclone 1.76.1 | 4 transfers, its default | stopped at 60 min, 6,318 of 11,651 files copied | |
 
 Rayferry ran eight times here, five times alongside s3p and s5cmd and three alongside rclone. The
-others ran five times each, and rclone three.
+others ran five times each and rclone three, except the last three rows, which ran once.
 
 ### 11 TB in files of 17.2 GB
 
-<!-- chart big: 11 TB between S3 buckets in 77 seconds on one machine | 640 JSON Lines files of 17.2 GB. Each tool on the same m6i.8xlarge. Shorter is better. -->
+<!-- chart big: 11 TB between S3 buckets in 77 seconds on one machine | 640 JSON Lines files of 17.2 GB. Each tool on one m6i.8xlarge. Shorter is better. -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-big-dark.svg">
-  <img src="../assets/bench-big-light.svg" width="800" alt="Seconds to copy 11 TB between S3 buckets on one machine. Rayferry 77, s3p 468.">
+  <img src="../assets/bench-big-light.svg" width="800" alt="Seconds to copy 11 TB between S3 buckets on one machine. Rayferry 77, s3p 468, rclone 1,201.">
 </picture>
 
 | Tool | How | Seconds | Rayferry is |
 |---|---|---|---|
 | **Rayferry** | its defaults | 77 (73-126) | |
 | s3p 3.7.2 | 500 copies at once, its default | 468 (453-495) | 6.1x faster |
+| rclone 1.76.1 | 64 transfers; its default is 4 | 1,201 | 16x faster |
+| rclone 1.76.1 | 4 transfers, its default | stopped at 30 min, 62 of 640 files copied | |
+| AWS CLI 1.46.3 | its defaults | stopped at 30 min, 35 of 640 files copied | |
+| s3sync 1.65.0 | 256 workers; its default is 16 | stopped at 30 min, 0 of 640 files copied | |
 | s5cmd 2.3.0 | 256 workers, its default | can't | |
 
-Rayferry and s3p ran three times each. S3 copies at most 5 GB in one request, so a larger file has
+Rayferry and s3p ran three times each, and the rest once. When s3sync was stopped it was partway
+through 256 of the files and hadn't finished any. S3 copies at most 5 GB in one request, so a larger file has
 to be copied in parts. s5cmd doesn't do that inside S3: in an earlier run, on 16 December 2026, it
 copied none of these files.
 
 ### A million files of mixed sizes
 
-<!-- chart mixed: A million files between S3 buckets in 268 seconds on one machine | 1,052,042 files from under 64 KB to 50 GB, 1.2 TB in all. Each tool on the same m6i.8xlarge. Shorter is better. -->
+<!-- chart mixed: A million files between S3 buckets in 268 seconds on one machine | 1,052,042 files from under 64 KB to 50 GB, 1.2 TB in all. Each tool on one m6i.8xlarge. Shorter is better. -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-mixed-dark.svg">
-  <img src="../assets/bench-mixed-light.svg" width="800" alt="Seconds to copy a million files between S3 buckets on one machine. Rayferry 268, s5cmd 441 without 37 files of 588 GB, s3p 443.">
+  <img src="../assets/bench-mixed-light.svg" width="800" alt="Seconds to copy a million files between S3 buckets on one machine. Rayferry 268, s5cmd 441 without 37 files of 588 GB, s3p 443, s3sync 872, rclone 2,109.">
 </picture>
 
 | Tool | How | Seconds | Missing | Rayferry is |
@@ -64,9 +73,15 @@ copied none of these files.
 | **Rayferry** | its defaults | 268 (221-315) | none | |
 | s3p 3.7.2 | 500 copies at once, its default | 443 (441-445) | none | 1.7x faster |
 | s5cmd 2.3.0 | 256 workers, its default | 441 (436-446) | 37 files, 588 GB | |
+| s3sync 1.65.0 | 256 workers; its default is 16 | 872 | none | 3.3x faster |
+| rclone 1.76.1 | 64 transfers; its default is 4 | 2,109 | none | 7.9x faster |
+| AWS CLI 1.46.3 | its defaults | stopped at 60 min, 34,930 of 1,052,042 files copied | | |
+| rclone 1.76.1 | 4 transfers, its default | stopped at 60 min, 19,050 of 1,052,042 files copied | | |
 
-Each tool ran twice, so each time is the average of two. s5cmd failed on the 37 files over 5 GB,
-which hold 588 of the 1,215 GB.
+Rayferry, s3p and s5cmd ran twice each, so each of their times is the average of two, and the rest
+ran once. s5cmd failed on the 37 files over 5 GB, which hold 588 of the 1,215 GB. For about nine of
+the AWS CLI's 60 minutes, a test of copying to a local disk ran on another machine, reading from
+another folder of the same bucket.
 
 ## Eight machines
 
@@ -160,7 +175,7 @@ TB); and 1,052,042 files we generated, from under 64 KB to 50 GB (1.2 TB).
 
 We timed each command from start to exit, with the tools already installed, and counted the copied
 files after the clock stopped. A tool that was still running after 30 minutes on the 11 TB, or an
-hour on the mixed set, was stopped, and the table says how much it had copied. Rayferry ran with
+hour on the other sets, was stopped, and the table says how much it had copied. Rayferry ran with
 its defaults. We gave the other tools more requests at once where their guides suggest it, and
 [`benchmarks/baselines.py`](../benchmarks/baselines.py) has every setting.
 

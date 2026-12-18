@@ -28,7 +28,7 @@ the machine you're on.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bench-big-dark.svg">
-  <img src="assets/bench-big-light.svg" width="800" alt="Seconds to copy 11 TB between S3 buckets on one machine. Rayferry 77, s3p 468.">
+  <img src="assets/bench-big-light.svg" width="800" alt="Seconds to copy 11 TB between S3 buckets on one machine. Rayferry 77, s3p 468, rclone 1,201.">
 </picture>
 
 Other sizes and setups, including the ones where another tool won:
