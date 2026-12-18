@@ -1,7 +1,8 @@
 # When things fail
 
 Rerun the same command. That is the recovery step for nearly everything: it lists both sides,
-skips what's finished, and continues open uploads from the parts that arrived.
+skips what's finished, and continues open uploads from the parts that arrived. A large file it had
+begun on a local disk is copied again from the start: a power loss can undo parts written there.
 
 This works because a file only appears under its final name once it is complete. Filesystems get a
 temporary file that is renamed at the end, and object stores get an upload that is completed at the
@@ -21,8 +22,8 @@ of files your filters now leave out wait for a run that includes them.
 
 | Event | Response |
 |---|---|
-| Timeout, dropped connection, 5xx | Retries with random, growing waits: 8 attempts, within 10 minutes. |
-| Throttling (429, 503 SlowDown) | Waits as long as the store asks, if that is within those 10 minutes, and sends that store fewer requests. |
+| Timeout, dropped connection, 5xx | Retries with random, growing waits, when listing as when copying: 8 attempts, within 10 minutes. |
+| Throttling (429, 503 SlowDown) | Waits as long as the store asks, if that is within those 10 minutes, and when copying sends that store fewer requests. |
 | More than 20% of a node's requests failing | Pauses the node, then gives it one piece of work at a time until one goes well. Throttling doesn't count: that is about the store. |
 | A worker or node is lost, or a node loses a mount | The work runs again elsewhere. Parts already uploaded are kept. |
 | Out of memory | Lowers that node's memory estimate at once and runs the work again. |
