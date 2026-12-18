@@ -32,7 +32,7 @@ import baselines  # beside this script
 import pyarrow.fs as pafs
 import pyarrow.parquet as pq
 import ray
-from baselines import RUNNERS, landed, listing
+from baselines import RUNNERS, _on, landed, listing
 from ray import cloudpickle
 from wipe import wipe
 
@@ -113,6 +113,17 @@ def trace(timeline: str) -> str:
                     for r in rows[::max(1, len(rows) // 20)])
 
 
+KEEP = False  # leave the destination as the last run left it: a sync with nothing to copy
+DROP = False  # empty every node's page cache first, so a local source is read from its disk
+
+
+def drop_caches() -> None:
+    cmd = ["sudo", "-n", "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"]
+    codes = ray.get([_on(node, subprocess.call, cmd) for node in alive_nodes()])
+    if any(codes):
+        print(f"could not empty the page cache: exit codes {codes}", flush=True)
+
+
 def run(method: str, src: str, dst: str, extra: list[str], expected: int) -> dict[str, Any]:
     try:
         return measure(method, src, dst, extra, expected)
@@ -123,7 +134,10 @@ def run(method: str, src: str, dst: str, extra: list[str], expected: int) -> dic
 
 def measure(method: str, src: str, dst: str, extra: list[str], expected: int,
             ) -> dict[str, Any]:
-    wipe(dst)
+    if not KEEP:
+        wipe(dst)
+    if DROP:
+        drop_caches()
     with Sampler() as sampler:
         started = time.monotonic()
         if method in RAYFERRY:
@@ -181,6 +195,10 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--out", required=True)
     parser.add_argument("--rayferry-args", default="", help="extra flags for rayferry runs")
+    parser.add_argument("--keep", action="store_true",
+                        help="don't empty the destination before each run, nor after the last")
+    parser.add_argument("--drop-caches", action="store_true",
+                        help="empty the page cache on every node before each run")
     parser.add_argument("--timeout", type=float, default=3600.0,
                         help="seconds a command-line tool may run; what landed still counts")
     args = parser.parse_args()
@@ -192,6 +210,8 @@ def main() -> None:
         parser.error(f"unknown methods: {', '.join(sorted(unknown))}")
     expected = len(listing(args.src))
     baselines.TIMEOUT = args.timeout
+    global KEEP, DROP
+    KEEP, DROP = args.keep, args.drop_caches
     baselines.install(methods)
     for rep in range(args.repeats):
         for method in methods[rep % len(methods):] + methods[:rep % len(methods)]:
@@ -204,7 +224,8 @@ def main() -> None:
             if "summary" in row:
                 print(f"  {row['summary'].pop('trace')}", flush=True)
             save(args.out, {"args": vars(args), "runs": rows})
-    wipe(args.dst)
+    if not KEEP:
+        wipe(args.dst)
     print(table(rows))
 
 

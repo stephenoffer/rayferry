@@ -208,6 +208,11 @@ def run_s5cmd(src: str, dst: str) -> dict[str, Any]:
                           dst.rstrip("/") + "/"])}
 
 
+def run_s5cmd_sync(src: str, dst: str) -> dict[str, Any]:
+    return {"exit": _run([tool("s5cmd"), "--numworkers", "256", "sync", src.rstrip("/") + "/*",
+                          dst.rstrip("/") + "/"])}
+
+
 def _s5cmd_commands(lines: list[str]) -> int:
     path = f"/tmp/s5cmd-{uuid.uuid4().hex}.txt"
     with open(path, "w") as f:
@@ -231,6 +236,10 @@ def run_s5cmd_nodes(src: str, dst: str) -> dict[str, Any]:
 
 def run_awscli(src: str, dst: str) -> dict[str, Any]:
     return {"exit": _run([aws_path(), "s3", "cp", "--recursive", "--only-show-errors", src, dst])}
+
+
+def run_awscli_sync(src: str, dst: str) -> dict[str, Any]:
+    return {"exit": _run([aws_path(), "s3", "sync", "--only-show-errors", src, dst])}
 
 
 def run_awscli_tuned(src: str, dst: str) -> dict[str, Any]:
@@ -431,6 +440,7 @@ def run_naive(src: str, dst: str) -> dict[str, Any]:
 
 RUNNERS: dict[str, Callable[[str, str], dict[str, Any]]] = {
     "s5cmd": on_worker(run_s5cmd), "s5cmd-nodes": run_s5cmd_nodes,
+    "s5cmd-sync": on_worker(run_s5cmd_sync), "awscli-sync": on_worker(run_awscli_sync),
     "awscli": on_worker(run_awscli), "awscli-tuned": on_worker(run_awscli_tuned),
     "rclone": on_worker(lambda src, dst: run_rclone(src, dst, *RCLONE)),
     "rclone-default": on_worker(run_rclone),
@@ -446,8 +456,9 @@ RUNNERS: dict[str, Callable[[str, str], dict[str, Any]]] = {
 }
 _programs = {name: (lambda name=name: tool(name)) for name in RELEASES}
 NEEDS: dict[str, Callable[[], str]] = {
-    "awscli": aws_path, "awscli-tuned": aws_path, "s3p": s3p_path, "gcloud": gcloud_path,
+    "awscli": aws_path, "awscli-tuned": aws_path, "awscli-sync": aws_path, "s3p": s3p_path,
+    "gcloud": gcloud_path,
     **{m: _programs[m.split("-")[0]] for m in (
-        "s5cmd", "s5cmd-nodes", "rclone", "rclone-default", "rclone-stream", "s3sync",
+        "s5cmd", "s5cmd-nodes", "s5cmd-sync", "rclone", "rclone-default", "rclone-stream", "s3sync",
         "juicefs", "juicefs-nodes", "juicefs-nodes-32", "juicefs-nodes-default")},
 }
