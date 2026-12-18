@@ -29,6 +29,8 @@ from rayferry.roots import confirm, leads_inside, local_root
 from rayferry.worker import patiently
 
 BUDGET = 20_000  # keys one task lists before handing the rest back
+FIRST = 1_000  # what the first task lists: one page, so that copying begins at once
+GROW = 4  # what is handed back is listed with this many times the budget, up to BUDGET
 LEAP = 999  # keys listed at a time beside a source page: one request, on S3 and on GCS
 CLOCK_SLACK = 5.0  # seconds that the clocks of two stores, and of the driver, may differ
 WALK_CHUNK = 16  # directories handed to one follow-up task
@@ -347,11 +349,11 @@ def starts(b: Backend, cfg: ScanConfig) -> list[Work]:
     # A folder at a time, too, where case does not count: two names that differ only in case, or
     # folders above them that do, are then found side by side.
     if not b.caps.seekable or cfg.case_insensitive:
-        return [Work(dirs=("",))]
+        return [Work(dirs=("",), budget=FIRST)]
     if cfg.single:  # just the keys around that name
         return [Work(lo=cfg.single[:-1], hi=cfg.single, ranged=True)]
     if cfg.files is None:
-        return [Work(dirs=("",), ranged=True)]
+        return [Work(dirs=("",), ranged=True, budget=FIRST)]
     names = sorted(n for n in cfg.files if shown(n) == n  # others no key can be
                    and len(f"{b.prefix}/{n}".encode()) <= b.caps.key_limit)
     return [Work(names=tuple(names[i:i + NAMES]), ranged=True)
@@ -361,7 +363,12 @@ def starts(b: Backend, cfg: ScanConfig) -> list[Work]:
 def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
           split: bool = True) -> Iterator[Page]:
     """List a piece of work up to its budget, one directory or one range of keys at a time,
-    and add what remains of it to left. split: a huge directory need not come as one page."""
+    and add what remains of it to left. split: a huge directory need not come as one page.
+
+    The first piece lists one page (or, walking, folders up to that many names, each whole), and
+    what it hands back lists with ever larger budgets: while it listed 20,000 keys, 4 to 5
+    seconds of S3 pages, no copying could begin."""
+    more_budget = min(BUDGET, work.budget * GROW)
     if work.names:
         yield Page(_among(b, "", list(work.names)), [])
         return
@@ -372,7 +379,7 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
     if work.ranged:
         files, more = patiently(b, b.list_range, work.lo, work.hi, work.budget)
         if more:
-            left += [Work(lo=lo, hi=hi, ranged=True, budget=work.budget)
+            left += [Work(lo=lo, hi=hi, ranged=True, budget=more_budget)
                      for lo, hi in pieces(files[0].rel, files[-1].rel, work.hi)]
         yield Page(files, [])
         return
@@ -381,7 +388,7 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
     while stack and listed < work.budget and time.monotonic() < deadline:
         at = stack.pop()
         files, dirs, more = patiently(b, b.list_some, at, rest, SPLIT if split else 1 << 62)
-        left += [Work(dirs=(at,), budget=work.budget, rest=part) for part in more]
+        left += [Work(dirs=(at,), budget=more_budget, rest=part) for part in more]
         dirs = [d for d in dirs if not _under(d, cfg.skip, cfg)
                 and (cfg.folders is None or d in cfg.folders)]
         if cfg.case_insensitive:
@@ -393,7 +400,7 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
         rest = ()
         listed += len(files)
         stack.extend(dirs)
-    left += [Work(dirs=tuple(stack[i:i + WALK_CHUNK]), budget=work.budget)
+    left += [Work(dirs=tuple(stack[i:i + WALK_CHUNK]), budget=more_budget)
              for i in range(0, len(stack), WALK_CHUNK)]
 
 
