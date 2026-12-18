@@ -66,7 +66,9 @@ every step that the newest version of each file still exists.
 ## Moves
 
 `move` deletes a source file only after its copy has been written. With `--verify checksum` the copy
-must pass its check first. If the source can't be deleted, because of permissions or a hold, that
+must pass its check first. A copy goes in place only if its source is still the version that was
+read, which costs one look at the source per file. Without that, a task given up as lost that wakes
+up later could put an old version over a newer copy whose source the move had already deleted. If the source can't be deleted, because of permissions or a hold, that
 file is reported and the rest of the move goes on.
 
 If a source file was replaced after it was copied, the new one is kept and reported.

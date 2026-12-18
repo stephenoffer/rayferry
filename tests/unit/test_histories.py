@@ -135,7 +135,7 @@ class World:
 
     def execute(self, ops: list[Op]) -> list[OpResult]:
         unit = Unit(0, 0, ops, 1, *self.specs, self.verify, no_clobber=False,
-                    ops_rate=float("inf"), predicted=1.0)
+                    ops_rate=float("inf"), predicted=1.0, move=self.move)
         return cast(Any, worker.run_unit)._function(unit).results
 
     def send(self, pick: Pick) -> None:
@@ -251,6 +251,31 @@ def test_no_history_loses_what_the_user_wrote(data: st.DataObject, verify: bool,
                 getattr(world, event)()
             world.check()
         world.settle()
+
+
+@pytest.mark.parametrize("size", [0, 8])
+def test_a_unit_given_up_that_writes_late_does_not_undo_a_move(tmp_path: Path,
+                                                               size: int) -> None:
+    """Found by the test above. A unit given up for lost wrote an old version over the newer
+    copy, after the move had deleted the newer version's source. An empty file is not read, so
+    nothing at all checked that its source was still the version it copied."""
+    def first(options: list[Any]) -> Any:
+        return options[0]
+
+    world = World(tmp_path, move=True, how="streamed", verify=False)
+    world.write("a", size)
+    world.look()
+    world.send(first)
+    world.lose(first)  # its node seems to have died, and it is sent again later
+    world.write("a", 16)
+    world.crash()  # a new run: it copies the newer version, and will delete its source
+    world.look()
+    world.send(first)
+    world.report(first)
+    world.echo(first)  # the first unit had not died after all
+    world.check()
+    world.settle()
+    assert peek(world.dst / "a") == (2, 16)
 
 
 @pytest.mark.parametrize("careful", [True, False])

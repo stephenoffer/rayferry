@@ -335,7 +335,8 @@ class Dispatcher:
         self.uid += 1
         unit = Unit(self.uid, cand.queue, cand.ops, cand.threads, self.src.spec, self.dst.spec,
                     self.verify, self.cfg.overwrite == "never", 2 * rate or math.inf,
-                    cand.seconds, nc, memory, node.id, cand.demand.get(self.capped, math.inf))
+                    cand.seconds, nc, memory, node.id, cand.demand.get(self.capped, math.inf),
+                    self.plan.move)
         self._launch(Flight(unit, cand, now, self.model.unit_scale(cand.queue)), node)
         self.explore_until = self.explore_until or now + 2 * TARGET
 
