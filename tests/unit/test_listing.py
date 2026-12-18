@@ -58,6 +58,26 @@ def test_listings_pause_while_enough_files_are_ready(monkeypatch: pytest.MonkeyP
     assert started == [0, 0, 1, 1, 0]
 
 
+def test_a_run_with_nothing_to_copy_lists_wider(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A copy into a destination that had all 47,342 files ran at most four listings on its one
+    node, and took 14 seconds to find there was nothing to do. While nothing waits to be
+    copied, the listing is all a run does."""
+    monkeypatch.setattr(listing, "NodeAffinitySchedulingStrategy", lambda *_, **__: None)
+    task = SimpleNamespace(remote=lambda *_: ("table", f"info{len(lst.running)}"))
+    monkeypatch.setattr(listing, "scan_task", SimpleNamespace(options=lambda **_: task))
+    lst = Listing(cast(Any, None), cast(Any, None), ScanConfig("always", 0),
+                  cast(Any, SimpleNamespace(queues=Queues())), cast(Any, None))
+    nodes = [cast(Any, SimpleNamespace(id=n)) for n in "ab"]
+    for wide, started in ((False, 4), (True, 2 * listing.WIDE)):
+        lst.running.clear()
+        lst.todo = [Work() for _ in range(100)]
+        lst.step(nodes, wide=wide)
+        assert len(lst.running) == started
+    lst.running.clear()
+    lst.step(nodes, cpus=3, wide=True)  # and never more than --max-cpus leaves free
+    assert len(lst.running) == 3
+
+
 def test_a_listing_whose_files_are_lost_with_their_node_is_made_again(
         monkeypatch: pytest.MonkeyPatch) -> None:
     """They stayed on the node that had listed them until they were needed. If it was lost

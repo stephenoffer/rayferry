@@ -251,7 +251,8 @@ class Dispatcher:
         cpus = self._left()
         if self.max_cpus and self.plan.waits():
             cpus = min(cpus, self._for_listing() - len(self.listing.running))
-        self.listing.step([n for n in self.nodes.values() if n.alive], cpus)
+        self.listing.step([n for n in self.nodes.values() if n.alive], cpus,
+                          wide=not self.plan.waits())
 
     def _num_cpus(self, cand: Candidate, node: cluster.Node) -> float:
         """The unit's share of the node, but no more than we may ever hold there."""
