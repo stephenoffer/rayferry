@@ -223,14 +223,22 @@ Rayferry's driver beside it. Every tool was told both regions. Three runs each.
 | Tool | How | Seconds | Missing | Rayferry is |
 |---|---|---|---|---|
 | JuiceFS 1.4.2 sync | streams, 256 threads | 91 (91-92) | none | 1.5x slower |
-| **Rayferry** | its defaults: S3 makes the copy | 138 (136-204) | none | |
+| **Rayferry** | its defaults then: S3 makes the copy | 138 (136-204) | none | |
 | s3sync 1.65.0 | S3 makes the copy, 256 workers | 308 (294-323) | none | 2.2x faster |
 | rclone 1.76.1 | streams, 64 transfers | 381 (357-384) | none | 2.8x faster |
 | s5cmd 2.3.0 | 256 workers, its default | 813 (813-824) | 1 file | 5.9x faster |
 | AWS CLI 1.46.3 | its defaults | stopped at 30 min | about 35,000 files | |
 
 Here JuiceFS, which streams every byte through the machine, was faster than every tool that had S3
-make the copy.
+make the copy. So we timed Rayferry streaming too, against JuiceFS again, in a second job:
+
+| Tool | How | Seconds | Rayferry is |
+|---|---|---|---|
+| **Rayferry** | streams, its default between regions now | 79 (78-89) | |
+| JuiceFS 1.4.2 sync | streams, 256 threads | 90 (90-91) | 1.1x faster |
+
+Rayferry streams between regions by default since then. [Stores](stores.md#copies-inside-one-store)
+says when it lets the store make the copy.
 
 ## From a local disk to S3
 
@@ -286,8 +294,7 @@ job and $1 per million files.
 
 ## When to use something else
 
-When every byte has to pass through eight machines, JuiceFS was faster, and between two AWS regions
-too. From S3 to a local disk on
+When every byte has to pass through eight machines, JuiceFS was faster. From S3 to a local disk on
 one machine, JuiceFS was, though it doesn't wait for the disk, and from a local disk to S3, s3sync
 was. For a few small files the other tools were all quicker, and for a sync that finds nothing to
 copy s3sync, JuiceFS and s5cmd were, with s3sync among the quickest in both.
@@ -316,11 +323,12 @@ Rayferry was timed on 17 December 2026, at commit `9116e57`. The races between c
 disk, of small copies, of syncs, inside Google Cloud Storage with Google Cloud making the copy, and
 between AWS regions ran on 18 December with Rayferry at commit `d67d719`, from the benchmark scripts
 at `ad1872c` or `360e0ba`. The copy inside Google Cloud Storage with every byte through the machine
-ran with Rayferry at `f2ccb64`, from the scripts at `23985b5`. Those three script commits came to the
-main branch with #30. The Google Cloud machines were an n2-standard-32
-with an n2-standard-8 driver, in us-central1, and the small copies and syncs ran on the
-m6id.8xlarge, like the local disk. The copy from S3 to a local disk was timed again on 18 December,
-at commit `de797cc`, which adds #25 to the code of `d67d719`.
+ran with Rayferry at `f2ccb64`, from the scripts at `23985b5`. Those three script commits came to
+the main branch with #30. Rayferry streamed between regions in a second job, at `650f733` with
+`--server-side never`, which is what it now does there by default. The Google Cloud machines were an
+n2-standard-32 with an n2-standard-8 driver, in us-central1, and the small copies and syncs ran on
+the m6id.8xlarge, like the local disk. The copy from S3 to a local disk was timed again on 18
+December, at commit `de797cc`, which adds #25 to the code of `d67d719`.
 
 ## Run them yourself
 

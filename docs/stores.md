@@ -125,13 +125,19 @@ Three gaps are left:
 With `--server-side auto`, the default, the store does the copying when it can and the bytes never
 reach your machines. That happens when:
 
-- from S3 to S3 with the same endpoint, profile, role and customer encryption key, unless the source
-  is anonymous
+- from S3 to S3 with the same endpoint, profile, role and customer encryption key, in the same
+  region, unless the source is anonymous
 - from one Google Cloud Storage bucket to another, as the same account
 - within one Azure account
 - between filesystems, where Linux copies inside the kernel
 
 A `move` within one filesystem is a rename. Everything else streams through the cluster.
+
+Between two AWS regions Rayferry streams, because S3's own copy was slower: one m6i.8xlarge
+streamed 50 GB from us-west-2 to us-east-1 in 79 seconds, where S3 took 138. AWS charges the same
+for moving the data either way, as long as your cluster is in one of the two regions. From a third
+region, streaming pays that charge twice. Where S3 doesn't say which region a bucket is in, it
+makes the copy as before.
 
 ## Checksums
 

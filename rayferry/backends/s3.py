@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import os
 import re
@@ -23,6 +24,7 @@ from botocore.credentials import (
     DeferredRefreshableCredentials,
 )
 from botocore.exceptions import (
+    BotoCoreError,
     ClientError,
     CredentialRetrievalError,
     HTTPClientError,
@@ -457,10 +459,27 @@ class S3:
                 raise
 
     def can_copy_from(self, src: object) -> bool:
-        # Only an anonymous read of a public source is known to work, not our identity's.
+        # Only an anonymous read of a public source is known to work, not our identity's. Between
+        # regions S3 copies more slowly than one node streams: 50 GB from us-west-2 to us-east-1
+        # took 138 s against 79, and the transfer costs the same.
         return (isinstance(src, S3) and src.endpoint_url == self.endpoint_url
                 and src.identity == self.identity and src.sse_c == self.sse_c
-                and not src.anonymous)
+                and not src.anonymous
+                and (src.bucket_region == self.bucket_region
+                     or not (src.bucket_region and self.bucket_region)))
+
+    @functools.cached_property
+    def bucket_region(self) -> str | None:
+        """Where the bucket is, as S3 says in its answer to a HEAD of it, a refusal included.
+        None where nothing says, as other stores with S3's API may not."""
+        try:
+            answer = self.client.head_bucket(Bucket=self.bucket)
+        except ClientError as exc:
+            answer = dict(exc.response)
+        except BotoCoreError:  # no credentials or no network: decide nothing on it
+            return None
+        return answer.get("ResponseMetadata", {}).get("HTTPHeaders", {}).get(
+            "x-amz-bucket-region")
 
     def _source(self, src: S3, rel: str, version: str | None) -> dict[str, Any]:
         kw: dict[str, Any] = {"CopySource": {"Bucket": src.bucket, "Key": src.key(rel)}}
