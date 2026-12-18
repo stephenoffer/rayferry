@@ -532,7 +532,6 @@ def test_a_fixed_baseline_learns_nothing(sim: Sim, monkeypatch: pytest.MonkeyPat
     units were sized by it."""
     monkeypatch.setattr("rayferry.dispatch.ABLATE", frozenset({"adapt"} if fixed else ()))
     d, _ = sim()
-    d.plan.add(small(4000))
 
     def state() -> tuple[Any, ...]:
         node = d.nodes["0"]
@@ -542,6 +541,8 @@ def test_a_fixed_baseline_learns_nothing(sim: Sim, monkeypatch: pytest.MonkeyPat
     d._share()
     before = state()
     for now in range(1, 4):
+        # New files each time: one unit can take thousands, and they could all go at once.
+        d.plan.add([FileMeta(f"{now}/{i}", 32 * 1024, version="v") for i in range(20_000)])
         d._fill(now)
         assert d.flights
         for ref, flight in list(d.flights.items()):
