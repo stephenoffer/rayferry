@@ -35,6 +35,14 @@ rayferry copy s3://my-data/train gs://my-backup/train
 No cluster? It runs on the machine you're on. Stopped halfway? Run the same command again and it
 picks up where it left off.
 
+## How it works
+
+<img src="assets/architecture.gif" width="800" alt="Animation of a copy from Amazon S3 to Google Cloud Storage. Ray tasks compare both listings, the driver batches small files and splits large ones into parts, and three Ray nodes copy them in parallel while reporting back to the driver.">
+
+This is a copy from S3 to Google Cloud Storage. When both ends are in the same store, the store can
+do the copying itself, and the bytes never reach your nodes. [More on how it
+works](docs/how-it-works.md).
+
 ## What it does
 
 - Copies, moves and mirrors data between S3, Google Cloud Storage, Azure Blob Storage, local disks,
