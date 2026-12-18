@@ -21,7 +21,7 @@ All are keyword-only. Those with a command-line twin behave [the same way](cli.m
 | `max_delete` | `None` | With `mirror`, delete nothing if more files than this would go. |
 | `overwrite` | `"if-different"` | Or `"never"`, `"always"`. |
 | `verify` | `"size"` | Or `"checksum"`. |
-| `server_side` | `"auto"` | Or `"never"`. |
+| `server_side` | `"auto"` | Or `"never"` or `"always"`, as `--server-side`. |
 | `include`, `exclude` | `()` | Lists of globs, or a single one. |
 | `min_size`, `max_size` | `0`, `None` | Bytes. |
 | `min_age`, `max_age` | `None` | Seconds. |

@@ -57,7 +57,7 @@ def _parser() -> argparse.ArgumentParser:
         c.add_argument("--overwrite", choices=("never", "if-different", "always"),
                        default="if-different")
         c.add_argument("--verify", choices=("size", "checksum"), default="size")
-        c.add_argument("--server-side", choices=("auto", "never"), default="auto")
+        c.add_argument("--server-side", choices=("auto", "never", "always"), default="auto")
         c.add_argument("--max-gbps", type=float, help="cap on total bandwidth, Gbit/s")
         c.add_argument("--state-dir", help="where run state goes (a path or URI)")
         c.add_argument("--profile", help="learned performance profile to load and save")

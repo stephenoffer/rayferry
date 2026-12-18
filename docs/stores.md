@@ -134,10 +134,14 @@ reach your machines. That happens when:
 A `move` within one filesystem is a rename. Everything else streams through the cluster.
 
 Between two AWS regions Rayferry streams, because S3's own copy was slower: one m6i.8xlarge
-streamed 50 GB from us-west-2 to us-east-1 in 79 seconds, where S3 took 138. AWS charges the same
-for moving the data either way, as long as your cluster is in one of the two regions. From a third
-region, streaming pays that charge twice. Where S3 doesn't say which region a bucket is in, it
-makes the copy as before.
+streamed 50 GB from us-west-2 to us-east-1 in 79 seconds, where S3 took 138. Where S3 doesn't say
+which region a bucket is in, S3 makes the copy as before.
+
+Streaming can cost more. A cluster in private subnets reaches a bucket in another region through
+a NAT gateway, which charges for every GB it carries, while S3's own copy sends only the request.
+A cluster in a third region pays for the data leaving one region and then the other. A small
+machine may also stream more slowly than S3 copies. In those cases, `--server-side always` has S3
+make the copy wherever it can.
 
 ## Checksums
 

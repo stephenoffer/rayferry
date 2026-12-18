@@ -459,14 +459,16 @@ class S3:
                 raise
 
     def can_copy_from(self, src: object) -> bool:
-        # Only an anonymous read of a public source is known to work, not our identity's. Between
-        # regions S3 copies more slowly than one node streams: 50 GB from us-west-2 to us-east-1
-        # took 138 s against 79, and the transfer costs the same.
+        # Only an anonymous read of a public source is known to work, not our identity's.
         return (isinstance(src, S3) and src.endpoint_url == self.endpoint_url
                 and src.identity == self.identity and src.sse_c == self.sse_c
-                and not src.anonymous
-                and (src.bucket_region == self.bucket_region
-                     or not (src.bucket_region and self.bucket_region)))
+                and not src.anonymous)
+
+    def streams_faster_from(self, src: object) -> bool:
+        """Whether one node streams faster than S3 copies: between regions, where 50 GB from
+        us-west-2 to us-east-1 took S3 138 s and a node 79. Not where a region is unknown."""
+        return (isinstance(src, S3) and bool(src.bucket_region and self.bucket_region)
+                and src.bucket_region != self.bucket_region)
 
     @functools.cached_property
     def bucket_region(self) -> str | None:
