@@ -58,11 +58,13 @@ _RANGE = 1 | 2 | 4  # SYNC_FILE_RANGE_WAIT_BEFORE | _WRITE | _WAIT_AFTER
 
 
 def _sync_part(fd: int, offset: int, length: int, network: bool) -> None:
-    """Write one part's bytes to disk before it counts as done. fsync would also wait for every
-    other part that threads are writing into the same file: each waited for all the others, and
-    a run's network sat idle for seconds at a time. The file's size went to disk when it was
-    made, and all of it does again before it gets its name. Network filesystems, and systems
-    without sync_file_range, get fsync."""
+    """Send one part's bytes to the disk and wait for them, before it counts as done. fsync would
+    also wait for every other part that threads are writing into the same file: each waited for
+    all the others, and a run's network sat idle for seconds at a time. sync_file_range writes
+    neither the file's metadata nor the drive's cache, so a power loss or a kernel crash can
+    still lose such a part: the whole file is fsynced before it gets its name, and a later run
+    starts an unfinished one over (Plan._usable). Network filesystems, and systems without
+    sync_file_range, get fsync."""
     if _LIBC is None or network:
         os.fsync(fd)
         return

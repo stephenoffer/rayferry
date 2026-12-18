@@ -97,7 +97,11 @@ class Plan:
 
     def _usable(self, old: dict[str, Any], f: FileMeta) -> bool:
         """Whether an upload left open can go on: it is of this very version of the file, was
-        made as this run would make it, and its parts follow on from each other."""
+        made as this run would make it, and its parts follow on from each other. Not one to a
+        local disk: its parts went to the disk by range, which a power loss or a kernel crash
+        can undo after they were recorded as done, and the file would be placed with holes."""
+        if self.route.dst_ep.startswith("file://") and not self.route.dst_net:
+            return False
         crcs = any(crc is not None for _, crc in old["done"].values())  # 0.1 did not say
         ends = 0
         for i, (n, (start, end)) in enumerate(sorted((int(n), r) for n, r in old["parts"].items())):
