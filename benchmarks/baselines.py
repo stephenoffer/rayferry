@@ -81,10 +81,12 @@ RELEASES = {
                 "79648a0a67145bf42ca4e8336578c13a5bbc9a0bd34df340b3b93dac1e975247"),
     "node": ("https://nodejs.org/dist/v26.15.0/node-v26.15.0-linux-x64.tar.gz",
              "a531f5c08156828506cb0db029ef0ed4c4411482a2961763bcb1408ff2dbc0c0"),
-    # Google publishes a checksum only for its latest archive, which was 595.0.0.
-    "gcloud": ("https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/"
+    # Google's download page gives a checksum for its latest archive only, which changes. This is
+    # the SHA-256 of the 595.0.0 archive whose MD5 matched the one Google's storage keeps for it,
+    # 10Xn3XPTQZ6t/tvT/fxBiQ== (gs://cloud-sdk-release).
+    "gcloud": ("https://storage.googleapis.com/cloud-sdk-release/"
                "google-cloud-cli-595.0.0-linux-x86_64.tar.gz",
-               "f753f7f907002d1af745f53751e016b96f240e756bb27d939274e018d58d0b2d"),
+               "74261a128caf8741c2b6aefff463cc452d2d39c0ece612b8d105a50526853134"),
 }
 AWSCLI = "awscli[crt]==1.46.3"
 RCLONE = ("--transfers", "64", "--checkers", "64")
