@@ -1,7 +1,8 @@
 # When things fail
 
 Rerun the same command. That is the recovery step for nearly everything: it lists both sides,
-skips what's finished, and continues open uploads from the parts that arrived.
+skips what's finished, and continues open uploads from the parts that arrived. A large file it had
+begun on a local disk is copied again from the start: a power loss can undo parts written there.
 
 This works because a file only appears under its final name once it is complete. Filesystems get a
 temporary file that is renamed at the end, and object stores get an upload that is completed at the

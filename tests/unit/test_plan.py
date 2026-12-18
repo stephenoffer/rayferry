@@ -385,6 +385,19 @@ def test_an_upload_that_does_not_fit_this_run_is_started_over(setup: Setup,
     assert [op.kind for op in plan.queues.meta] == [OpKind.ABORT] and plan.waiting
 
 
+def test_an_upload_to_a_local_disk_is_started_over(tmp_path: Path) -> None:
+    """Its parts went to the disk by range, which a power loss or a kernel crash can undo after
+    they were recorded as done: a resumed run that kept them could place a file with holes."""
+    state = State(Spec(str(tmp_path / "state")), "s3://a", "file:///d", {})
+    route = replace(ROUTE, dst_ep="file:///d", dst_net=False)
+    plan = Plan(route, cast(Any, Source()), state, Ledger(state), move=False, verify=True)
+    state.upload_opened("big", "old", 300 * MiB, "v1", (), crc=True)
+    state.part_started("big", 1, 0, 100 * MiB)
+    state.part_done("big", 1, "e1", 7)
+    plan.add([FileMeta("big", 300 * MiB, version="v1")])
+    assert [op.kind for op in plan.queues.meta] == [OpKind.ABORT] and plan.waiting
+
+
 def test_bytes_an_earlier_attempt_sent_are_counted_apart(setup: Setup) -> None:
     """They were in no count: a resumed run's progress stopped short of its end, and dropping
     the upload took them off what this run had copied."""
