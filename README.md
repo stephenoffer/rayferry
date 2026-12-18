@@ -17,7 +17,7 @@ between S3 buckets in 51 seconds, with no settings to tune first.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bench-faster-dark.svg">
-  <img src="assets/bench-faster-light.svg" width="800" alt="How many times as fast Rayferry was as the fastest other tool we tried, on one machine. 11 TB between S3 buckets: 6.1 times. 100,000 files from S3 to Google Cloud Storage: 5.4 times. Google Cloud Storage to S3: 3.6 times. 1.1 TB between S3 buckets: 2.6 times. A million files between S3 buckets: 1.7 times.">
+  <img src="assets/bench-faster-light.svg" width="800" alt="How many times as fast Rayferry was as the fastest other tool we tried, on one machine. 11 TB between S3 buckets: 6.1 times. 100,000 files from S3 to Google Cloud Storage: 5.4 times. Google Cloud Storage to S3: 3.6 times. 1.1 TB between S3 buckets: 2.6 times. 50 GB inside Google Cloud Storage: 1.9 times. A million files between S3 buckets: 1.7 times.">
 </picture>
 
 In every race above, Rayferry beat each tool we tried, by up to 6x. We counted the files after
