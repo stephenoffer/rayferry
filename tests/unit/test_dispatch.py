@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -130,6 +131,37 @@ def test_requests_served_are_counted_where_they_are_timed() -> None:
     assert d._served("s3://src", "r") == 0.0
     d.route.copy = True
     assert d._served("s3://src", "r") == pytest.approx(100, rel=0.01)
+
+
+def slowed(ep: str, side: str, used: dict[str, float]) -> Any:
+    """A dispatcher whose work against one endpoint, with no estimates yet, has just slowed down
+    with no node estimate full."""
+    d, _ = learner()
+    sig = Signal()
+    for _ in range(20):  # warm, at the model's pace
+        sig.add(1.0, 1.0, 100)
+        sig.tick()
+    sig.add(3.0, 1.0, 100)  # then three times slower
+    d.ep_sig, d.route, d.blocked = {(ep, side): sig}, SimpleNamespace(dst_ep=ep, copy=False), set()
+    d.ep_res = {f"{ep}|{side}|{k}": Resource(math.inf, floor=1.0) for k in ("ops", "bytes")}
+    d.ep_used = {f"{ep}|{side}|{k}": v for k, v in used.items()}
+    d.ep_users = dict.fromkeys(d.ep_used, 16)
+    d._step_endpoints(0.0, binding=False)
+    return d
+
+
+def test_a_slowdown_of_large_writes_limits_bytes_not_requests() -> None:
+    """Sixteen units writing 64 MiB pieces to a local disk, 7 requests a second: setting the
+    disk's request rate from them held the small files after them to one unit at a time."""
+    d = slowed("file:///data", "w", {"ops": 7.0, "bytes": 7.0 * 2**26})
+    assert math.isinf(d.ep_res["file:///data|w|ops"].cap)
+    assert d.ep_res["file:///data|w|bytes"].cap == pytest.approx(0.85 * 7.0 * 2**26)
+
+
+def test_a_slowdown_of_small_writes_limits_requests_not_bytes() -> None:
+    d = slowed("s3://dst", "w", {"ops": 2000.0, "bytes": 2000.0 * 2**16})
+    assert d.ep_res["s3://dst|w|ops"].cap == pytest.approx(0.85 * 2000.0)
+    assert math.isinf(d.ep_res["s3://dst|w|bytes"].cap)
 
 
 def test_a_lost_node_gets_no_more_work_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
