@@ -68,7 +68,10 @@ every step that the newest version of each file still exists.
 `move` deletes a source file only after its copy has been written. With `--verify checksum` the copy
 must pass its check first. A copy goes in place only if its source is still the version that was
 read, which costs one look at the source per file. Without that, a task given up as lost that wakes
-up later could put an old version over a newer copy whose source the move had already deleted. If the source can't be deleted, because of permissions or a hold, that
+up later could put an old version over a newer copy whose source the move had already deleted. For a
+file under 256 MB the look comes just before the file is written out, so a task that stalls in the
+middle of that one write could still land late. That needs the source to be changed, copied again
+and deleted while the write is under way. If the source can't be deleted, because of permissions or a hold, that
 file is reported and the rest of the move goes on.
 
 If a source file was replaced after it was copied, the new one is kept and reported.
