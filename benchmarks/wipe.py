@@ -35,6 +35,10 @@ def wipe(uri: str) -> None:
         bucket, _, prefix = uri.removeprefix("s3://").partition("/")
         _wipe_s3(bucket, prefix)
         return
+    if uri.startswith("gs://"):  # pyarrow deletes one object at a time: minutes per 10,000
+        bucket, _, prefix = uri.removeprefix("gs://").partition("/")
+        _wipe_gcs(bucket, prefix)
+        return
     fs, path = pafs.FileSystem.from_uri(uri)
     if not path.strip("/"):
         raise ValueError(f"{uri}: refusing to delete all of it")
@@ -64,6 +68,29 @@ def _wipe_s3(bucket: str, prefix: str) -> None:
         if not batches:
             return
     raise RuntimeError(f"s3://{bucket}/{prefix}: objects left after {PASSES} passes")
+
+
+def _wipe_gcs(bucket: str, prefix: str) -> None:
+    from google.cloud import storage  # only where a Google Cloud bucket is wiped
+
+    if not prefix.strip("/"):
+        raise ValueError(f"gs://{bucket}: refusing to delete a whole bucket")
+    prefix = prefix.strip("/") + "/"
+
+    def drop(names: list[str]) -> None:
+        client = storage.Client()  # a batch belongs to its client: one each, for the threads
+        for i in range(0, len(names), 100):  # the most one batch request takes
+            with client.batch(raise_exception=False):
+                for name in names[i:i + 100]:
+                    client.bucket(bucket).blob(name).delete()
+
+    for _ in range(PASSES):
+        names = [b.name for b in storage.Client().list_blobs(bucket, prefix=prefix)]
+        if not names:
+            return
+        with ThreadPoolExecutor(16) as pool:
+            list(pool.map(drop, [names[i:i + 1000] for i in range(0, len(names), 1000)]))
+    raise RuntimeError(f"gs://{bucket}/{prefix}: objects left after {PASSES} passes")
 
 
 def abort_uploads(s3: Any, bucket: str, prefix: str, keys: Container[str] | None = None) -> None:

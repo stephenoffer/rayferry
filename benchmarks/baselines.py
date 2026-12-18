@@ -85,11 +85,20 @@ RELEASES = {
                 "79648a0a67145bf42ca4e8336578c13a5bbc9a0bd34df340b3b93dac1e975247"),
     "node": ("https://nodejs.org/dist/v26.15.0/node-v26.15.0-linux-x64.tar.gz",
              "a531f5c08156828506cb0db029ef0ed4c4411482a2961763bcb1408ff2dbc0c0"),
+    # Google's download page gives a checksum for its latest archive only, which changes. This is
+    # the SHA-256 of the 595.0.0 archive whose MD5 matched the one Google's storage keeps for it,
+    # 10Xn3XPTQZ6t/tvT/fxBiQ== (gs://cloud-sdk-release).
+    "gcloud": ("https://storage.googleapis.com/cloud-sdk-release/"
+               "google-cloud-cli-595.0.0-linux-x86_64.tar.gz",
+               "74261a128caf8741c2b6aefff463cc452d2d39c0ece612b8d105a50526853134"),
 }
 AWSCLI = "awscli[crt]==1.46.3"
 RCLONE = ("--transfers", "64", "--checkers", "64")
 JUICEFS = ("--threads", "256", "--list-threads", "16", "--list-depth", "3")
 S3P = ("s3p@3.7.2", "--before=2026-12-01")  # the date settles its dependencies' versions
+# Where the two buckets are, when they differ: each tool is told in its own way. The job sets
+# these, so they reach the nodes that run the tools.
+SRC_REGION, DST_REGION = os.environ.get("BENCH_SRC_REGION"), os.environ.get("BENCH_DST_REGION")
 TIMEOUT: float | None = None  # seconds a method may run (set by run_bench)
 GRACE = 30.0  # seconds it then has to end by itself
 TIMED_OUT = 124  # the exit code `timeout` uses
@@ -145,6 +154,15 @@ def s3p_path() -> str:
         subprocess.run([f"{TOOLS}/node/bin/npm", "install", "--prefix", home, "--ignore-scripts",
                         "--no-audit", "--no-fund", *S3P], check=True, timeout=600, env=_s3p_env())
     return f"{home}/node_modules/.bin/s3p"
+
+
+def gcloud_path() -> str:
+    """The Google Cloud CLI, whole: its gcloud is a script that runs the rest of the SDK."""
+    if not os.path.exists(f"{TOOLS}/google-cloud-sdk/bin/gcloud"):
+        os.makedirs(TOOLS, exist_ok=True)
+        with tarfile.open(fileobj=io.BytesIO(_fetch("gcloud"))) as tar:
+            tar.extractall(TOOLS, filter="data")
+    return f"{TOOLS}/google-cloud-sdk/bin/gcloud"
 
 
 def _s3p_env() -> dict[str, str]:
@@ -239,9 +257,19 @@ def in_own_process(method: str) -> Callable[[str, str], dict[str, Any]]:
         [sys.executable, os.path.abspath(__file__), method, src, dst])}
 
 
-def run_s5cmd(src: str, dst: str) -> dict[str, Any]:
-    return {"exit": run_command([tool("s5cmd"), "--numworkers", "256", "cp",
+def _regions(src_flag: str, dst_flag: str) -> list[str]:
+    return [*([src_flag, SRC_REGION] if SRC_REGION else []),
+            *([dst_flag, DST_REGION] if DST_REGION else [])]
+
+
+def run_s5cmd(src: str, dst: str, command: str = "cp") -> dict[str, Any]:
+    return {"exit": run_command([tool("s5cmd"), "--numworkers", "256", command,
+                                 *_regions("--source-region", "--destination-region"),
                                  src.rstrip("/") + "/*", dst.rstrip("/") + "/"])}
+
+
+def run_s5cmd_sync(src: str, dst: str) -> dict[str, Any]:
+    return run_s5cmd(src, dst, "sync")
 
 
 def _s5cmd_commands(lines: list[str]) -> int:
@@ -265,9 +293,14 @@ def run_s5cmd_nodes(src: str, dst: str) -> dict[str, Any]:
     return {"exit": max(codes, key=abs, default=0)}  # one killed by a signal has a negative code
 
 
-def run_awscli(src: str, dst: str, env: dict[str, str] | None = None) -> dict[str, Any]:
-    return {"exit": run_command([aws_path(), "s3", "cp", "--recursive", "--only-show-errors",
-                                 src, dst], env)}
+def run_awscli(src: str, dst: str, env: dict[str, str] | None = None,
+               command: tuple[str, ...] = ("cp", "--recursive")) -> dict[str, Any]:
+    return {"exit": run_command([aws_path(), "s3", *command, "--only-show-errors",
+                                 *_regions("--source-region", "--region"), src, dst], env)}
+
+
+def run_awscli_sync(src: str, dst: str) -> dict[str, Any]:
+    return run_awscli(src, dst, command=("sync",))
 
 
 def run_awscli_tuned(src: str, dst: str) -> dict[str, Any]:
@@ -278,22 +311,46 @@ def run_awscli_tuned(src: str, dst: str) -> dict[str, Any]:
     return run_awscli(src, dst, {**os.environ, "AWS_CONFIG_FILE": config})
 
 
-def _rclone_target(uri: str) -> str:
-    return ":s3:" + uri.removeprefix("s3://") if uri.startswith("s3://") else uri
+def _rclone_target(uri: str, region: str | None = None) -> str:
+    """An on-the-fly remote. With a region, each side has its own, so rclone streams the bytes
+    between them: it copies inside S3 only within one remote. A public bucket is read with no
+    credentials, written as anonymous@bucket, as pyarrow takes it."""
+    if uri.startswith("s3://anonymous@"):
+        return (f":s3,provider=AWS,env_auth=false,region={region or 'us-west-2'}:"
+                + uri.removeprefix("s3://anonymous@"))
+    if uri.startswith("gs://anonymous@"):
+        return ":gcs,anonymous=true:" + uri.removeprefix("gs://anonymous@")
+    if uri.startswith("s3://") and region:
+        return f":s3,region={region}:" + uri.removeprefix("s3://")
+    for scheme, remote in (("s3://", ":s3:"), ("gs://", ":gcs:")):
+        if uri.startswith(scheme):
+            return remote + uri.removeprefix(scheme)
+    return uri
 
 
 def run_rclone(src: str, dst: str, *flags: str) -> dict[str, Any]:
     env = {**os.environ, "RCLONE_S3_PROVIDER": "AWS", "RCLONE_S3_ENV_AUTH": "true",
-           "RCLONE_S3_REGION": os.environ.get("AWS_REGION", "us-east-1")}
-    return {"exit": run_command([tool("rclone"), "copy", _rclone_target(src),
-                                 _rclone_target(dst), *flags], env)}
+           "RCLONE_S3_REGION": os.environ.get("AWS_REGION", "us-east-1"),
+           # The machine's own credentials, and buckets that have no per-object ACLs.
+           "RCLONE_GCS_ENV_AUTH": "true", "RCLONE_GCS_BUCKET_POLICY_ONLY": "true"}
+    return {"exit": run_command([tool("rclone"), "copy", _rclone_target(src, SRC_REGION),
+                                 _rclone_target(dst, DST_REGION), *flags], env)}
 
 
 def run_s3sync(src: str, dst: str) -> dict[str, Any]:
-    inside = ["--server-side-copy"] if dst.startswith("s3://") else []
-    return {"exit": run_command([tool("s3sync"), *inside, "--worker-size", "256",
-                                 "--max-parallel-uploads", "32", src.rstrip("/") + "/",
-                                 dst.rstrip("/") + "/"])}
+    inside = ["--server-side-copy"] if src.startswith("s3://") and dst.startswith("s3://") else []
+    return {"exit": run_command([tool("s3sync"), *inside,
+                                 *_regions("--source-region", "--target-region"),
+                                 "--worker-size", "256", "--max-parallel-uploads", "32",
+                                 src.rstrip("/") + "/", dst.rstrip("/") + "/"])}
+
+
+def run_gcloud(src: str, dst: str) -> dict[str, Any]:
+    """gcloud storage at its defaults, which pick processes and threads from the machine."""
+    return {"exit": run_command([gcloud_path(), "storage", "cp", "--recursive",
+                                 "--verbosity=error", src.rstrip("/") + "/*",
+                                 dst.rstrip("/") + "/"],
+                                {**os.environ, "CLOUDSDK_CORE_DISABLE_PROMPTS": "1"})}
 
 
 def run_s3p(src: str, dst: str) -> dict[str, Any]:
@@ -312,7 +369,17 @@ def run_juicefs(src: str, dst: str, workers: list[str] | None = None,
         env["PATH"] = f"{_remote_shell()}:{env.get('PATH', '')}"
         cluster = ["--worker", ",".join(workers)]
     return {"exit": run_command([tool("juicefs"), "sync", *flags, *cluster,
-                                 src.rstrip("/") + "/", dst.rstrip("/") + "/"], env)}
+                                 _juicefs_target(src, SRC_REGION),
+                                 _juicefs_target(dst, DST_REGION)], env)}
+
+
+def _juicefs_target(uri: str, region: str | None) -> str:
+    """JuiceFS takes a bucket's region in its address, and no account for a public bucket."""
+    uri = uri.rstrip("/").replace("://anonymous@", "://") + "/"
+    if uri.startswith("s3://") and region:
+        bucket, _, rest = uri.removeprefix("s3://").partition("/")
+        return f"s3://{bucket}.s3.{region}.amazonaws.com/{rest}"
+    return uri
 
 
 def run_juicefs_nodes(src: str, dst: str, flags: Iterable[str] = JUICEFS) -> dict[str, Any]:
@@ -457,11 +524,12 @@ PIPELINES: dict[str, Callable[[str, str], None]] = {
 }
 RUNNERS: dict[str, Callable[[str, str], dict[str, Any]]] = {
     "s5cmd": on_worker(run_s5cmd), "s5cmd-nodes": run_s5cmd_nodes,
+    "s5cmd-sync": on_worker(run_s5cmd_sync), "awscli-sync": on_worker(run_awscli_sync),
     "awscli": on_worker(run_awscli), "awscli-tuned": on_worker(run_awscli_tuned),
     "rclone": on_worker(lambda src, dst: run_rclone(src, dst, *RCLONE)),
     "rclone-default": on_worker(run_rclone),
     "rclone-stream": on_worker(lambda src, dst: run_rclone(src, dst, *RCLONE, "--disable", "copy")),
-    "s3sync": on_worker(run_s3sync), "s3p": on_worker(run_s3p),
+    "s3sync": on_worker(run_s3sync), "s3p": on_worker(run_s3p), "gcloud": on_worker(run_gcloud),
     "juicefs": on_worker(run_juicefs), "juicefs-nodes": run_juicefs_nodes,
     "juicefs-nodes-32": lambda src, dst: run_juicefs_nodes(
         src, dst, ("--threads", "32", *JUICEFS[2:])),
@@ -471,9 +539,10 @@ RUNNERS: dict[str, Callable[[str, str], dict[str, Any]]] = {
 }
 _programs = {name: (lambda name=name: tool(name)) for name in RELEASES}
 NEEDS: dict[str, Callable[[], str]] = {
-    "awscli": aws_path, "awscli-tuned": aws_path, "s3p": s3p_path,
+    "awscli": aws_path, "awscli-tuned": aws_path, "awscli-sync": aws_path, "s3p": s3p_path,
+    "gcloud": gcloud_path,
     **{m: _programs[m.split("-")[0]] for m in (
-        "s5cmd", "s5cmd-nodes", "rclone", "rclone-default", "rclone-stream", "s3sync",
+        "s5cmd", "s5cmd-nodes", "s5cmd-sync", "rclone", "rclone-default", "rclone-stream", "s3sync",
         "juicefs", "juicefs-nodes", "juicefs-nodes-32", "juicefs-nodes-default")},
 }
 

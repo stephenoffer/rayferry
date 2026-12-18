@@ -119,6 +119,9 @@ def shape(rows: list[dict[str, float]], dim: str) -> dict[str, float]:
 
 
 def run_rayferry(src: str, dst: str, ablate: str, extra: list[str]) -> dict[str, Any]:
+    if src.startswith("gs://anonymous@"):  # pyarrow's way to say it; rayferry takes an option
+        src, extra = "gs://" + src.removeprefix("gs://anonymous@"), [*extra, "--src-opt",
+                                                                       "anonymous=true"]
     state = f"/tmp/rayferry-bench-state-{uuid.uuid4().hex}"
     code = baselines.run_command(
         [sys.executable, "-m", "rayferry.cli", "copy", src, dst, "--state-dir", state, "-q",
@@ -141,6 +144,17 @@ def trace(timeline: str) -> str:
             if str(r.get("endpoint") or "").endswith("|w|ops")]
     return " ".join(f"{r['t']:.0f}s:{r['units']}u/{r['used']:.0f}"
                     for r in rows[::max(1, len(rows) // 20)])
+
+
+KEEP = False  # leave the copy for the next run: a sync with nothing to copy
+DROP = False  # empty every node's page cache first, so a local source is read from its disk
+
+
+def drop_caches() -> None:
+    cmd = ["sudo", "-n", "sh", "-c", "sync; echo 3 > /proc/sys/vm/drop_caches"]
+    codes = ray.get([baselines._on(node, subprocess.call, cmd) for node in alive_nodes()])
+    if any(codes):
+        print(f"could not empty the page cache: exit codes {codes}", flush=True)
 
 
 def start(method: str, src: str, dst: str, extra: list[str]) -> dict[str, Any]:
@@ -183,7 +197,10 @@ def run(method: str, *args: Any) -> dict[str, Any]:
 
 def measure(method: str, src: str, dst: str, extra: list[str], expected: dict[str, int],
             crc_from: str = "") -> dict[str, Any]:
-    wipe(dst)
+    if not KEEP:
+        wipe(dst)
+    if DROP:
+        drop_caches()
     with Sampler() as sampler:
         started = time.monotonic()
         result = start(method, src, dst, extra)
@@ -268,6 +285,11 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--out", required=True)
     parser.add_argument("--rayferry-args", default="", help="extra flags for rayferry runs")
+    parser.add_argument("--keep", action="store_true",
+                        help="don't empty the destination between runs, as for a sync that "
+                             "finds nothing to copy")
+    parser.add_argument("--drop-caches", action="store_true",
+                        help="empty the page cache on every node before each run")
     parser.add_argument("--timeout", type=float, default=3600.0,
                         help="seconds a method may run; what landed still counts")
     parser.add_argument("--crc-from", default="", metavar="SOURCE",
@@ -285,6 +307,8 @@ def main() -> None:
     if not (expected := listing(args.src)):
         parser.error(f"{args.src} has no files")
     baselines.TIMEOUT = args.timeout
+    global KEEP, DROP
+    KEEP, DROP = args.keep, args.drop_caches
     baselines.install(methods)
     made = made_with()
     try:

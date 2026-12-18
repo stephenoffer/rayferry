@@ -51,7 +51,10 @@ def crcs(root_uri: str, pieces: list[Piece]) -> list[int]:
 
 def listing(uri: str) -> dict[str, int]:
     """Every file under uri and its size; nothing if there is no such place."""
-    fs, root = pafs.FileSystem.from_uri(uri.rstrip("/"))
+    if uri.startswith("gs://anonymous@"):  # a public bucket, from a machine with no account there
+        fs, root = pafs.GcsFileSystem(anonymous=True), uri.removeprefix("gs://anonymous@").rstrip("/")
+    else:
+        fs, root = pafs.FileSystem.from_uri(uri.rstrip("/"))
     infos = fs.get_file_info(pafs.FileSelector(root, recursive=True, allow_not_found=True))
     return {i.path[len(root) + 1:]: i.size or 0 for i in infos if i.type == pafs.FileType.File}
 
