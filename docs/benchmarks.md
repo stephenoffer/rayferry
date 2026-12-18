@@ -6,8 +6,28 @@ it copied the same 11 TB in 77 seconds, where the fastest other tool we tried, s
 Each time is the median of several runs, with the range after it. Within each set of files the tools
 took turns on the same machines, and we compared every copy with its source afterward, so a tool
 that left files behind shows it. The slowest tools ran once each, in a later job on the same kind
-of machine, and were stopped if they hadn't finished in 30 or 60 minutes. All of Rayferry's times are for commit `9116e57`. [How we
+of machine, and were stopped if they hadn't finished in 30 or 60 minutes. Rayferry's times are for
+commit `9116e57`, and for `d67d719` in the races added on 18 December. [How we
 measured](#how-we-measured) has the versions, settings and machines.
+
+## At a glance
+
+<!-- chart faster: Times faster than the fastest other tool we tried | One machine each, two to eight runs per tool. Longer is better. -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-faster-dark.svg">
+  <img src="../assets/bench-faster-light.svg" width="800" alt="How many times as fast Rayferry was as the fastest other tool we tried, on one machine. 11 TB between S3 buckets: 6.1 times. 100,000 files from S3 to Google Cloud Storage: 5.4 times. Google Cloud Storage to S3: 3.6 times. 1.1 TB between S3 buckets: 2.6 times. A million files between S3 buckets: 1.7 times.">
+</picture>
+
+| Copy | Rayferry | Fastest other tool | Their time | Times faster |
+|---|---|---|---|---|
+| 11 TB between S3 buckets | 77 s | s3p | 468 s | 6.1 |
+| 100,000 files, S3 to Google Cloud | 76 s | rclone | 409 s | 5.4 |
+| 26.5 GB, Google Cloud to S3 | 30 s | rclone | 107 s | 3.6 |
+| 1.1 TB between S3 buckets | 22.5 s | s3p | 58 s | 2.6 |
+| A million files between S3 buckets | 268 s | s3p | 443 s | 1.7 |
+
+These are the races Rayferry won. The rest of this page has every race we ran, including the ones
+where another tool was faster.
 
 ## One machine
 
@@ -139,6 +159,85 @@ seconds (295-300), against 272 when S3 made the copy.
 Here every byte comes down the network to the disk, and Rayferry came fifth of six. The files are
 a 50 GB sample of the mixed set, and each tool ran three times.
 
+## Between clouds
+
+Each copy ran on one machine in the destination's cloud, with Rayferry's driver beside it: an
+n2-standard-32 in Google Cloud's us-central1, or an m6i.8xlarge in AWS us-west-2. Both read public
+data, so the machines needed no account in the other cloud. Every tool ran three times.
+
+### From S3 to Google Cloud Storage
+
+The 100,000 files of ImageNet's test set, 13.6 GB, from `s3://ray-example-data` in us-west-2.
+
+| Tool | How | Seconds | Rayferry is |
+|---|---|---|---|
+| **Rayferry** | its defaults | 76 (75-78) | |
+| rclone 1.76.1 | 64 transfers; its default is 4 | 409 (371-412) | 5.4x faster |
+| JuiceFS 1.4.2 sync | 256 threads; its default is 10 | can't | |
+
+### From Google Cloud Storage to S3
+
+365 files, 26.5 GB, from Google's public samples at
+`gs://cloud-samples-data/ai-platform/built-in/image`.
+
+| Tool | How | Seconds | Rayferry is |
+|---|---|---|---|
+| **Rayferry** | its defaults | 30 (30-31) | |
+| rclone 1.76.1 | 64 transfers; its default is 4 | 107 (74-152) | 3.6x faster |
+| JuiceFS 1.4.2 sync | 256 threads; its default is 10 | can't | |
+
+JuiceFS asks for an account in a bucket's cloud even when the bucket is public, and these machines
+had none there.
+
+## Inside Google Cloud Storage
+
+The 50 GB sample, 47,342 files, written to a Google Cloud bucket and copied to another folder of it
+on one n2-standard-32, with every byte passing through the machine. Three runs each.
+
+| Tool | How | Seconds | Rayferry is |
+|---|---|---|---|
+| **Rayferry, told to stream** | every byte through the machine | 73 (54-107) | |
+| JuiceFS 1.4.2 sync | 256 threads; its default is 10 | 364 (364-492) | 5x faster |
+
+Copies that Google Cloud makes itself, against `gcloud storage` and rclone, are still being timed.
+
+## From a local disk to S3
+
+The 50 GB sample, from the NVMe disk of one m6id.8xlarge to S3, with the page cache emptied before
+each run so every tool read from the disk. Three runs each.
+
+| Tool | How | Seconds | Missing | Rayferry is |
+|---|---|---|---|---|
+| s3sync 1.65.0 | 256 workers; its default is 16 | 36 (35-37) | none | 1.4x slower |
+| JuiceFS 1.4.2 sync | 256 threads; its default is 10 | 45 (45-45) | 66 to 71 files each run | |
+| **Rayferry** | its defaults | 51 (50-51) | none | |
+| s5cmd 2.3.0 | 256 workers, its default | 64 (64-64) | none | 1.3x faster |
+| rclone 1.76.1 | 64 transfers; its default is 4 | 115 (113-121) | none | 2.3x faster |
+| AWS CLI 1.46.3 | its defaults | 248 (243-250) | none | 4.9x faster |
+
+## Small copies
+
+One file of 1 MB, and 100 files of 1 MB, between two S3 folders on one m6id.8xlarge. Five runs each.
+Rayferry took 4 seconds every time. s5cmd, rclone, s3sync and JuiceFS took a second or less, and the
+AWS CLI one or two. Nearly all of Rayferry's 4 seconds go to starting up: loading, joining the Ray
+cluster and checking the machine.
+
+## A sync with nothing to copy
+
+Each tool first copied the 50 GB sample into a folder of its own, then ran the same command three
+more times. By then nothing was left to copy, so these times are for comparing the two sides.
+
+| Tool | Command | Seconds |
+|---|---|---|
+| s3sync 1.65.0 | its own, 256 workers | 1 (1-1) |
+| JuiceFS 1.4.2 | `sync`, 256 threads | 1 (1-1) |
+| s5cmd 2.3.0 | `sync`, 256 workers | 5 (5-6) |
+| **Rayferry** | `copy`, its defaults | 18 (18-19) |
+| rclone 1.76.1 | `copy`, 64 transfers | 104 (89-107) |
+
+s5cmd left one file out in all four of its runs. Rayferry sent no copies in these runs: its 18
+seconds went to starting up and comparing the two listings. The AWS CLI's runs were still going when this was written.
+
 ## What it costs
 
 | For 1.1 TB within one AWS region | You pay for | Price |
@@ -155,9 +254,10 @@ job and $1 per million files.
 
 ## When to use something else
 
-When every byte has to pass through your machines, as between two clouds, JuiceFS was faster on
-eight machines. From S3 to a local disk on one machine, JuiceFS, s3sync, s5cmd and rclone were
-all faster.
+When every byte has to pass through eight machines, JuiceFS was faster. From S3 to a local disk on
+one machine, JuiceFS, s3sync, s5cmd and rclone were all faster, and from a local disk to S3,
+s3sync was. For a few small files, or a sync that finds nothing to copy, the single-machine tools
+were quicker, with s3sync among the quickest in both.
 
 Rayferry is for copies inside a store, on one machine or many, for files over 5 GB, and for sets
 that mix a million small files with huge ones, without working out settings for each.
@@ -179,7 +279,10 @@ hour on the other sets, was stopped, and the table says how much it had copied. 
 its defaults. We gave the other tools more requests at once where their guides suggest it, and
 [`benchmarks/baselines.py`](../benchmarks/baselines.py) has every setting.
 
-Rayferry was timed on 17 December 2026, at commit `9116e57`.
+Rayferry was timed on 17 December 2026, at commit `9116e57`. The races between clouds, inside
+Google Cloud Storage, from a local disk, of small copies and of syncs ran on 18 December, at commit
+`d67d719`. Their Google Cloud machines were an n2-standard-32 with an n2-standard-8 driver, in
+us-central1, and the small copies and syncs ran on the m6id.8xlarge, like the local disk.
 
 ## Run them yourself
 
