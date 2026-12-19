@@ -12,7 +12,7 @@ from rayferry.backends.posixfs import Posix
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome, Spec
 from rayferry.model import Model
-from rayferry.pack import CHECK_PIECE, Route, candidate, cost_of
+from rayferry.pack import CHECK_PIECE, Route, candidate, cost_of, files_candidate
 from rayferry.plan import Plan
 from rayferry.scan import ScanConfig, _Collector, differs
 from rayferry.state import State
@@ -109,6 +109,15 @@ def test_a_check_asks_each_store_for_reads_and_its_node_for_both() -> None:
     cand = candidate(0, cost_of([Op(OpKind.CHECK, f, 0, f.size)], same, Model()), 1, same,
                      Model())
     assert cand.demand["s3://a|r|bytes"] == pytest.approx(2 * f.size / cand.seconds)
+
+
+def test_a_unit_of_pieces_is_sized_by_their_bytes(tmp_path: Path) -> None:
+    """Costed without their range, 300 large files made two units that took them all."""
+    p, _ = plan(tmp_path)
+    p.add([FileMeta(f"f{i}", 160 << 20, type_key="bin||") for i in range(300)])
+    q = next(i for i, n in enumerate(p.queues.count) if n)
+    cand = files_candidate(p.queues, q, ROUTE, Model(), 5.0, 3 << 30, 180e6)
+    assert cand.n < 300 and cand.seconds <= 30.0, (cand.n, cand.seconds)
 
 
 def test_a_checks_summary_line_and_command() -> None:

@@ -415,8 +415,10 @@ def files_candidate(queues: Queues, q: int, route: Route, model: Model, target: 
                     mem_budget: float, proc_cap: float, most: int = COPY_THREADS) -> Candidate:
     """A whole-file unit from queue q, costed from the queue's average file: O(1)."""
     count, head = queues.count[q], queues.files[q][0]
-    meta = head.file
-    sample = Op(head.kind, replace(meta, size=queues.bytes[q] // count) if meta else None)
+    meta, size = head.file, queues.bytes[q] // count
+    # A check's or a hash's bytes are its range: without one the sample was free, and the first
+    # two units took every file of a check between them.
+    sample = replace(head, file=replace(meta, size=size) if meta else None, start=0, end=size)
     one = op_cost(sample, route, model)
     k = threads_for(one, count, mem_budget, proc_cap, most)
     seconds = one[0] * model.unit_scale(q)
