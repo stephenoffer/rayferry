@@ -59,7 +59,7 @@ These work with `copy`, `move` and `sync`.
 |---|---|---|
 | `--overwrite if-different\|never\|always` | `if-different` | See below. |
 | `--verify size\|checksum` | `size` | `checksum` computes a CRC32C of every byte Rayferry reads. [What each store does with it](stores.md#checksums). |
-| `--server-side auto\|never` | `auto` | `auto` copies inside the store when both ends allow it. `never` sends every byte through the cluster. |
+| `--server-side auto\|never\|always` | `auto` | `auto` copies inside the store when both ends allow it, except between two S3 regions, where streaming was faster. `always` copies inside the store whenever it can. `never` sends every byte through the cluster. |
 | `--dry-run` | | List both sides and report counts and the first ten problems. Nothing is written, except that `sync` [lists what it would delete](#what-sync-deletes). |
 | `--max-cpus N` | all free CPUs | The most Ray CPUs to hold across the cluster, listing included. At least 1. |
 | `--max-gbps N` | no cap | The most bandwidth into the destination, in Gbit/s. Copies made inside an object store aren't limited: they don't use your network. |

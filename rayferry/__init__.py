@@ -181,7 +181,7 @@ def transfer(
         if profile and os.path.exists(profile):
             with open(profile) as f:
                 model.load_json(json.load(f))
-        route = make_route(source, target, move, server_side != "never")
+        route = make_route(source, target, move, server_side)
         dst_posix = local_root(dst_spec) is not None
         key_prefix = roots.dst if dst_posix else target.prefix
         cfg = ScanConfig(
@@ -250,7 +250,7 @@ def transfer(
 
 
 MODES = {"overwrite": ("if-different", "never", "always"), "verify": ("size", "checksum"),
-         "server_side": ("auto", "never"), "symlinks": ("follow", "skip")}
+         "server_side": ("auto", "never", "always"), "symlinks": ("follow", "skip")}
 
 
 def _check(move: bool, mirror: bool, modes: dict[str, str],
@@ -258,7 +258,8 @@ def _check(move: bool, mirror: bool, modes: dict[str, str],
     """Refuse options that make no sense. Most would have been taken for the default."""
     for name, chosen in modes.items():
         if chosen not in MODES[name]:
-            raise ValueError(f"{name} must be {' or '.join(MODES[name])}, not {chosen!r}")
+            *most, last = MODES[name]
+            raise ValueError(f"{name} must be {', '.join(most)} or {last}, not {chosen!r}")
     for name, value in limits.items():
         if value is None:
             continue

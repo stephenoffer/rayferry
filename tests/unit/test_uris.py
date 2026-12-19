@@ -6,11 +6,13 @@ from typing import Any
 import pytest
 from azure.core.exceptions import ServiceRequestError
 from botocore import UNSIGNED
+from botocore.stub import Stubber
 
 from rayferry.backends import open_backend
 from rayferry.backends.azure import Azure
 from rayferry.backends.s3 import S3
 from rayferry.meta import Spec
+from rayferry.plan import make_route
 
 
 def test_anonymous_s3_uri_reads_a_public_bucket_unsigned() -> None:
@@ -26,6 +28,31 @@ def test_anonymous_s3_uri_reads_a_public_bucket_unsigned() -> None:
     assert mine.client.meta.config.signature_version is not UNSIGNED
     # Our identity's access to a public bucket is unchecked, so copies from it are streamed.
     assert not mine.can_copy_from(public) and mine.can_copy_from(S3(Spec("s3://other/x")))
+
+
+def placed(name: str, region: str | None, refused: bool = False) -> S3:
+    """A bucket whose HEAD says where it is, or says nothing."""
+    store = S3(Spec(f"s3://{name}/x"))
+    meta = {"HTTPHeaders": {"x-amz-bucket-region": region} if region else {}}
+    stub = Stubber(store.client)
+    if refused:  # a HEAD it may not make still says where
+        stub.add_client_error("head_bucket", "403", http_status_code=403, response_meta=meta)
+    else:
+        stub.add_response("head_bucket", {"ResponseMetadata": meta}, {"Bucket": name})
+    stub.activate()
+    return store
+
+
+def test_buckets_in_two_regions_are_streamed_between_unless_told_otherwise() -> None:
+    """S3 made a copy of 50 GB from us-west-2 to us-east-1 in 138 s, where one node streamed it
+    in 79. A small node, or a cluster that pays per GB to leave its region, may still want S3's."""
+    west, east = placed("w", "us-west-2"), placed("e", "us-east-1", refused=True)
+    near, unknown = placed("n", "us-west-2"), placed("u", None)
+    assert not make_route(west, east, False, "auto").copy
+    assert make_route(west, east, False, "always").copy
+    assert not make_route(west, near, False, "never").copy
+    assert make_route(west, near, False, "auto").copy
+    assert make_route(east, unknown, False, "auto").copy  # where nothing says, S3 copies
 
 
 @pytest.mark.parametrize(("uri", "bucket", "prefix"), [

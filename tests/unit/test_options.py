@@ -26,7 +26,7 @@ def test_every_option_is_documented_and_every_documented_option_exists(
 
 @pytest.mark.parametrize(("kw", "says"), [
     ({"overwrite": "no"}, "overwrite must be"), ({"verify": "md5"}, "verify must be"),
-    ({"server_side": "off"}, "server_side must be auto or never, not 'off'"),
+    ({"server_side": "off"}, "server_side must be auto, never or always, not 'off'"),
     ({"symlinks": "keep"}, "symlinks must be"),
     ({"max_gbps": 0}, "max_gbps must be a finite number, more than 0, not 0"),
     ({"max_gbps": float("nan")}, "max_gbps"), ({"max_cpus": 0.5}, "max_cpus"),

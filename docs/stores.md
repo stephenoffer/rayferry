@@ -125,13 +125,23 @@ Three gaps are left:
 With `--server-side auto`, the default, the store does the copying when it can and the bytes never
 reach your machines. That happens when:
 
-- from S3 to S3 with the same endpoint, profile, role and customer encryption key, unless the source
-  is anonymous
+- from S3 to S3 with the same endpoint, profile, role and customer encryption key, in the same
+  region, unless the source is anonymous
 - from one Google Cloud Storage bucket to another, as the same account
 - within one Azure account
 - between filesystems, where Linux copies inside the kernel
 
 A `move` within one filesystem is a rename. Everything else streams through the cluster.
+
+Between two AWS regions Rayferry streams, because S3's own copy was slower: one m6i.8xlarge
+streamed 50 GB from us-west-2 to us-east-1 in 79 seconds, where S3 took 138. Where S3 doesn't say
+which region a bucket is in, S3 makes the copy as before.
+
+Streaming can cost more. A cluster in private subnets reaches a bucket in another region through
+a NAT gateway, which charges for every GB it carries, while S3's own copy sends only the request.
+A cluster in a third region pays for the data leaving one region and then the other. A small
+machine may also stream more slowly than S3 copies. In those cases, `--server-side always` has S3
+make the copy wherever it can.
 
 ## Checksums
 

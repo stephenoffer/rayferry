@@ -92,7 +92,7 @@ class World:
         src, dst = map(open_backend, specs)
         self.state = State(Spec(str(self.root / "state")), str(self.src), str(self.dst),
                            {"move": self.move})
-        route = make_route(src, dst, self.move, server_side=self.how == "copied")
+        route = make_route(src, dst, self.move, "always" if self.how == "copied" else "never")
         assert route.rename is self.move
         self.route = route if self.how == "renamed" else replace(
             route, rename=False, copy=self.how == "copied", copy_bytes=self.how == "copied")
