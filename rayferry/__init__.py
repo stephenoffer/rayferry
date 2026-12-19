@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 __version__ = "0.1.0"
-__all__ = ["TransferError", "check", "delete", "hashes", "transfer"]
+__all__ = ["TransferError", "check", "delete", "hashes", "rewrite", "transfer"]
 
 log = logging.getLogger("rayferry")
 
@@ -59,14 +59,15 @@ def _roots(src: str, dst: str, src_kind: str, folder: bool = False) -> Roots:
     return Roots(src, dst, single)
 
 
-def _overlaps(source: Any, target: Any, own: dict[str, Any], mirror: bool,
+def _overlaps(source: Any, target: Any, own: dict[str, Any], mirror: bool, itself: bool = False,
               ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """What to leave out of the source, and where in the destination nothing may be written:
-    each other, where one root lies inside the other, and this run's own files."""
+    each other, where one root lies inside the other, and this run's own files. itself: the
+    two are one place, as rewrite asks."""
     from rayferry.roots import within
 
     into, outer = within(target, source), within(source, target)
-    if into == "" or outer == "":
+    if (into == "" or outer == "") and not itself:
         raise ValueError("source and destination are the same place")
     if mirror and outer:  # from there, the source's own files are ones the source lacks
         raise ValueError("cannot sync: the source is inside the destination, so its own files "
@@ -201,6 +202,50 @@ def check(
                 files_from=files_from, max_cpus=max_cpus, max_connections=max_connections)
 
 
+STORES_THAT_COPY = ("rewrite copies objects onto themselves inside a store that copies, with "
+                    "your credentials: S3 or Google Cloud Storage")
+
+
+def rewrite(
+    uri: str,
+    *,
+    options: dict[str, str],
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Copy every object under uri that the filters select onto itself, inside its store, with
+    options as transfer's dst_options take them: storage_class, sse, kms_key_id, acl on S3;
+    storage_class, kms_key on Google Cloud Storage. Return the run summary.
+
+    Each object is copied as it was listed, with its metadata: one changed since is left as it
+    is now, and says so. With storage_class alone, objects already in that class are left, so a
+    rerun picks up where one stopped; other options rewrite everything again. Objects over 5
+    GiB are copied in parts. Archived objects are left out (restore them first). In a versioned
+    bucket every old version stays, and is billed.
+    """
+    if not options:
+        raise ValueError("rewrite needs something to change: a storage class, encryption or ACL")
+    if not uri.startswith(("s3://", "gs://")):
+        raise ValueError(STORES_THAT_COPY)
+    return _run(uri, uri, command="rewrite", overwrite="always", server_side="auto",
+                dst_options=options, include=include, exclude=exclude, symlinks="skip",
+                src_options=src_options, state_dir=state_dir, dry_run=dry_run,
+                progress=progress, min_size=min_size, max_size=max_size, min_age=min_age,
+                max_age=max_age, files_from=files_from, max_cpus=max_cpus,
+                max_connections=max_connections)
+
+
 ALGOS = ("crc32c", *sorted(hashlib.algorithms_guaranteed - {"shake_128", "shake_256"}))
 
 
@@ -291,6 +336,8 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         raise ValueError("mirror needs a source directory, not a single file")
     if (purge or hashing) and roots.single:
         raise ValueError(f"{command} takes a directory or a prefix, not a single file")
+    if command == "rewrite" and not (target.network and target.can_copy_from(source)):
+        raise ValueError(STORES_THAT_COPY)
     mode = cluster.connect()
     src_spec, dst_spec = Spec(roots.src, src_opts), Spec(roots.dst, dst_opts)
     source, target = open_backend(src_spec), open_backend(dst_spec)
@@ -299,7 +346,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     own = {"state directory": open_backend(where)}
     if profile:
         own["profile"] = open_backend(Spec(_normalize(profile)))
-    skip, reserved = _overlaps(source, target, own, mirror)
+    skip, reserved = _overlaps(source, target, own, mirror, itself=command == "rewrite")
     if dry_run and (move or mirror) and may_be_one(source, target):
         log.warning("source and destination may be one bucket under two names. A real run checks "
                     "that first, but a dry run writes nothing, so it cannot")
@@ -327,6 +374,8 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
             overwrite=overwrite, run_start=state.start, resumed=state.resumed, skip=skip,
             reserved=reserved, single=roots.single, dry_run=dry_run, move=move,
             mirror=mirror, purge=purge, check=check, checksum=checksum,
+            keep_class=(dst_options or {}).get("storage_class", "").lower() if (
+                command == "rewrite" and set(dst_options or {}) == {"storage_class"}) else "",
             dst_dirs=target.caps.dirs, max_key=target.caps.key_limit,
             dst_prefix_bytes=len(key_prefix.encode("utf-8", "surrogateescape")) + 1,
             max_object=target.caps.max_object,

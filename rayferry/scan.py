@@ -70,6 +70,7 @@ class ScanConfig:
     purge: bool = False  # rayferry delete: what is listed is deleted, not copied
     check: bool = False  # rayferry check: pairs are compared, nothing is copied
     checksum: bool = False  # and those alike by size and listing are read at both ends
+    keep_class: str = ""  # rayferry rewrite: objects in this storage class are as asked
     case_insensitive: bool = False
     dst_dirs: bool = False  # the destination's names are paths through directories
     max_key: int = 1024
@@ -171,6 +172,8 @@ def needs_copy(src: FileMeta, dst: FileMeta | None, cfg: ScanConfig) -> bool:
     """Whether the overwrite policy wants this file sent."""
     if dst is None or dst.special not in ("", "archived"):  # that one is there, in its own class
         return True
+    if cfg.keep_class and dst.type_key.split("|")[1] == cfg.keep_class:
+        return False
     if cfg.overwrite == "never":
         return False
     crcs = src.crc32c is not None and dst.crc32c is not None

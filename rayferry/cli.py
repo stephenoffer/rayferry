@@ -12,7 +12,16 @@ import sys
 import time
 from typing import IO, Any
 
-from rayferry import ALGOS, TransferError, __version__, check, delete, hashes, transfer
+from rayferry import (
+    ALGOS,
+    TransferError,
+    __version__,
+    check,
+    delete,
+    hashes,
+    rewrite,
+    transfer,
+)
 
 GB = 1e9
 SIZES = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40, "p": 1 << 50}
@@ -87,12 +96,18 @@ def _parser() -> argparse.ArgumentParser:
     h.add_argument("--algo", default="crc32c", metavar="A,B",
                    help=f"digests to make: any of {', '.join(ALGOS)}; or none, to only list "
                         "(default: crc32c)")
+    w = sub.add_parser("rewrite", help="copy every object under URI onto itself, with --set")
+    w.add_argument("uri")
+    w.add_argument("--set", type=pair, action="append", default=[], metavar="KEY=VALUE",
+                   help="what to change, as --dst-opt takes it: storage_class, sse, kms_key_id, "
+                        "acl (S3); storage_class, kms_key (GCS)")
+    w.add_argument("--dry-run", action="store_true", help="list and count, change nothing")
     d = sub.add_parser("delete", help="delete everything under URI that the filters select")
     d.add_argument("uri")
     d.add_argument("--max-delete", type=int, metavar="N",
                    help="delete nothing if there are more than N files")
     d.add_argument("--dry-run", action="store_true", help="list and count, delete nothing")
-    for c in (k, h, d):
+    for c in (k, h, w, d):
         c.add_argument("--state-dir", help="where run state goes (a path or URI)")
         c.add_argument("--max-cpus", type=float,
                        help="most Ray CPUs to hold across the cluster (default: all free)")
@@ -101,7 +116,7 @@ def _parser() -> argparse.ArgumentParser:
     for name, c in sub.choices.items():
         c.add_argument("--include", action="append", default=[], metavar="GLOB")
         c.add_argument("--exclude", action="append", default=[], metavar="GLOB")
-        if name != "delete":  # which follows no link: what it leads to is not under URI
+        if name not in ("delete", "rewrite"):  # links: what one leads to is not under URI
             c.add_argument("--symlinks", choices=("follow", "skip"), default="follow")
         c.add_argument("--min-size", type=size, default=0, help="skip smaller files (64K, 1G)")
         c.add_argument("--max-size", type=size, help="skip larger files")
@@ -204,6 +219,10 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
             summary = hashes(args.uri, algos=algos, symlinks=args.symlinks,
                              state_dir=args.state_dir, max_cpus=args.max_cpus,
                              max_connections=args.max_connections, **common)
+        elif args.command == "rewrite":
+            summary = rewrite(args.uri, options=dict(args.set), dry_run=args.dry_run,
+                              state_dir=args.state_dir, max_cpus=args.max_cpus,
+                              max_connections=args.max_connections, **common)
         elif args.command == "delete":
             summary = delete(args.uri, max_delete=args.max_delete, dry_run=args.dry_run,
                              state_dir=args.state_dir, max_cpus=args.max_cpus,
@@ -248,7 +267,8 @@ def describe(s: dict[str, Any], command: str = "copy") -> str:
         line = (f"rayferry: hashed {s['hashed']:,} files ({s['bytes'] / 1e9:,.1f} GB read) in "
                 f"{s['seconds']:,.0f} s; see {s['state_dir']}/hashes.parquet")
         return line + (f"; {s['failed']:,} failed: see failures.parquet" if s["failed"] else "")
-    verb = "would copy" if s.get("dry_run") else "copied"
+    verb = ("would rewrite" if s.get("dry_run") else "rewrote") if command == "rewrite" else (
+        "would copy" if s.get("dry_run") else "copied")
     planned = f"{s['files_planned']:,} files, {s['bytes_planned'] / GB:,.1f} GB"
     done = (f"{s['files']:,} files, {s['bytes'] / GB:,.1f} GB in {s['seconds']:,.0f} s "
             f"({s['bytes_per_s'] * 8 / GB:.2f} Gbit/s)")

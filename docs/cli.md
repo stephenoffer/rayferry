@@ -7,6 +7,7 @@ rayferry sync SRC DST [options]     copy, then delete what DST has and SRC lacks
 rayferry scan SRC [options]         list SRC and report what a copy would move
 rayferry check SRC DST [options]    compare SRC with DST: what is missing, different or extra
 rayferry hash URI [options]         digest every file under URI into hashes.parquet
+rayferry rewrite URI --set K=V      copy every object under URI onto itself, changed
 rayferry delete URI [options]       delete everything under URI that the filters select
 ```
 
@@ -49,6 +50,12 @@ List every file of a bucket with its MD5 and SHA-256:
 rayferry hash s3://data/train --algo md5,sha256 --state-dir s3://data/inventory
 ```
 
+Move logs older than 90 days to a cheaper storage class, in place:
+
+```bash
+rayferry rewrite s3://ours/logs --min-age 90d --set storage_class=GLACIER_IR
+```
+
 Delete last month's logs, but nothing at all if there turn out to be more than a million:
 
 ```bash
@@ -58,7 +65,7 @@ rayferry delete s3://ours/logs --include '*.log' --min-age 30d --max-delete 1000
 
 ## Choosing files
 
-These work with every command, including `scan`, `check`, `hash` and `delete`.
+These work with every command, including `scan`, `check`, `hash`, `rewrite` and `delete`.
 
 | Option | Meaning |
 |---|---|
@@ -159,6 +166,23 @@ over 256 MiB are read in pieces at once and the pieces' CRCs joined; other diges
 from start to end. `--algo none` reads nothing: the table is an inventory of the listing.
 `hash` takes the [filters](#choosing-files), `--symlinks`, `--max-cpus`, `--max-connections` and
 `--state-dir`. A rerun reads everything again.
+
+## Rewriting
+
+`rayferry rewrite URI --set KEY=VALUE` copies every object the filters select onto itself,
+inside its store, with what `--set` gives. It takes the destination options `--dst-opt` takes:
+`storage_class`, `sse`, `kms_key_id`, `acl` and `bucket_key` on S3; `storage_class` and `kms_key`
+on Google Cloud Storage. Other stores can't copy an object onto itself.
+
+Each object keeps its bytes, content type and metadata, and is copied only as it was listed:
+one written since is left as it is now, and says so in `failures.parquet`. Objects over 5 GiB
+are copied in parts, as copies inside a store are. With `storage_class` alone, objects already in
+that class are left, and counted as `same`, so a rerun goes on where one stopped; with anything
+else every object is copied again. Archived objects are left out: restore them first.
+
+A versioned bucket keeps every old version, and bills for it. `rewrite` takes the
+[filters](#choosing-files), `--dry-run`, `--max-cpus`, `--max-connections` and `--state-dir`,
+but not `--symlinks`.
 
 ## Deleting
 
