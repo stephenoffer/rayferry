@@ -16,7 +16,7 @@ Storage. [How we measured](#how-we-measured) has the versions, settings and mach
 <!-- chart faster: Times faster than the fastest other tool we tried | One machine each, two to eight runs per tool. Longer is better. -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-faster-dark.svg">
-  <img src="../assets/bench-faster-light.svg" width="800" alt="How many times as fast Rayferry was as the fastest other tool we tried, on one machine. 11 TB between S3 buckets: 6.1 times. 100,000 files from S3 to Google Cloud Storage: 5.4 times. Google Cloud Storage to S3: 3.6 times. 1.1 TB between S3 buckets: 2.6 times. 50 GB inside Google Cloud Storage: 1.9 times. A million files between S3 buckets: 1.7 times.">
+  <img src="../assets/bench-faster-light.svg" width="800" alt="How many times as fast Rayferry was as the fastest other tool we tried, on one machine. 11 TB between S3 buckets: 6.1 times. 100,000 files from S3 to Google Cloud Storage: 5.4 times. Google Cloud Storage to S3: 3.6 times. 1.1 TB between S3 buckets: 2.6 times. 50 GB inside Google Cloud Storage: 1.9 times. A million files between S3 buckets: 1.7 times. 50 GB between two AWS regions: 1.1 times.">
 </picture>
 
 | Copy | Rayferry | Fastest other tool | Their time | Times faster |
@@ -27,6 +27,7 @@ Storage. [How we measured](#how-we-measured) has the versions, settings and mach
 | 1.1 TB between S3 buckets | 22.5 s | s3p | 58 s | 2.6 |
 | 50 GB inside Google Cloud | 54 s | rclone | 105 s | 1.9 |
 | A million files between S3 buckets | 268 s | s3p | 443 s | 1.7 |
+| 50 GB between AWS regions | 79 s | JuiceFS | 90 s | 1.1 |
 
 These are the races Rayferry won. The rest of this page has every race we ran, including the ones
 where another tool was faster.
