@@ -327,6 +327,19 @@ def test_keys_numbered_within_folders_are_listed_side_by_side(
     assert sorted(seen) == sorted(names) and by_density >= 10
 
 
+def test_ten_thousand_folders_make_a_few_dozen_ranges() -> None:
+    """One task a folder would make ten thousand tasks of a key each, where a range across
+    many folders lists a thousand keys a request."""
+    names = [f"d{i:05d}/x" for i in range(10_000)]
+    store = Listed(names)
+    [work] = starts(cast(Any, store), CFG)
+    left: list[Work] = []
+    list(pages(cast(Any, store), work, CFG, left))
+    assert 32 <= len(left) <= 64
+    seen, _ = rounds(store, 1000, 20_000)
+    assert sorted(seen) == names
+
+
 @pytest.mark.parametrize("ranged", [True, False])
 def test_the_first_listing_is_one_page_and_what_it_hands_back_lists_more(
         ranged: bool, tmp_path: Path) -> None:

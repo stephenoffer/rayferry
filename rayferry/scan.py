@@ -31,6 +31,7 @@ from rayferry.worker import patiently
 BUDGET = 20_000  # keys one task lists before handing the rest back
 FIRST = 1_000  # what the first task lists: one page, so that copying begins at once
 GROW = 4  # what is handed back is listed with this many times the budget, up to BUDGET
+FOLDERS = 64  # most folder names one split of a range uses, spread over those found
 LEAP = 999  # keys listed at a time beside a source page: one request, on S3 and on GCS
 CLOCK_SLACK = 5.0  # seconds that the clocks of two stores, and of the driver, may differ
 WALK_CHUNK = 16  # directories handed to one follow-up task
@@ -152,8 +153,24 @@ def by_folder(b: Backend, first: str, last: str, hi: str | None) -> list[tuple[s
             break
         rel_dir = parent(rel_dir)
     edges = sorted({lo for lo, _ in pieces(first, last, hi)}
-                   | {f for f in found if f > last and (hi is None or f < hi)})
+                   | set(few(sorted(f for f in found if f > last and (hi is None or f < hi)))))
     return list(zip(edges, [*edges[1:], hi], strict=True))
+
+
+def few(folders: list[str]) -> list[str]:
+    """At most FOLDERS of these, evenly spread: ten thousand small folders made as many tasks,
+    where a range across a hundred of them lists in a few requests."""
+    return folders[::-(-len(folders) // FOLDERS)] if folders else []
+
+
+def folder_first(b: Backend, work: Work, hi: str | None) -> list[str]:
+    """The folders of a range that begins at a folder (or at the root), at most FOLDERS of them,
+    to hand out before listing a key: a range across a whole folder tree, such as tiny/ with its
+    45 folders, listed 4,000 keys before it split. Empty if the store cannot say."""
+    ask = getattr(b, "folders_after", None)
+    if ask is None or not (work.lo == "" or work.lo.endswith("/")):
+        return []
+    return few([f for f in patiently(b, ask, work.lo[:-1], work.lo) if hi is None or f < hi])
 
 
 def to_table(files: list[FileMeta]) -> pa.Table:
@@ -397,6 +414,10 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
         yield Page([found] if found else [], [], part=True)
         return
     if work.ranged:
+        if folders := ([] if cfg.single else folder_first(b, work, work.hi)):
+            left += [Work(lo=lo, hi=hi, ranged=True, budget=work.budget)
+                     for lo, hi in zip(folders, [*folders[1:], work.hi], strict=True)]
+            work = replace(work, hi=folders[0])  # what lies before the first of them
         files, more = patiently(b, b.list_range, work.lo, work.hi, work.budget)
         if more:
             left += [Work(lo=lo, hi=hi, ranged=True, budget=more_budget)
