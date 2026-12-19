@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 0 804 362" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" role="img">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 0 804 408" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" role="img">
 <title>Times faster than the fastest other tool we tried</title>
 <text x="0" y="22" font-size="19" font-weight="600" fill="#1B1F2A">Times faster than the fastest other tool we tried</text>
 <text x="0" y="46" font-size="14" fill="#5B6473">One machine each, two to eight runs per tool. Longer is better.</text>
@@ -26,5 +26,9 @@
 <text x="316" y="334" font-size="12" text-anchor="end" fill="#5B6473">268 s vs s3p, 443 s</text>
 <path fill="#FF5C1A" d="M330 311h109.1a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-109.1z"/>
 <text x="451.1" y="325" font-size="14" fill="#1B1F2A" font-weight="600">1.7x</text>
-<path stroke="#C9CED6" d="M329.5 74V354"/>
+<text x="316" y="363" font-size="14" text-anchor="end" fill="#1B1F2A" font-weight="600">50 GB between AWS regions</text>
+<text x="316" y="380" font-size="12" text-anchor="end" fill="#5B6473">79 s vs JuiceFS, 90 s</text>
+<path fill="#FF5C1A" d="M330 357h69.2a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-69.2z"/>
+<text x="411.2" y="371" font-size="14" fill="#1B1F2A" font-weight="600">1.1x</text>
+<path stroke="#C9CED6" d="M329.5 74V400"/>
 </svg>
