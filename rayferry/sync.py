@@ -50,15 +50,16 @@ UNREADABLE = "a directory that cannot be read"
 Unsure = dict[str, str]  # a path at the source -> why what is under it is not known
 
 
-def mirror(disp: Any, max_delete: int | None) -> None:
+def mirror(disp: Any, max_delete: int | None, check: bool = False) -> None:
     """Delete what the source lacks, among what the filters select, and count it as removed
-    (or what would be, in a dry run). A refusal is recorded as a failure, so the run says why."""
+    (or what would be, in a dry run). A refusal is recorded as a failure, so the run says why.
+    check (rayferry check): only record each as extra, whatever else happened."""
     cfg = disp.cfg if disp.cfg.files is None else ray.put(disp.cfg)  # once for all tasks
     ledger, args = disp.ledger, (disp.src.spec, disp.dst.spec, cfg)
-    if ledger.counts["failed"] or not disp.plan.empty():
+    if not check and (ledger.counts["failed"] or not disp.plan.empty()):
         log.warning("not deleting what the source lacks: the copy did not finish cleanly")
         return
-    if not ledger.selected:  # an unmounted disk, a mistyped prefix or filter
+    if not check and not ledger.selected:  # an unmounted disk, a mistyped prefix or filter
         ledger.record("(mirror)", "failed",
                       "the source has no files that the filters select: nothing deleted")
         return
@@ -78,7 +79,15 @@ def mirror(disp: Any, max_delete: int | None) -> None:
             if found.count:
                 tables.append(table)  # the names stay in Ray; only their number comes here
         for rel, why in unsure.items():
-            ledger.record(rel, "special", f"{why}: kept at the destination, with anything under it")
+            ledger.record(rel, "special", f"{why}: " + (
+                "not compared, nor anything under it" if check else
+                "kept at the destination, with anything under it"))
+        if check:
+            for ref in tables:
+                found: Any = ray.get(ref)
+                for rel in found["rel"].to_pylist():
+                    ledger.record(rel, "extra", "only at the destination")
+            return
         if max_delete is not None and count > max_delete:
             ledger.record("(mirror)", "failed", f"would delete {count:,} files, more than "
                           f"--max-delete {max_delete:,}: nothing deleted")

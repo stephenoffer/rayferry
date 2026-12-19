@@ -47,6 +47,7 @@ from rayferry.pack import (
     byte_dims,
     candidate,
     cost_of,
+    dst_side,
     files_candidate,
     meta_candidate,
     num_cpus,
@@ -137,7 +138,7 @@ class Dispatcher:
         # A move's deletes change its source, in the store's class of writes, as a delete's do.
         for ep, side, net in ((route.src_ep, "r", route.src_net),
                               *([(route.src_ep, "w", route.src_net)] if move or cfg.purge else []),
-                              (route.dst_ep, "w", route.dst_net)):
+                              (route.dst_ep, dst_side(route), route.dst_net)):
             self.ep_sig[(ep, side)] = Signal()
             if not net:  # a node's own disk: its estimates are the node's disk_r and disk_w
                 continue
@@ -502,11 +503,13 @@ class Dispatcher:
             ray.cancel(other)  # the twin stops between ops; its writes are atomic
         inside = sum(st.s for (_, side, _), st in result.stats.items() if side == "c") if (
             self.route.copy_bytes) else 0.0  # what the kernel copied between two filesystems
-        for dim, n in zip(byte_dims(self.route), (result.bytes_read, result.bytes_written),
-                          strict=True):
+        # A check reads as much at each end, and writes nothing.
+        ins, outs = (result.bytes_read / 2, result.bytes_read / 2) if self.route.check else (
+            result.bytes_read, result.bytes_written)
+        for dim, n in zip(byte_dims(self.route), (ins, outs), strict=True):
             node.carried[dim] = node.carried.get(dim, 0.0) + n + inside
-        for key, n in ((f"{self.route.src_ep}|r|bytes", result.bytes_read),
-                       (f"{self.route.dst_ep}|w|bytes", result.bytes_written)):
+        for key, n in ((f"{self.route.src_ep}|r|bytes", ins),
+                       (f"{self.route.dst_ep}|{dst_side(self.route)}|bytes", outs)):
             if key in self.ep_res:
                 self.ep_moved[key] = self.ep_moved.get(key, 0.0) + n + inside
         moved = max(result.bytes_read, result.bytes_written)
@@ -732,7 +735,8 @@ class Dispatcher:
             if node_id not in known and self.rejected.get(node_id, 0.0) <= now:
                 probe = cluster.start_probe(node_id)
                 ref = probe.preflight.remote(
-                    self.src.spec, self.dst.spec, not (self.cfg.dry_run or self.cfg.purge),
+                    self.src.spec, self.dst.spec,
+                    not (self.cfg.dry_run or self.cfg.purge or self.cfg.check),
                     self.samples, self.cfg.move or self.cfg.mirror)
                 self.joining[ref] = (info, probe, now)
         ready = ray.wait(list(self.joining), num_returns=len(self.joining), timeout=0)[0] if (

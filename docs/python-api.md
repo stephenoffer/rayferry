@@ -7,6 +7,9 @@ summary = rayferry.transfer("s3://source/data", "/mnt/nvme/data", verify="checks
 ```
 
 `transfer(src, dst, **options)` does what the command line does and returns the summary as a dict.
+`check(src, dst, checksum=False, **options)` does what `rayferry check` does, takes the filters,
+`symlinks`, `src_options`, `dst_options`, `state_dir`, `max_cpus`, `max_connections` and
+`progress`, and counts `missing`, `different`, `extra` and `same` in the summary.
 `delete(uri, **options)` does what `rayferry delete` does: it takes `max_delete`, `dry_run`, the
 filters, `src_options`, `state_dir`, `max_cpus`, `max_connections` and `progress`, as below, and
 the summary counts what it deleted as `deleted`.

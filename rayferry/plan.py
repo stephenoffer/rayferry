@@ -15,7 +15,7 @@ from rayferry.backends.base import CHANGED, MISREAD, UNVERSIONED, Backend, GiB
 from rayferry.crc import crc32c_combine
 from rayferry.ledger import Ledger
 from rayferry.meta import STILL_THERE, FileMeta, Op, OpKind, OpResult, Outcome, Scope
-from rayferry.pack import LIMITS, Large, Queues, Route, footprint, part_size
+from rayferry.pack import CHECK_PIECE, LIMITS, Large, Queues, Route, footprint, part_size
 from rayferry.roots import local_root
 from rayferry.state import State
 from rayferry.worker import retry_delay
@@ -37,6 +37,7 @@ class Plan:
         self.covers = covers  # whether this run's filters take in a file of this name and size
         self.refused = refused  # why one that has changed is not to be copied any more, or ""
         self.listed = listed  # what is deleted goes in removed.parquet: rayferry delete
+        self.checking: dict[str, list[Any]] = {}  # rayferry check: pieces left, how they differ
         self.route, self.src, self.state, self.ledger = route, src, state, ledger
         self.move, self.verify = move, verify
         self.queues = Queues()
@@ -69,6 +70,9 @@ class Plan:
         for f in files:
             if count:
                 self.ledger.planned(f)
+            if r.check:
+                self._add_check(f)
+                continue
             if self.owed.pop(f.rel, None) is not None:  # its copy is not good, then
                 self.state.settled(f.rel)
             whole = r.rename or (r.copy and (f.size <= COPY_WHOLE or not r.caps.copy_part))
@@ -80,6 +84,13 @@ class Plan:
                 self.streams.append(Op(OpKind.STREAM, f))
             else:
                 self._add_large(f)
+
+    def _add_check(self, f: FileMeta) -> None:
+        """A file to read at both ends: whole, or in pieces that run side by side."""
+        starts = range(0, f.size, CHECK_PIECE) if f.size else range(1)
+        self.checking[f.rel] = [len(starts), ""]
+        for start in starts:
+            self.queues.push(Op(OpKind.CHECK, f, start, min(start + CHECK_PIECE, f.size)))
 
     def _add_large(self, f: FileMeta) -> None:
         old = self.state.uploads.get(f.rel)
@@ -171,6 +182,8 @@ class Plan:
         self.worked += r.outcome is Outcome.DONE
         if op.kind is OpKind.DELETE:
             self._deleted(op, r)
+        elif op.kind is OpKind.CHECK:
+            self._checked(op, r)
         elif op.kind is OpKind.ABORT:
             self._aborted(op, r)
         elif op.kind in _WHOLE:
@@ -201,6 +214,37 @@ class Plan:
                  else self.queues.push(op, front=True))
         else:
             self.ledger.settled(f, o.value, r.detail)
+
+    def _checked(self, op: Op, r: OpResult) -> None:
+        """A piece of a file read at both ends. The file is the same once all its pieces are,
+        and differs if one does. One that changed at the source as it was read is not known."""
+        f, o = op.file, r.outcome
+        assert f is not None
+        left = self.checking.get(f.rel)
+        if left is None:  # settled by another of its pieces
+            return
+        if o is Outcome.DONE:
+            self.ledger.moved(op.end - op.start)
+            left[0] -= 1
+            left[1] = left[1] or r.detail
+            if left[0]:
+                return
+            del self.checking[f.rel]
+            if left[1]:
+                self.ledger.settled(f, "different", left[1])
+            else:
+                self.ledger.counts["same"] += 1
+                self.ledger.finished(f)
+        elif o in _AGAIN or o is Outcome.FATAL:
+            if self._again(f, r.detail, op.start // CHECK_PIECE, o):
+                self.queues.push(op, front=True)
+            else:
+                del self.checking[f.rel]
+        else:
+            del self.checking[f.rel]
+            why = "changed as it was read, so it was not checked" if o is Outcome.CHANGED else (
+                r.detail)
+            self.ledger.settled(f, "failed" if o is Outcome.CHANGED else o.value, why)
 
     def _large(self, large: Large, op: Op, r: OpResult) -> None:
         f, o, kind = large.meta, r.outcome, op.kind

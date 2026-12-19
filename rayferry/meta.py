@@ -51,6 +51,7 @@ class OpKind(StrEnum):
     FINALIZE = "finalize"  # complete a multipart upload
     ABORT = "abort"  # abandon a multipart upload
     DELETE = "delete"  # batched source deletes after a verified move
+    CHECK = "check"  # read a byte range at both ends, and compare their CRC32Cs: rayferry check
 
 
 class Outcome(StrEnum):

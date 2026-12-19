@@ -191,21 +191,43 @@ class Ctx:
 
 
 def _read(x: Ctx, f: FileMeta, start: int = 0, end: int | None = None,
-          ) -> tuple[bytes, dict[str, str]]:
+          at: Backend | None = None) -> tuple[bytes, dict[str, str]]:
+    """Read from the source, as it was listed; or, for a check, from the destination."""
+    store = at or x.src
     size = (f.size if end is None else end) - start
     x.pace.pay(size)
     me = threading.get_ident()
     x.due[me] = time.monotonic() + PATIENCE + size / CRAWL
     try:
-        data, attrs = x.meter.timed(x.src, "r", f.type_key, size, x.src.read, f.rel, start, end,
-                                    f.version)
+        data, attrs = x.meter.timed(store, "r", f.type_key, size, store.read, f.rel, start, end,
+                                    f.version if store is x.src else None)
     finally:
         if x.due.pop(me, None) is None:  # taken by _results: only one of the two can get it
             raise GivenUp
     if len(data) != size and (end is not None or f.version):  # without one, size is a guess
-        raise PhaseError("r", x.src.endpoint, Classified(Kind.PRECONDITION),
+        raise PhaseError("r", store.endpoint, Classified(Kind.PRECONDITION),
                          ValueError(f"got {len(data)} bytes, not {size}"))
     return data, attrs
+
+
+def _check(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    """Read a range of a file at both ends, a chunk at a time, and compare their CRC32Cs. A
+    destination that lacks it now, or has it at another size, differs: that is no error."""
+    crcs = []
+    for at in (x.src, x.dst):
+        crc = 0
+        for off in range(op.start, op.end, STREAM_CHUNK):
+            try:
+                data, _ = _read(x, f, off, min(off + STREAM_CHUNK, op.end), at)
+            except PhaseError as err:
+                if at is x.src or err.classified.kind not in (Kind.NOT_FOUND, Kind.PRECONDITION):
+                    raise
+                return OpResult(i, Outcome.DONE, f"at the destination: {err}"[:300])
+            crc = google_crc32c.extend(crc, data)
+        crcs.append(crc)
+    return OpResult(i, Outcome.DONE, "" if crcs[0] == crcs[1] else (
+        f"bytes {op.start:,} to {op.end:,} differ: CRC32C {crcs[0]:08x} at the source, "
+        f"{crcs[1]:08x} at the destination"))
 
 
 def _piped(x: Ctx, f: FileMeta, start: int, end: int | None,
@@ -386,7 +408,7 @@ def _stream_op(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 HANDLERS: dict[OpKind, Callable[[int, Op, FileMeta, Ctx], OpResult]] = {
     OpKind.FILE: _file, OpKind.PART: _part, OpKind.STREAM: _stream_op, OpKind.COPY: _copy,
     OpKind.COPY_PART: _copy_part, OpKind.RENAME: _rename, OpKind.START: _start,
-    OpKind.FINALIZE: _finalize, OpKind.ABORT: _abort,
+    OpKind.FINALIZE: _finalize, OpKind.ABORT: _abort, OpKind.CHECK: _check,
 }
 
 

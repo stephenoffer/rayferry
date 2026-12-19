@@ -5,6 +5,7 @@ rayferry copy SRC DST [options]     copy what DST lacks or has differently
 rayferry move SRC DST [options]     copy, then delete each source file once its copy is safe
 rayferry sync SRC DST [options]     copy, then delete what DST has and SRC lacks
 rayferry scan SRC [options]         list SRC and report what a copy would move
+rayferry check SRC DST [options]    compare SRC with DST: what is missing, different or extra
 rayferry delete URI [options]       delete everything under URI that the filters select
 ```
 
@@ -35,6 +36,12 @@ Copy a list of files:
 rayferry copy s3://ours/raw /mnt/nvme/raw --files-from wanted.txt
 ```
 
+Check a copy, reading every byte at both ends:
+
+```bash
+rayferry check s3://data/train gs://backup/train --checksum
+```
+
 Delete last month's logs, but nothing at all if there turn out to be more than a million:
 
 ```bash
@@ -44,7 +51,7 @@ rayferry delete s3://ours/logs --include '*.log' --min-age 30d --max-delete 1000
 
 ## Choosing files
 
-These work with every command, including `scan` and `delete`.
+These work with every command, including `scan`, `check` and `delete`.
 
 | Option | Meaning |
 |---|---|
@@ -110,6 +117,25 @@ may be [one bucket under two names](security.md#private-networks), it checks tha
 To see which files would go, run with `--dry-run`. The first ten are in the summary under
 `first_removed`, and all of them are in `removed.parquet` in the [state
 directory](#state-directory).
+
+## Checking
+
+`rayferry check SRC DST` compares the two sides and changes neither. It lists both, as a copy
+does, and counts each file the filters select:
+
+- `missing`: DST doesn't have it.
+- `different`: DST has it at another size, or with another CRC32C where both stores list one.
+  Google Cloud Storage lists one for every object, and Azure for blobs Rayferry wrote. S3 doesn't.
+- `extra`: only DST has it.
+- `same`: alike by all of that.
+
+With `--checksum`, files alike by size and not settled by a listed CRC32C are read at both ends and
+compared by the CRC32C of their bytes. Files over 256 MiB are read in pieces at once. Reads go at
+the rate each store is estimated to take, as copies do. Each file that isn't the same is in
+`failures.parquet`, with its outcome and why: which bytes differ, or the two sizes. The exit code is
+1 if anything is missing, different or extra. `check` takes the [filters](#choosing-files),
+`--symlinks`, `--dst-opt`, `--max-cpus`, `--max-connections` and `--state-dir`. Its state is kept
+apart from a copy's between the same two places.
 
 ## Deleting
 

@@ -15,7 +15,7 @@ import pyarrow.parquet as pq
 import pytest
 import ray
 
-from rayferry import TransferError, delete, transfer
+from rayferry import TransferError, check, delete, transfer
 from rayferry.backends.base import MiB
 from rayferry.model import Model
 
@@ -357,3 +357,25 @@ def test_delete_removes_only_what_the_filters_select(tmp_path: Path) -> None:
     assert left() == ["linked", "logs/x.log"] and (outside / "o").exists()
     removed = pq.read_table(os.path.join(done["state_dir"], "removed.parquet"))
     assert sorted(removed["rel"].to_pylist()) == ["a", "keep/b"]
+
+
+def test_check_finds_what_is_missing_different_and_extra_and_changes_nothing(
+        tmp_path: Path) -> None:
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    for root, files in ((src, {"same": "abc", "flip": "abc", "grew": "abc", "gone": "a"}),
+                        (dst, {"same": "abc", "flip": "abC", "grew": "abcd", "extra": "e"})):
+        root.mkdir()
+        for rel, text in files.items():
+            (root / rel).write_text(text)
+    before = sorted(p.name for p in dst.iterdir())
+    quick = check(str(src), str(dst))
+    assert (quick["same"], quick["missing"], quick["different"], quick["extra"]) == (2, 1, 1, 1)
+    full = check(str(src), str(dst), checksum=True)
+    assert (full["same"], full["missing"], full["different"], full["extra"]) == (1, 1, 2, 1)
+    assert full["bytes"] == 6  # flip and same, read at both ends
+    details = {r["rel"]: (r["outcome"], r["detail"]) for r in
+               pq.read_table(os.path.join(full["state_dir"], "failures.parquet")).to_pylist()}
+    assert details["gone"][0] == "missing" and details["extra"][0] == "extra"
+    assert details["flip"][1].startswith("bytes 0 to 3 differ")
+    assert details["grew"][1] == "3 bytes at the source, 4 at the destination"
+    assert sorted(p.name for p in dst.iterdir()) == before

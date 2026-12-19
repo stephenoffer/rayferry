@@ -70,7 +70,8 @@ class Ledger:
         self.resumed_bytes = 0  # sent by earlier attempts, in uploads this one goes on with
         self.selected = 0  # files found that the filters select, copied or not
         self.counts: dict[str, int] = {"same": 0, "skipped": 0, "vanished": 0, "failed": 0,
-                                       "special": 0, "listed": 0, "deleted": 0, "removed": 0}
+                                       "special": 0, "listed": 0, "deleted": 0, "removed": 0,
+                                       "missing": 0, "different": 0, "extra": 0}
         self.failures = Rows("rel", "outcome", "detail")
         self.removed = Rows("rel")  # what a sync deleted at the destination, or would
         self.rows: list[dict[str, Any]] = []
@@ -90,6 +91,8 @@ class Ledger:
         self.counts["same"] += info.same
         for rel, why in info.special:
             self.leave(rel, why)
+        for rel, how, why in info.differ:  # rayferry check
+            self.record(rel, how, why)
 
     def leave(self, rel: str, why: str) -> None:
         """A file that is not to be copied."""

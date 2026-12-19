@@ -68,6 +68,8 @@ class ScanConfig:
     move: bool = False
     mirror: bool = False
     purge: bool = False  # rayferry delete: what is listed is deleted, not copied
+    check: bool = False  # rayferry check: pairs are compared, nothing is copied
+    checksum: bool = False  # and those alike by size and listing are read at both ends
     case_insensitive: bool = False
     dst_dirs: bool = False  # the destination's names are paths through directories
     max_key: int = 1024
@@ -90,6 +92,7 @@ class ScanInfo:
     listed: int = 0
     same: int = 0
     found: list[str] = field(default_factory=list)  # of --files-from, copied or not
+    differ: list[tuple[str, str, str]] = field(default_factory=list)  # check: name, how, why
 
 
 def _digits(s: str, start: int) -> int:
@@ -181,6 +184,19 @@ def needs_copy(src: FileMeta, dst: FileMeta | None, cfg: ScanConfig) -> bool:
     if crcs:
         return False
     return src.mtime > dst.mtime + 1.0  # the source changed after the destination was written
+
+
+def differs(src: FileMeta, dst: FileMeta | None) -> tuple[str, str]:
+    """rayferry check: ("missing" or "different", why), or ("", "") for a pair alike by what the
+    listings say: size, and CRC32C where both stores list one."""
+    if dst is None or dst.special not in ("", "archived"):
+        return "missing", "not at the destination"
+    if dst.size != src.size:
+        return "different", f"{src.size:,} bytes at the source, {dst.size:,} at the destination"
+    if src.crc32c is not None and dst.crc32c is not None and src.crc32c != dst.crc32c:
+        return "different", (f"CRC32C {src.crc32c:08x} at the source, {dst.crc32c:08x} at the "
+                             "destination")
+    return "", ""
 
 
 def _ours(rel: str) -> bool:
@@ -305,7 +321,9 @@ class _Collector:
                 lowered.add(key)
             if problem:
                 self.info.special.append((f.rel, problem))
-            elif not needs_copy(f, existing.get(f.rel), cfg):
+            elif cfg.check and not self._to_read(f, existing.get(f.rel), cfg):
+                continue
+            elif not cfg.check and not needs_copy(f, existing.get(f.rel), cfg):
                 self.info.same += 1
             else:
                 self.parents.add(parent(f.rel))
@@ -314,9 +332,21 @@ class _Collector:
                 else:
                     self.small.append(f)
 
+    def _to_read(self, f: FileMeta, dst: FileMeta | None, cfg: ScanConfig) -> bool:
+        """rayferry check: whether to read this pair at both ends. Otherwise the listings
+        settled it, alike or not."""
+        how, why = differs(f, dst)
+        if how:
+            self.info.differ.append((f.rel, how, why))
+            return False
+        if cfg.checksum and (f.crc32c is None or dst is None or dst.crc32c is None):
+            return True
+        self.info.same += 1
+        return False
+
     def result(self, dst: Backend, cfg: ScanConfig) -> tuple[pa.Table, ScanInfo]:
         info, blocked = self.info, dict[str, str]()
-        if cfg.dst_dirs and not cfg.dry_run:
+        if cfg.dst_dirs and not cfg.dry_run and not cfg.check:
             for rel_dir in sorted(self.parents):
                 try:
                     dst.mkdir(rel_dir)

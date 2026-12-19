@@ -12,7 +12,7 @@ import sys
 import time
 from typing import IO, Any
 
-from rayferry import TransferError, __version__, delete, transfer
+from rayferry import TransferError, __version__, check, delete, transfer
 
 GB = 1e9
 SIZES = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40, "p": 1 << 50}
@@ -75,16 +75,24 @@ def _parser() -> argparse.ArgumentParser:
         if name == "sync":
             c.add_argument("--max-delete", type=int, metavar="N",
                            help="delete nothing if the mirror would delete more than N files")
+    k = sub.add_parser("check", help="compare SRC with DST: what is missing, different or extra")
+    k.add_argument("src")
+    k.add_argument("dst")
+    k.add_argument("--checksum", action="store_true",
+                   help="read files alike by size at both ends, and compare their CRC32C")
+    k.add_argument("--dst-opt", type=pair, action="append", default=[], metavar="KEY=VALUE",
+                   help="an option for the destination store")
     d = sub.add_parser("delete", help="delete everything under URI that the filters select")
     d.add_argument("uri")
     d.add_argument("--max-delete", type=int, metavar="N",
                    help="delete nothing if there are more than N files")
     d.add_argument("--dry-run", action="store_true", help="list and count, delete nothing")
-    d.add_argument("--state-dir", help="where run state goes (a path or URI)")
-    d.add_argument("--max-cpus", type=float,
-                   help="most Ray CPUs to hold across the cluster (default: all free)")
-    d.add_argument("--max-connections", type=int, metavar="N",
-                   help="most connections to delete with across the cluster")
+    for c in (k, d):
+        c.add_argument("--state-dir", help="where run state goes (a path or URI)")
+        c.add_argument("--max-cpus", type=float,
+                       help="most Ray CPUs to hold across the cluster (default: all free)")
+        c.add_argument("--max-connections", type=int, metavar="N",
+                       help="most connections to use across the cluster")
     for name, c in sub.choices.items():
         c.add_argument("--include", action="append", default=[], metavar="GLOB")
         c.add_argument("--exclude", action="append", default=[], metavar="GLOB")
@@ -181,7 +189,12 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
               else json.dumps(summary, indent=1), file=out, flush=True)
 
     try:
-        if args.command == "delete":
+        if args.command == "check":
+            summary = check(args.src, args.dst, checksum=args.checksum, symlinks=args.symlinks,
+                            dst_options=dict(args.dst_opt), state_dir=args.state_dir,
+                            max_cpus=args.max_cpus, max_connections=args.max_connections,
+                            **common)
+        elif args.command == "delete":
             summary = delete(args.uri, max_delete=args.max_delete, dry_run=args.dry_run,
                              state_dir=args.state_dir, max_cpus=args.max_cpus,
                              max_connections=args.max_connections, **common)
@@ -210,6 +223,8 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
     report(summary)
     if args.command == "scan":  # it copies nothing, and a real destination may take every name
         return 0
+    if args.command == "check":
+        return 1 if any(summary[k] for k in ("missing", "different", "extra", "failed")) else 0
     return 0 if summary["status"] == "complete" else 1
 
 
@@ -217,6 +232,8 @@ def describe(s: dict[str, Any], command: str = "copy") -> str:
     """The summary in one line, for people; the JSON on stdout is for programs."""
     if command == "delete":
         return _deleted(s)
+    if command == "check":
+        return _checked(s)
     verb = "would copy" if s.get("dry_run") else "copied"
     planned = f"{s['files_planned']:,} files, {s['bytes_planned'] / GB:,.1f} GB"
     done = (f"{s['files']:,} files, {s['bytes'] / GB:,.1f} GB in {s['seconds']:,.0f} s "
@@ -243,3 +260,12 @@ def _deleted(s: dict[str, Any]) -> str:
                                                         ("special", "left out")) if s.get(k))
     see = f"{s['state_dir']}/{'failures' if rest else 'removed'}.parquet"
     return line + (f"; {rest}" if rest else "") + f"; see {see}"
+
+
+def _checked(s: dict[str, Any]) -> str:
+    found = [f"{s[k]:,} {k}" for k in ("missing", "different", "extra", "failed") if s.get(k)]
+    if s.get("special"):
+        found.append(f"{s['special']:,} not compared")
+    line = (f"rayferry: checked {s['same'] + s['missing'] + s['different']:,} files in "
+            f"{s['seconds']:,.0f} s: ") + (", ".join(found) if found else "all alike")
+    return line + (f"; see {s['state_dir']}/failures.parquet" if found else "")

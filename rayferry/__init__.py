@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 __version__ = "0.1.0"
-__all__ = ["TransferError", "delete", "transfer"]
+__all__ = ["TransferError", "check", "delete", "transfer"]
 
 log = logging.getLogger("rayferry")
 
@@ -125,14 +125,14 @@ def transfer(
     Re-running the same command resumes: the paired listing skips finished files and open
     multipart uploads continue from their recorded parts.
     """
-    return _run(src, dst, purge=False, move=move, overwrite=overwrite, verify=verify,
-                include=include, exclude=exclude, symlinks=symlinks, server_side=server_side,
-                max_gbps=max_gbps, src_options=src_options, dst_options=dst_options,
-                state_dir=state_dir, profile=profile, dry_run=dry_run,
-                abort_incomplete=abort_incomplete, progress=progress, min_size=min_size,
-                max_size=max_size, min_age=min_age, max_age=max_age, files_from=files_from,
-                max_cpus=max_cpus, mirror=mirror, max_delete=max_delete,
-                max_connections=max_connections, manifest=manifest)
+    return _run(src, dst, purge=False, check=False, checksum=False, move=move,
+                overwrite=overwrite, verify=verify, include=include, exclude=exclude,
+                symlinks=symlinks, server_side=server_side, max_gbps=max_gbps,
+                src_options=src_options, dst_options=dst_options, state_dir=state_dir,
+                profile=profile, dry_run=dry_run, abort_incomplete=abort_incomplete,
+                progress=progress, min_size=min_size, max_size=max_size, min_age=min_age,
+                max_age=max_age, files_from=files_from, max_cpus=max_cpus, mirror=mirror,
+                max_delete=max_delete, max_connections=max_connections, manifest=manifest)
 
 
 def delete(
@@ -161,7 +161,8 @@ def delete(
     sent at the rate the store takes, as copies are. dry_run lists and counts, and deletes
     nothing. What went, or would go, is listed in removed.parquet in the state directory.
     """
-    return _run(uri, "memory://rayferry-delete", purge=True, move=False,
+    return _run(uri, "memory://rayferry-delete", purge=True, check=False, checksum=False,
+                move=False,
                 overwrite="if-different", verify="size", include=include, exclude=exclude,
                 symlinks="skip", server_side="never", max_gbps=None, src_options=src_options,
                 dst_options=None, state_dir=state_dir, profile=None, dry_run=dry_run,
@@ -171,7 +172,44 @@ def delete(
                 max_connections=max_connections, manifest=False)
 
 
-def _run(src: str, dst: str, *, purge: bool, move: bool, overwrite: str, verify: str,
+def check(
+    src: str,
+    dst: str,
+    *,
+    checksum: bool = False,
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    symlinks: str = "follow",
+    src_options: dict[str, str] | None = None,
+    dst_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Compare src with dst, change neither, and return the run summary. It counts the files dst
+    lacks as missing, those it has at another size or CRC32C as different, and those only it has
+    as extra, among what the filters select; each is in failures.parquet, with why. Pairs are
+    alike by size, and by CRC32C where both stores list one. With checksum, those are read at
+    both ends, at the rate each store takes, and compared by the CRC32C of their bytes.
+    """
+    return _run(src, dst, purge=False, check=True, checksum=checksum, move=False,
+                overwrite="if-different", verify="size", include=include, exclude=exclude,
+                symlinks=symlinks, server_side="never", max_gbps=None, src_options=src_options,
+                dst_options=dst_options, state_dir=state_dir, profile=None, dry_run=False,
+                abort_incomplete=False, progress=progress, min_size=min_size,
+                max_size=max_size, min_age=min_age, max_age=max_age, files_from=files_from,
+                max_cpus=max_cpus, mirror=False, max_delete=None,
+                max_connections=max_connections, manifest=False)
+
+
+def _run(src: str, dst: str, *, purge: bool, check: bool, checksum: bool, move: bool,
+         overwrite: str, verify: str,
          include: Sequence[str], exclude: Sequence[str], symlinks: str, server_side: str,
          max_gbps: float | None, src_options: dict[str, str] | None,
          dst_options: dict[str, str] | None, state_dir: str | None, profile: str | None,
@@ -181,7 +219,8 @@ def _run(src: str, dst: str, *, purge: bool, move: bool, overwrite: str, verify:
          files_from: Iterable[str] | None, max_cpus: float | None, mirror: bool,
          max_delete: int | None, max_connections: int | None, manifest: bool,
          ) -> dict[str, Any]:
-    """transfer(); or with purge, delete(): src is listed against an empty dst, then deleted."""
+    """transfer(); with purge, delete(): src is listed against an empty dst, then deleted; with
+    check, check(): nothing is written but the run's state, which is kept apart from copies'."""
     from rayferry import cluster, sync
     from rayferry.backends import open_backend
     from rayferry.backends.base import redact
@@ -218,7 +257,8 @@ def _run(src: str, dst: str, *, purge: bool, move: bool, overwrite: str, verify:
     mode = cluster.connect()
     src_spec, dst_spec = Spec(roots.src, src_opts), Spec(roots.dst, dst_opts)
     source, target = open_backend(src_spec), open_backend(dst_spec)
-    where = Spec(_normalize(state_dir) if state_dir else default_dir(src_spec, dst_spec))
+    where = Spec(_normalize(state_dir) if state_dir else default_dir(src_spec, dst_spec) + (
+        "-check" if check else ""))
     own = {"state directory": open_backend(where)}
     if profile:
         own["profile"] = open_backend(Spec(_normalize(profile)))
@@ -226,9 +266,10 @@ def _run(src: str, dst: str, *, purge: bool, move: bool, overwrite: str, verify:
     if dry_run and (move or mirror) and may_be_one(source, target):
         log.warning("source and destination may be one bucket under two names. A real run checks "
                     "that first, but a dry run writes nothing, so it cannot")
-    if not dry_run:
+    if not (dry_run or check):
         target.mkdir("")
-    held, markers = None if dry_run else hold(where), cluster.Markers(write=not dry_run)
+    held, markers = None if dry_run else hold(where), cluster.Markers(
+        write=not (dry_run or check))
     leaving: SystemExit | None = None
     try:
         state = State(where, redact(roots.src), redact(roots.dst),
@@ -241,12 +282,14 @@ def _run(src: str, dst: str, *, purge: bool, move: bool, overwrite: str, verify:
             with open(profile) as f:
                 model.load_json(json.load(f))
         route = make_route(source, target, move, server_side)
+        if check:
+            route = replace(route, check=True)
         dst_posix = local_root(dst_spec) is not None
         key_prefix = roots.dst if dst_posix else target.prefix
         cfg = ScanConfig(
             overwrite=overwrite, run_start=state.start, resumed=state.resumed, skip=skip,
             reserved=reserved, single=roots.single, dry_run=dry_run, move=move,
-            mirror=mirror, purge=purge,
+            mirror=mirror, purge=purge, check=check, checksum=checksum,
             dst_dirs=target.caps.dirs, max_key=target.caps.key_limit,
             dst_prefix_bytes=len(key_prefix.encode("utf-8", "surrogateescape")) + 1,
             max_object=target.caps.max_object,
@@ -257,8 +300,10 @@ def _run(src: str, dst: str, *, purge: bool, move: bool, overwrite: str, verify:
         # Between object stores nothing in the listing waits on preflight: list meanwhile.
         early: list[Any] = [scan_task.remote(src_spec, dst_spec, w, cfg) for w in work] if (
             source.caps.seekable and not dst_posix and len(work) == 1 and not purge) else []
-        samples = () if dry_run or purge or not source.network else _samples(source, cfg)
-        found = _preflight(src_spec, dst_spec, not (dry_run or purge), samples, move or mirror)
+        samples = () if dry_run or purge or check or not source.network else _samples(
+            source, cfg)
+        found = _preflight(src_spec, dst_spec, not (dry_run or purge or check), samples,
+                           move or mirror)
         if dst_posix:
             cfg = replace(cfg, case_insensitive=any(
                 pf.case_insensitive for _, _, pf in found.values()))
@@ -284,8 +329,8 @@ def _run(src: str, dst: str, *, purge: bool, move: bool, overwrite: str, verify:
                 sync.purge(disp, max_delete)
             else:
                 disp.run([] if early else work)
-            if mirror and not disp.stopping:
-                sync.mirror(disp, max_delete)
+            if (mirror or check) and not disp.stopping:
+                sync.mirror(disp, max_delete, check)
             if not disp.stopping:  # else there may be more that was never listed
                 disp.listing.report_unseen()
             disp.tell(last=True)
@@ -296,7 +341,8 @@ def _run(src: str, dst: str, *, purge: bool, move: bool, overwrite: str, verify:
         finally:
             disp.close()
         summary = _finish(disp, state, model, target, profile, abort_incomplete, dry_run,
-                          ray=mode, route="delete" if purge else route.name)
+                          ray=mode,
+                          route="delete" if purge else "check" if check else route.name)
     finally:
         markers.close()
         if held is not None:

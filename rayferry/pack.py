@@ -37,9 +37,17 @@ OVERHEAD = 160 * MiB  # a worker process before any data: 130-150 MiB measured
 CONNECTION = 1.4 * MiB  # a thread and its connection, where no data passes through it, for
 CONNECTIONS = 220  # so many: threads past that share what the others have allocated
 STREAM_CHUNK = 64 * MiB  # what a STREAM op reads and writes at a time
+CHECK_PIECE = 256 * MiB  # a larger file is checked in pieces of this size, side by side
 _STREAMED = (OpKind.FILE, OpKind.PART, OpKind.STREAM)
 _SERVER = (OpKind.COPY, OpKind.COPY_PART, OpKind.RENAME)
 PIPED_FROM = MiB  # a smaller file comes in a read or two: there is nothing to overlap
+
+
+def op_size(op: Op) -> int:
+    """The bytes an op reads: its range, or its whole file."""
+    if op.kind in (OpKind.PART, OpKind.COPY_PART, OpKind.CHECK):
+        return op.end - op.start
+    return op.file.size if op.file else 0
 
 
 def queue_of(size: int) -> int:
@@ -102,6 +110,7 @@ class Route:
     rename: bool  # same-filesystem rename (moves only)
     caps: Caps  # destination limits
     piped: bool = False  # reads go to their writes as they arrive (rayferry.pipe)
+    check: bool = False  # rayferry check: both ends are read, and nothing is written
 
     @property
     def name(self) -> str:
@@ -124,9 +133,15 @@ def op_cost(op: Op, route: Route, model: Model) -> OpCost:
     store's class of reads or writes)."""
     meta = op.file
     tkey = meta.type_key if meta else ""
-    size = op.end - op.start if op.kind in (OpKind.PART, OpKind.COPY_PART) else (
-        meta.size if meta else 0)
+    size = op_size(op)
     src_r, dst_w = f"{route.src_ep}|r", f"{route.dst_ep}|w"
+    if op.kind is OpKind.CHECK:  # a chunk at a time from one end, then the other
+        chunk = min(size, STREAM_CHUNK)
+        n = max(1, math.ceil(size / STREAM_CHUNK)) if size else 0
+        tr, cr = model.predict(route.src_ep, "r", tkey, chunk)
+        td, cd = model.predict(route.dst_ep, "r", tkey, chunk)
+        return (tr + td) * max(n, 1), (cr + cd) * max(n, 1), size, chunk, (
+            (src_r, n), (f"{route.dst_ep}|r", n))
     if op.kind in _STREAMED:
         chunk = min(size, STREAM_CHUNK) if op.kind is OpKind.STREAM else size
         chunks = size / chunk if chunk else 1.0
@@ -226,8 +241,16 @@ class Candidate:
 
 
 def byte_dims(route: Route) -> tuple[str, str]:
-    """The node resources a route's bytes pass through: in, then out."""
+    """The node resources a route's bytes pass through: in, then out. A check reads the same
+    bytes at both ends instead, each through its own: rx twice for two stores."""
+    if route.check:
+        return "rx" if route.src_net else "disk_r", "rx" if route.dst_net else "disk_r"
     return "rx" if route.src_net else "disk_r", "tx" if route.dst_net else "disk_w"
+
+
+def dst_side(route: Route) -> str:
+    """The class of requests a route's ops ask of its destination."""
+    return "r" if route.check else "w"
 
 
 def candidate(queue: int, cost: Cost, threads: int, route: Route, model: Model) -> Candidate:
@@ -238,10 +261,9 @@ def candidate(queue: int, cost: Cost, threads: int, route: Route, model: Model) 
     demand = {"cpu": cost.cpu / seconds}
     if cost.moved:
         rate = cost.moved / seconds
-        for dim in byte_dims(route):
-            demand[dim] = rate
-        demand[f"{route.src_ep}|r|bytes"] = rate
-        demand[f"{route.dst_ep}|w|bytes"] = rate
+        for key in (*byte_dims(route), f"{route.src_ep}|r|bytes",
+                    f"{route.dst_ep}|{dst_side(route)}|bytes"):
+            demand[key] = demand.get(key, 0.0) + rate  # a check of a store against itself: 2x
     for key, n in cost.reqs.items():
         if n:
             demand[f"{key}|ops"] = n / seconds
@@ -338,7 +360,7 @@ class Queues:
         self._heap: list[tuple[int, str]] = []
 
     def push(self, op: Op, front: bool = False) -> None:
-        size = op.file.size if op.file else 0
+        size = op_size(op)
         q = min(queue_of(size), len(LIMITS) - 1)
         (self.files[q].appendleft if front else self.files[q].append)(op)
         self.count[q] += 1
@@ -347,7 +369,7 @@ class Queues:
     def take(self, q: int, n: int) -> list[Op]:
         ops = [self.files[q].popleft() for _ in range(n)]
         self.count[q] -= n
-        self.bytes[q] -= sum(op.file.size if op.file else 0 for op in ops)
+        self.bytes[q] -= sum(op_size(op) for op in ops)
         return ops
 
     def reheap(self, rel: str) -> None:
@@ -395,7 +417,7 @@ def take_files(queues: Queues, cand: Candidate, route: Route, model: Model,
     budget = 1.5 * cand.n * queues.bytes[q] / max(queues.count[q], 1)
     n, total = 0, 0
     for op in itertools.islice(queues.files[q], cand.n):
-        size = op.file.size if op.file else 0
+        size = op_size(op)
         if n and total + size > budget:
             break
         n, total = n + 1, total + size
