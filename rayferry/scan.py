@@ -136,6 +136,26 @@ def pieces(first: str, last: str, hi: str | None, n: int = 16) -> list[tuple[str
     return list(zip(edges, bounds, strict=True))
 
 
+def by_folder(b: Backend, first: str, last: str, hi: str | None) -> list[tuple[str, str | None]]:
+    """(last, hi] split as pieces() splits it, and also at the folders past last under each
+    folder that holds last: one request a level. With keys numbered within folders, as in
+    tiny/0012/0012345.bin, a page shows no density past its own folder, so the last piece held
+    the rest, and one task listed it page by page while the others found nothing. The names
+    only divide the range, so whatever they are, every key is still listed once.
+
+    folders_after(rel_dir, after): the folders directly under rel_dir that hold keys sorting
+    after `after`, each ending in "/", as many as one request returns. S3 and GCS have it."""
+    found, rel_dir, ask = set[str](), parent(last), getattr(b, "folders_after", None)
+    while ask is not None:
+        found.update(patiently(b, ask, rel_dir, last))
+        if not rel_dir:
+            break
+        rel_dir = parent(rel_dir)
+    edges = sorted({lo for lo, _ in pieces(first, last, hi)}
+                   | {f for f in found if f > last and (hi is None or f < hi)})
+    return list(zip(edges, [*edges[1:], hi], strict=True))
+
+
 def to_table(files: list[FileMeta]) -> pa.Table:
     return pa.table({
         "rel": [f.rel for f in files],
@@ -380,7 +400,7 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
         files, more = patiently(b, b.list_range, work.lo, work.hi, work.budget)
         if more:
             left += [Work(lo=lo, hi=hi, ranged=True, budget=more_budget)
-                     for lo, hi in pieces(files[0].rel, files[-1].rel, work.hi)]
+                     for lo, hi in by_folder(b, files[0].rel, files[-1].rel, work.hi)]
         yield Page(files, [])
         return
     stack, listed, deadline = list(work.dirs), 0, time.monotonic() + 10.0

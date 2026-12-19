@@ -283,6 +283,48 @@ class Listed:
         found = [n for n in self.names if n > lo and (hi is None or n <= hi)]
         return [meta(n) for n in found[:limit]], len(found) >= limit
 
+    def folders_after(self, rel_dir: str, after: str) -> list[str]:
+        self.requests += 1
+        base = f"{rel_dir}/" if rel_dir else ""
+        return sorted({base + n[len(base):].partition("/")[0] + "/" for n in self.names
+                       if n.startswith(base) and n > after and "/" in n[len(base):]})
+
+
+def rounds(store: Any, first: int, budget: int) -> tuple[list[str], int]:
+    """Every name a listing finds, and in how many rounds: each round lists, side by side, what
+    the one before handed back."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("rayferry.scan.FIRST", first)
+        patch.setattr("rayferry.scan.BUDGET", budget)
+        todo, seen, n = starts(store, CFG), list[str](), 0
+        while todo:
+            n, now, todo = n + 1, todo, []
+            for work in now:
+                seen += [f.rel for page in pages(store, work, CFG, todo) for f in page.files]
+    return seen, n
+
+
+@given(st.lists(st.lists(st.text("ab0", min_size=1, max_size=3), min_size=1, max_size=3).map(
+    "/".join), unique=True, max_size=80), st.integers(1, 6))
+@settings(max_examples=300, deadline=None)
+def test_ranges_split_at_folders_still_list_each_key_once(names: list[str], budget: int) -> None:
+    seen, _ = rounds(Listed(names), budget, 4 * budget)
+    assert sorted(seen) == sorted(names)
+
+
+def test_keys_numbered_within_folders_are_listed_side_by_side(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keys such as tiny/0012/0012345.bin: the first page's density said nothing past its own
+    folder, so one task listed what was left page by page while the others found nothing. A
+    copy of 47,342 files with nothing to do spent ten seconds so."""
+    names = [f"{g}/{i // 20:04d}/{i:07d}.bin" for g in ("giant", "large", "small", "tiny")
+             for i in range(600)]
+    seen, by_folders = rounds(Listed(names), 10, 160)
+    assert sorted(seen) == sorted(names) and by_folders <= 4
+    monkeypatch.setattr(Listed, "folders_after", lambda *_: [])  # as before: no folders
+    seen, by_density = rounds(Listed(names), 10, 160)
+    assert sorted(seen) == sorted(names) and by_density >= 10
+
 
 @pytest.mark.parametrize("ranged", [True, False])
 def test_the_first_listing_is_one_page_and_what_it_hands_back_lists_more(

@@ -20,7 +20,8 @@ whole. What it hands back is listed with four times as many names a task, up to 
 first files are copied.
 
 S3 and Google Cloud Storage are split by key range, so a flat folder with a million files lists in
-parallel. Other stores are walked directory by directory. When only the source is split this way,
+parallel. A range is cut where the keys of its first page suggest, and also at the folders past its
+last key, which takes one request for each folder above that key. Other stores are walked directory by directory. When only the source is split this way,
 its files are looked up at the destination by name, so a huge folder there isn't listed to find a few
 of them.
 
