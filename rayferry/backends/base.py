@@ -62,6 +62,8 @@ class Caps:
     pool: int = POOL  # connections kept: a thread without one makes a new one for each request
     pipe_from: bool = False  # reads a file a piece at a time (read_chunks): see rayferry.pipe
     pipe_to: bool = False  # writes from a body as it arrives (write_from, part_from)
+    restores: bool = False  # can make archived objects readable: restore()
+    undeletes: bool = False  # can bring deleted objects back: deleted(), undelete()
 
 
 class Writer(Protocol):
@@ -154,6 +156,23 @@ class Backend(Protocol):
         """Delete each path if it is still the version given (None: whatever it is now). Raise
         what is worth retrying, marked by partly() with the paths still to delete; return the
         paths that were kept, with why. Missing paths count as deleted."""
+        ...
+
+    def restore(self, rel: str, days: int, tier: str) -> str:
+        """Ask for an archived object to be made readable, for days where the store keeps a
+        copy for a time, at a tier: bulk, standard or expedited. Returns "", or RESTORING where
+        that was asked for already. Only where caps.restores."""
+        ...
+
+    def deleted(self, rel_dir: str) -> Iterator[list[FileMeta]]:
+        """Pages of the deleted objects under rel_dir, in any depth, that undelete() can bring
+        back: each with when it was deleted as its mtime, and as its version what undelete()
+        needs. Only where caps.undeletes."""
+        ...
+
+    def undelete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        """Bring back each path as deleted() listed it; as delete() does, raise what is worth
+        retrying, marked by partly(), and return the paths not brought back, with why."""
         ...
 
     def classify(self, exc: BaseException) -> Classified: ...

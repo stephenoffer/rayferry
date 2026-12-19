@@ -53,6 +53,11 @@ class OpKind(StrEnum):
     DELETE = "delete"  # batched source deletes after a verified move
     CHECK = "check"  # read a byte range at both ends, and compare their CRC32Cs: rayferry check
     HASH = "hash"  # read a byte range and digest it: rayferry hash
+    RESTORE = "restore"  # ask for an archived object to be made readable: rayferry restore
+    UNDELETE = "undelete"  # bring back a batch of deleted objects: rayferry undelete
+
+
+BATCHED = (OpKind.DELETE, OpKind.UNDELETE)  # ops on the many files of Op.spent at once
 
 
 class Outcome(StrEnum):
@@ -170,6 +175,7 @@ class Unit:
     bytes_rate: float = math.inf  # bytes per second it may write, for --max-gbps
     move: bool = False  # a copy goes in place only while its source is the version it read
     fold: bool = False  # names that differ only in case are one file (a mirror's lookups)
+    restore: tuple[int, str] = (0, "")  # rayferry restore: days readable, and how fast
 
 
 @dataclass(slots=True)
@@ -215,6 +221,7 @@ STILL_THERE = "the source has it, or may"  # a mirror's delete, not done: not a 
 # An earlier attempt's delete, not done: the version it copied is no longer at the destination.
 # Not a failure either: a run that lists that version still at the source copies it again.
 NO_COPY = "kept: its copy is not at the destination"
+RESTORING = "already being restored"  # an archived object someone had asked for already
 
 
 @dataclass(slots=True)

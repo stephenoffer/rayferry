@@ -8,6 +8,7 @@
 | [`check_a_copy.py`](check_a_copy.py) | Checking a copy byte for byte, and listing what differs |
 | [`find_duplicates.py`](find_duplicates.py) | Hashing a bucket, then finding files with the same bytes |
 | [`cool_old_objects.py`](cool_old_objects.py) | Moving objects past an age to a cheaper storage class, in place (needs a bucket) |
+| [`restore_then_copy.py`](restore_then_copy.py) | Asking for archived objects back, then copying each out once it is readable (needs a bucket) |
 | [`delete_old_files.py`](delete_old_files.py) | Deleting files older than an age, after counting them and asking |
 | [`ray_job.sh`](ray_job.sh) | Submitting a copy to a Ray cluster from outside it |
 
@@ -18,5 +19,6 @@ of the repository:
 python examples/quickstart.py
 ```
 
-CI runs all but `cool_old_objects.py`, which needs a bucket, on every push to `main`. For one-line recipes, see the
+CI runs all but `cool_old_objects.py` and `restore_then_copy.py`, which need a bucket, on
+every push to `main`. For one-line recipes, see the
 [command line](../docs/cli.md#recipes).

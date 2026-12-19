@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 from urllib.parse import quote
 from xml.sax.saxutils import escape
@@ -353,6 +353,38 @@ class GCS:
     def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:
         return delete_each(self, old, lambda rel, version: self.bucket.delete_blob(
             self.key(rel), if_generation_match=int(version) if version else None,
+            retry=NO_RETRY))
+
+    def restore(self, rel: str, days: int, tier: str) -> str:
+        raise NotImplementedError("Google Cloud Storage keeps nothing archived out of reach")
+
+    def deleted(self, rel_dir: str) -> Iterator[list[FileMeta]]:
+        """Soft-deleted objects, the newest generation of each name. A name's generations may
+        go on into the next page: names before a page's last are complete."""
+        root, newest = self._base(), dict[str, storage.Blob]()
+        found = self.client.list_blobs(self.bucket, prefix=self._base(rel_dir) or None,
+                                       soft_deleted=True, page_size=1000, retry=NO_RETRY)
+        for page in found.pages:
+            for b in page:
+                if b.name not in newest or (b.generation or 0) > (newest[b.name].generation or 0):
+                    newest[b.name] = b
+            yield self._soft(root, newest, max(newest, default=None))
+        yield self._soft(root, newest, None)
+
+    @staticmethod
+    def _soft(root: str, newest: dict[str, storage.Blob], last: str | None) -> list[FileMeta]:
+        out = []
+        for name in sorted(n for n in newest if last is None or n < last):
+            b = newest.pop(name)
+            when = b.soft_delete_time.timestamp() if b.soft_delete_time else 0.0
+            out.append(FileMeta(name[len(root):], b.size or 0, mtime=when, changed=when,
+                                version=str(b.generation)))
+        return out
+
+    def undelete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        """Restore each soft-deleted generation, unless a live object has its name now."""
+        return delete_each(self, old, lambda rel, generation: self.bucket.restore_blob(
+            self.key(rel), generation=int(generation or 0), if_generation_match=0,
             retry=NO_RETRY))
 
     def classify(self, exc: BaseException) -> Classified:

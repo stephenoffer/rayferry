@@ -1,6 +1,6 @@
 """rayferry rewrite on real S3: objects change class in place and keep their metadata.
 
-Needs RAYFERRY_TEST_S3=s3://bucket/prefix; CI runs it on moto's S3 server.
+Needs RAYFERRY_TEST_S3=s3://bucket/prefix, on AWS: it is run by hand, not in CI.
 """
 
 from __future__ import annotations

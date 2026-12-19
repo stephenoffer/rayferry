@@ -7,7 +7,7 @@ import functools
 import hashlib
 import os
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
@@ -61,7 +61,16 @@ from rayferry.backends.base import (
     split_uri,
 )
 from rayferry.backends.net import share_botocore
-from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec, is_archived, type_key
+from rayferry.meta import (
+    RESTORING,
+    Classified,
+    FileMeta,
+    Kind,
+    Scope,
+    Spec,
+    is_archived,
+    type_key,
+)
 
 _THROTTLE = {
     "SlowDown", "Throttling", "ThrottlingException", "RequestLimitExceeded", "TooManyRequests",
@@ -256,6 +265,7 @@ class S3:
             checks=flag(spec, "checksums", True),
             pipe_from=True,
             pipe_to=self.streams and (HAS_CRT or not flag(spec, "checksums", True)),
+            restores=self.aws and not express, undeletes=not express,
         )
 
     def key(self, rel: str) -> str:
@@ -606,13 +616,40 @@ class S3:
                     if now is not None and now.version != old[rel]:
                         kept[rel] = CHANGED
         rels = [rel for rel in old if rel not in kept]
+        return self._delete_objects(rels, old, kept, lambda rel: (
+            {"ETag": old[rel]} if old[rel] and self.caps.conditional else {}))
+
+    def deleted(self, rel_dir: str) -> Iterator[list[FileMeta]]:
+        """Objects whose latest version is a delete marker, with a version before it to bring
+        back: the marker's VersionId as their version, and the size of that version. A key's
+        versions may go on into the next page: keys before NextKeyMarker are complete."""
+        root, marker, size = self._base(), dict[str, tuple[str, float]](), dict[str, int]()
+        for page in self.client.get_paginator("list_object_versions").paginate(
+                Bucket=self.bucket, Prefix=self._base(rel_dir), **self.read_kw):
+            for m in page.get("DeleteMarkers", []):
+                if m.get("IsLatest"):
+                    marker[m["Key"]] = (m["VersionId"], m["LastModified"].timestamp())
+            for v in page.get("Versions", []):
+                size.setdefault(v["Key"], v.get("Size", 0))  # a key's newest comes first
+            done = page.get("NextKeyMarker") if page.get("IsTruncated") else None
+            ready = sorted(k for k in size.keys() | marker.keys() if done is None or k < done)
+            found = [(k, marker.pop(k, None), size.pop(k, None)) for k in ready]
+            yield [FileMeta(k[len(root):], s, mtime=m[1], changed=m[1], version=m[0])
+                   for k, m, s in found if m is not None and s is not None]
+
+    def undelete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        """Delete each delete marker: the version before it is the object again. One written
+        since has a newer version, which stays the object."""
+        return self._delete_objects(list(old), old, {}, lambda rel: {"VersionId": old[rel]})
+
+    def _delete_objects(self, rels: list[str], old: Mapping[str, str | None],
+                        kept: dict[str, str], extra: Callable[[str], dict[str, Any]],
+                        ) -> dict[str, str]:
         again: dict[str, str | None] = {}  # what the store answered SlowDown for, key by key
         first: ClientError | None = None
         root = self._base()
         for i in range(0, len(rels), 1000):
-            objects = [{"Key": self.key(rel), **(
-                {"ETag": old[rel]} if old[rel] and self.caps.conditional else {})}
-                for rel in rels[i:i + 1000]]
+            objects = [{"Key": self.key(rel), **extra(rel)} for rel in rels[i:i + 1000]]
             try:
                 resp = self.client.delete_objects(
                     Bucket=self.bucket, Delete={"Objects": objects, "Quiet": True},
@@ -634,6 +671,19 @@ class S3:
         if first is not None:
             raise partly(first, again, kept)
         return kept
+
+    def restore(self, rel: str, days: int, tier: str) -> str:
+        """A temporary copy, for days, of an object in Glacier Flexible Retrieval or Deep
+        Archive. Asked twice, S3 answers that it is on its way."""
+        try:
+            self.client.restore_object(
+                Bucket=self.bucket, Key=self.key(rel), **self.read_kw, RestoreRequest={
+                    "Days": days, "GlacierJobParameters": {"Tier": tier.title()}})
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "RestoreAlreadyInProgress":
+                return RESTORING
+            raise
+        return ""
 
     def classify(self, exc: BaseException) -> Classified:
         if isinstance(exc, ClientError):

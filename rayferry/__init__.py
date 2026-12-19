@@ -14,7 +14,8 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 __version__ = "0.1.0"
-__all__ = ["TransferError", "check", "delete", "hashes", "rewrite", "transfer"]
+__all__ = ["TransferError", "check", "delete", "hashes", "restore", "rewrite", "transfer",
+           "undelete"]
 
 log = logging.getLogger("rayferry")
 
@@ -286,8 +287,84 @@ def hashes(
                 max_connections=max_connections)
 
 
+TIERS = ("bulk", "standard", "expedited")
+
+
+def restore(
+    uri: str,
+    *,
+    days: int = 7,
+    tier: str = "bulk",
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Ask for every archived object under uri that the filters select to be made readable,
+    and return the run summary. Objects readable already are counted as the same.
+
+    S3 (Glacier Flexible Retrieval, Deep Archive): a copy readable for `days`, ready in minutes
+    (expedited), hours (standard) or up to two days (bulk, the cheapest). Azure (archive tier):
+    the blob moves to the hot tier for good, at high priority for expedited. A copy run picks
+    the objects up once they are readable; until then it leaves them out, and says so.
+    """
+    tier = tier.lower()
+    if tier not in TIERS:
+        raise ValueError(f"tier must be one of {', '.join(TIERS)}, not {tier!r}")
+    if days < 1:
+        raise ValueError("days must be 1 or more")
+    return _run(uri, "memory://rayferry-restore", command="restore", restore_as=(days, tier),
+                include=include, exclude=exclude, min_size=min_size, max_size=max_size,
+                min_age=min_age, max_age=max_age, files_from=files_from, dry_run=dry_run,
+                src_options=src_options, symlinks="skip", state_dir=state_dir,
+                max_cpus=max_cpus, max_connections=max_connections, progress=progress)
+
+
+def undelete(
+    uri: str,
+    *,
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Bring back every deleted object under uri that the filters select, and return the run
+    summary. The age filters ask when it was deleted: max_age=3600 brings back what went in the
+    last hour.
+
+    S3 (a versioned bucket): the delete marker that hides an object is deleted, and the version
+    before it is the object again. Google Cloud Storage (soft delete on): the newest soft-deleted
+    generation is restored, unless a live object has its name. Azure (soft delete on): the blob
+    is undeleted, unless a live blob has its name.
+    """
+    return _run(uri, "memory://rayferry-undelete", command="undelete", include=include,
+                exclude=exclude, min_size=min_size, max_size=max_size, min_age=min_age,
+                max_age=max_age, files_from=files_from, dry_run=dry_run,
+                src_options=src_options, symlinks="skip", state_dir=state_dir,
+                max_cpus=max_cpus, max_connections=max_connections, progress=progress)
+
+
 def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
-         algos: tuple[str, ...] = (), move: bool = False, overwrite: str = "if-different",
+         algos: tuple[str, ...] = (), restore_as: tuple[int, str] = (0, ""), move: bool = False,
+         overwrite: str = "if-different",
          verify: str = "size", include: Sequence[str] = (), exclude: Sequence[str] = (),
          symlinks: str = "follow", server_side: str = "never", max_gbps: float | None = None,
          src_options: dict[str, str] | None = None, dst_options: dict[str, str] | None = None,
@@ -313,8 +390,10 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     from rayferry.state import State, default_dir, hold
 
     begun = time.monotonic()
-    purge, check, hashing = (command == c for c in ("delete", "check", "hash"))
-    reads = check or hashing  # and writes nothing
+    purge, check, hashing, restoring, undoing = (
+        command == c for c in ("delete", "check", "hash", "restore", "undelete"))
+    reads = check or hashing or restoring  # and writes nothing at the destination
+    one_sided = purge or hashing or restoring or undoing  # lists against an empty destination
     _check(move, mirror or purge, {"overwrite": overwrite, "verify": verify,
                                    "server_side": server_side, "symlinks": symlinks},
            {"max_cpus": max_cpus, "max_connections": max_connections, "max_gbps": max_gbps,
@@ -328,14 +407,22 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     # A mistake in an option or a name is found here, before Ray is looked for or started.
     source, target = open_backend(Spec(src, src_opts)), open_backend(Spec(dst, dst_opts))
     kind = source.stat_root()
+    if kind == "missing" and undoing:  # all of it may have been deleted
+        kind = "dir"
     if kind == "missing":
         raise TransferError(f"source not found: {redact(src)}")
     roots = _roots(src, dst, kind, folder or (
         kind == "file" and target.caps.dirs and target.stat_root() == "dir"))
     if mirror and roots.single:
         raise ValueError("mirror needs a source directory, not a single file")
-    if (purge or hashing) and roots.single:
+    if one_sided and roots.single:
         raise ValueError(f"{command} takes a directory or a prefix, not a single file")
+    if undoing and not source.caps.undeletes:
+        raise ValueError("undelete works on S3 with versioning, and on Google Cloud Storage and "
+                         "Azure with soft delete: other stores keep nothing deleted")
+    if restoring and not source.caps.restores:
+        raise ValueError("restore works on Amazon S3 and Azure Blob Storage: other stores keep "
+                         "nothing archived out of reach")
     if command == "rewrite" and not (target.network and target.can_copy_from(source)):
         raise ValueError(STORES_THAT_COPY)
     mode = cluster.connect()
@@ -367,13 +454,13 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
                 model.load_json(json.load(f))
         route = make_route(source, target, move, server_side)
         if reads:
-            route = replace(route, job=command, algos=algos)
+            route = replace(route, job=command, algos=algos, restore=restore_as)
         dst_posix = local_root(dst_spec) is not None
         key_prefix = roots.dst if dst_posix else target.prefix
         cfg = ScanConfig(
             overwrite=overwrite, run_start=state.start, resumed=state.resumed, skip=skip,
             reserved=reserved, single=roots.single, dry_run=dry_run, move=move,
-            mirror=mirror, purge=purge, check=check, checksum=checksum,
+            mirror=mirror, purge=purge, check=check, checksum=checksum, restore=restoring,
             keep_class=(dst_options or {}).get("storage_class", "").lower() if (
                 command == "rewrite" and set(dst_options or {}) == {"storage_class"}) else "",
             dst_dirs=target.caps.dirs, max_key=target.caps.key_limit,
@@ -385,11 +472,12 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         source, target = open_backend(src_spec), open_backend(dst_spec)
         # Between object stores nothing in the listing waits on preflight: list meanwhile.
         early: list[Any] = [scan_task.remote(src_spec, dst_spec, w, cfg) for w in work] if (
-            source.caps.seekable and not dst_posix and len(work) == 1 and not purge) else []
-        samples = () if dry_run or purge or reads or not source.network else _samples(
-            source, cfg)
-        found = _preflight(src_spec, dst_spec, not (dry_run or purge or reads), samples,
-                           move or mirror)
+            source.caps.seekable and not dst_posix and len(work) == 1 and not (
+                purge or undoing)) else []
+        samples = () if dry_run or purge or undoing or reads or not source.network else (
+            _samples(source, cfg))
+        found = _preflight(src_spec, dst_spec, not (dry_run or purge or undoing or reads),
+                           samples, move or mirror)
         if dst_posix:
             cfg = replace(cfg, case_insensitive=any(
                 pf.case_insensitive for _, _, pf in found.values()))
@@ -413,6 +501,8 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
                     problems or ["none answered"]))
             if purge:
                 sync.purge(disp, max_delete)
+            elif undoing:
+                sync.undelete(disp)
             else:
                 disp.run([] if early else work)
             if (mirror or check) and not disp.stopping:

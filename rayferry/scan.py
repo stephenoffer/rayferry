@@ -71,6 +71,7 @@ class ScanConfig:
     check: bool = False  # rayferry check: pairs are compared, nothing is copied
     checksum: bool = False  # and those alike by size and listing are read at both ends
     keep_class: str = ""  # rayferry rewrite: objects in this storage class are as asked
+    restore: bool = False  # rayferry restore: archived objects are planned, the rest readable
     case_insensitive: bool = False
     dst_dirs: bool = False  # the destination's names are paths through directories
     max_key: int = 1024
@@ -316,6 +317,12 @@ class _Collector:
                 self.parents.add(f.rel.rstrip("/"))  # a folder's marker
                 continue
             if not fits(f, cfg):
+                continue
+            if cfg.restore:
+                if f.special == "archived":
+                    self.small.append(f)
+                else:  # readable already, or nothing a restore makes readable (a FIFO)
+                    self.info.same += 1
                 continue
             problem = _problem(f, cfg, dirs)
             if not problem and cfg.case_insensitive:

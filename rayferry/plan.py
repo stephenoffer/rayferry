@@ -18,6 +18,7 @@ from rayferry.crc import crc32c_combine
 from rayferry.ledger import Ledger, Rows
 from rayferry.meta import (
     NO_COPY,
+    RESTORING,
     STILL_THERE,
     FileMeta,
     Op,
@@ -84,6 +85,9 @@ class Plan:
         for f in files:
             if count:
                 self.ledger.planned(f)
+            if r.job == "restore":
+                self.queues.push(Op(OpKind.RESTORE, f))
+                continue
             if r.job != "copy":
                 self._add_read(f)
                 continue
@@ -205,8 +209,12 @@ class Plan:
         self.worked += r.outcome is Outcome.DONE
         if op.kind is OpKind.DELETE:
             self._deleted(op, r)
+        elif op.kind is OpKind.UNDELETE:
+            self._undeleted(op, r)
         elif op.kind in (OpKind.CHECK, OpKind.HASH):
             self._piece(op, r)
+        elif op.kind is OpKind.RESTORE:
+            self._restored(op, r)
         elif op.kind is OpKind.ABORT:
             self._aborted(op, r)
         elif op.kind in _WHOLE:
@@ -264,6 +272,20 @@ class Plan:
             del self.pieces[f.rel]
             why = "changed as it was read" if o is Outcome.CHANGED else r.detail
             self.ledger.settled(f, "failed" if o is Outcome.CHANGED else o.value, why)
+
+    def _restored(self, op: Op, r: OpResult) -> None:
+        """Asked for now, or already; or tried again, or failed."""
+        f, o = op.file, r.outcome
+        assert f is not None
+        if o is Outcome.DONE:
+            self.ledger.counts["already_restoring" if r.detail == RESTORING else "restoring"] += 1
+            self.ledger.moved(f.size)  # what is on its way: progress counts it done
+            self.ledger.finished(f)
+        elif o in _AGAIN or o is Outcome.FATAL:
+            if self._again(f, r.detail, 0, o):
+                self.queues.push(op, front=True)
+        else:
+            self.ledger.settled(f, o.value, r.detail)
 
     def _checked(self, f: FileMeta, done: list[tuple[int, int, OpResult]]) -> None:
         """The same if all its pieces are; else different, as the first that is says."""
@@ -469,6 +491,19 @@ class Plan:
         else:
             for f in op.spent:
                 self.ledger.record(f.rel, "delete-failed", r.detail)
+
+    def _undeleted(self, op: Op, r: OpResult) -> None:
+        """Brought back, or not, and why."""
+        if r.outcome is Outcome.DONE:
+            kept = dict(r.kept)
+            self.ledger.counts["undeleted"] += len(op.spent) - len(kept)
+            for rel, why in kept.items():
+                self.ledger.record(rel, "failed", why)
+        elif r.outcome in _AGAIN and self._left(op.spent[0].rel, -1, r.outcome):
+            self.queues.meta.append(op)
+        else:
+            for f in op.spent:
+                self.ledger.record(f.rel, "failed", r.detail)
 
     def _unmirrored(self, op: Op, r: OpResult) -> None:
         """A mirror's deletes at the destination: removed, or failed there. What the source has

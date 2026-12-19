@@ -7,7 +7,7 @@ import contextlib
 import os
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -55,7 +55,7 @@ from rayferry.backends.base import (
     split_uri,
 )
 from rayferry.backends.requests_ import Adapter
-from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec, type_key
+from rayferry.meta import RESTORING, Classified, FileMeta, Kind, Scope, Spec, type_key
 
 _CRC_KEY = "rayferry_crc32c"
 _PUBLIC = ".blob.core.windows.net"
@@ -191,7 +191,8 @@ class Azure:
         self.caps = Caps(
             multipart=True, min_part=1, max_part=4000 * MiB, max_parts=50_000,
             max_object=190 * TiB, seekable=False, conditional=True, native_crc=False,
-            key_limit=1024, delete_batch=256, copy_part=True,
+            key_limit=1024, delete_batch=256, copy_part=True, restores=True,
+            undeletes=True,
         )
 
     def key(self, rel: str) -> str:
@@ -397,6 +398,40 @@ class Azure:
         except ResourceModifiedError:
             if self.head(rel) is not None:  # Azure says this of a missing blob too
                 raise
+
+    def restore(self, rel: str, days: int, tier: str) -> str:
+        """Rehydration: the blob moves to the hot tier for good (days mean nothing here), at
+        high priority for expedited, else standard. Azure refuses a second request while the
+        first is under way."""
+        try:
+            self._client(rel).set_standard_blob_tier(
+                "Hot", rehydrate_priority="High" if tier == "expedited" else "Standard")
+        except HttpResponseError as exc:
+            if getattr(exc, "error_code", None) == "BlobBeingRehydrated":
+                return RESTORING
+            raise
+        return ""
+
+    def deleted(self, rel_dir: str) -> Iterator[list[FileMeta]]:
+        """Soft-deleted blobs, but not those with a live blob of the same name: undeleting
+        one of those brings back only its snapshots."""
+        root = f"{self.prefix}/" if self.prefix else ""
+        base = join(self.prefix, rel_dir)
+        found = self.container.list_blobs(name_starts_with=f"{base}/" if base else None,
+                                          include=["deleted"])
+        for page in found.by_page():
+            blobs = list(page)
+            live = {b.name for b in blobs if not b.deleted}
+            yield [self._gone(b.name[len(root):], b) for b in blobs
+                   if b.deleted and b.name not in live]
+
+    @staticmethod
+    def _gone(rel: str, props: Any) -> FileMeta:
+        when = props.deleted_time.timestamp() if props.deleted_time else 0.0
+        return FileMeta(rel, props.size or 0, mtime=when, changed=when, version="")
+
+    def undelete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        return delete_each(self, old, lambda rel, _: self._client(rel).undelete_blob())
 
     def classify(self, exc: BaseException) -> Classified:
         if isinstance(exc, ResourceExistsError):

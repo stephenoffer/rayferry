@@ -22,6 +22,7 @@ import ray
 from rayferry.backends import open_backend
 from rayferry.backends.base import MISREAD, Backend, Pipes, SourceChanged
 from rayferry.meta import (
+    BATCHED,
     NO_COPY,
     STILL_THERE,
     Classified,
@@ -37,7 +38,7 @@ from rayferry.meta import (
     Unit,
     UnitResult,
 )
-from rayferry.pack import LIMITS, PIPED_FROM, STREAM_CHUNK, hash_key, pipes
+from rayferry.pack import LIMITS, PIPED_FROM, STREAM_CHUNK, batch_key, hash_key, pipes
 from rayferry.pipe import Pipe
 from rayferry.roots import RootLost, confirm
 
@@ -285,6 +286,13 @@ def _hash(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
                     attrs=tuple((a, h.hexdigest()) for a, h in others.items()))
 
 
+def _restore(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    """Ask for an archived object to be made readable: its detail says if it was already."""
+    days, tier = x.unit.restore
+    asked = x.meter.timed(x.src, "u", "restore", 0, x.src.restore, f.rel, days, tier)
+    return OpResult(i, Outcome.DONE, asked)
+
+
 def _piped(x: Ctx, f: FileMeta, start: int, end: int | None,
            write: Callable[[Pipe, dict[str, str]], T]) -> tuple[T, int | None]:
     """Read bytes [start, end) of f on a thread of their own, and write them as they arrive:
@@ -463,15 +471,17 @@ HANDLERS: dict[OpKind, Callable[[int, Op, FileMeta, Ctx], OpResult]] = {
     OpKind.FILE: _file, OpKind.PART: _part, OpKind.STREAM: _stream_op, OpKind.COPY: _copy,
     OpKind.COPY_PART: _copy_part, OpKind.RENAME: _rename, OpKind.START: _start,
     OpKind.FINALIZE: _finalize, OpKind.ABORT: _abort, OpKind.CHECK: _check,
-    OpKind.HASH: _hash,
+    OpKind.HASH: _hash, OpKind.RESTORE: _restore,
 }
 
 
 def _delete(i: int, op: Op, x: Ctx) -> OpResult:
     """Delete a batch of files, each only as the version listed. A move's are its sources, once
     copied, looked for at the destination first if an earlier attempt left them (check). A
-    mirror's are at the destination, and looked for at the source first."""
+    mirror's are at the destination, and looked for at the source first. An undelete's are
+    brought back at the source, as it listed them."""
     at, kept = x.dst if op.mirror else x.src, dict[str, str]()
+    call = at.undelete if op.kind is OpKind.UNDELETE else at.delete
     if op.mirror:
         kept = _found(op, x)
     elif op.check:
@@ -485,7 +495,7 @@ def _delete(i: int, op: Op, x: Ctx) -> OpResult:
     started, attempt = time.monotonic(), 0
     while doomed:
         try:
-            kept |= x.meter.timed(at, "d", "", len(doomed), at.delete, doomed,
+            kept |= x.meter.timed(at, "d", batch_key(op), len(doomed), call, doomed,
                                   requests=len(doomed))
             break
         except PhaseError as err:  # partly done: try again with only what is left
@@ -515,7 +525,7 @@ def _found(op: Op, x: Ctx) -> dict[str, str]:
 
 def _execute(i: int, op: Op, x: Ctx, bucket: TokenBucket) -> OpResult:
     bucket.take()
-    if op.kind is OpKind.DELETE:
+    if op.kind in BATCHED:
         return _delete(i, op, x)
     assert op.file is not None
     return HANDLERS[op.kind](i, op, op.file, x)

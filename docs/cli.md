@@ -8,6 +8,8 @@ rayferry scan SRC [options]         list SRC and report what a copy would move
 rayferry check SRC DST [options]    compare SRC with DST: what is missing, different or extra
 rayferry hash URI [options]         digest every file under URI into hashes.parquet
 rayferry rewrite URI --set K=V      copy every object under URI onto itself, changed
+rayferry restore URI [options]      ask for the archived objects under URI to be readable
+rayferry undelete URI [options]     bring back what was deleted under URI
 rayferry delete URI [options]       delete everything under URI that the filters select
 ```
 
@@ -54,6 +56,20 @@ Move logs older than 90 days to a cheaper storage class, in place:
 
 ```bash
 rayferry rewrite s3://ours/logs --min-age 90d --set storage_class=GLACIER_IR
+```
+
+Bring last year's archived logs back for a week, then copy them out once they are readable:
+
+```bash
+rayferry restore s3://ours/logs --include '2025/*' --days 7 --tier bulk
+rayferry copy s3://ours/logs/2025 /mnt/scratch/logs   # hours later; until then it leaves them out
+```
+
+Undo a delete that went wrong in the last hour, after counting what would come back:
+
+```bash
+rayferry undelete s3://ours/models --max-age 1h --dry-run
+rayferry undelete s3://ours/models --max-age 1h
 ```
 
 Delete last month's logs, but nothing at all if there turn out to be more than a million:
@@ -184,6 +200,46 @@ A versioned bucket keeps every old version, and bills for it. `rewrite` takes th
 [filters](#choosing-files), `--dry-run`, `--max-cpus`, `--max-connections` and `--state-dir`,
 but not `--symlinks`.
 
+## Restoring
+
+`rayferry restore URI` asks for every archived object the filters select to be made readable.
+On S3 that is Glacier Flexible Retrieval and Glacier Deep Archive: S3 makes a copy that can be
+read for `--days`, and keeps the object archived. On Azure it is the archive tier: the blob moves
+to the hot tier for good, and `--days` means nothing. Other stores keep nothing out of reach, and
+`restore` refuses them.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--days N` | 7 | How long S3 keeps each readable copy. |
+| `--tier bulk\|standard\|expedited` | `bulk` | How fast, and so how dear. On S3 bulk takes up to 12 hours from Flexible Retrieval and 48 from Deep Archive, standard 3 to 5 and 12, and expedited minutes (Flexible Retrieval only). On Azure expedited asks for high priority, the others for standard. |
+| `--dry-run` | | List and count, and ask for nothing. |
+
+It also takes the [filters](#choosing-files), `--max-cpus`, `--max-connections` and
+`--state-dir`. Objects readable already, or on their way, are counted and left: the summary
+counts what it asked for as `restoring`, what someone had asked for already as
+`already_restoring`, and the rest as `same`. Requests go at the rate the store takes them, one an
+object. `restore` doesn't wait: a `copy` run picks the objects up once they are readable, and
+until then leaves them out as `archived`. Restores are billed per request and per GB retrieved.
+
+## Undeleting
+
+`rayferry undelete URI` brings back every deleted object the filters select. The age filters ask
+when it was deleted, not when it was written: `--max-age 1h` brings back what went in the last
+hour. Each store needs to have kept what was deleted:
+
+| Store | Needs | What comes back |
+|---|---|---|
+| S3 | versioning on the bucket | The delete marker that hides the object is deleted, and the version before it is the object again. An object written since keeps its new version. |
+| Google Cloud Storage | soft delete on the bucket (the default) | The newest soft-deleted generation, unless a live object has its name. |
+| Azure Blob Storage | soft delete for blobs | The blob, unless a live blob has its name. |
+
+It takes the [filters](#choosing-files), `--dry-run`, `--max-cpus`, `--max-connections` and
+`--state-dir`, but not `--symlinks`. Objects come back at the rate the store takes them: on S3,
+in batches of up to 1,000 delete markers, which count against its 3,500 changes a second as
+deletes do. What could not come back, and why, is in `failures.parquet`; the summary counts
+the rest as `undeleted`. The listing is of every version under URI, by one task: on a bucket of
+many millions of versions it takes minutes.
+
 ## Deleting
 
 `rayferry delete URI` lists everything under URI first, and deletes nothing until the listing is
@@ -204,7 +260,8 @@ whatever they lead to, and folders that can't be read stay, and are counted as `
 folders on a local disk stay too. URI must be a folder or a prefix, not a single file. Whatever went,
 or after a dry run or a refusal would have gone, is in `removed.parquet` in the state directory, and
 the first ten in the summary under `first_removed`. The exit code is 1 if anything failed or
-`--max-delete` stopped it.
+`--max-delete` stopped it. Where the store keeps what is deleted, [`undelete`](#undeleting)
+brings it back.
 
 ## Output
 

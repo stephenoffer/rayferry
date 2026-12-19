@@ -581,6 +581,15 @@ class Posix:
     def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:
         return delete_each(self, old, self._unlink)
 
+    def restore(self, rel: str, days: int, tier: str) -> str:
+        raise NotImplementedError("a file system keeps nothing archived out of reach")
+
+    def deleted(self, rel_dir: str) -> Iterator[list[FileMeta]]:
+        raise NotImplementedError("a file system keeps nothing deleted to bring back")
+
+    def undelete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        raise NotImplementedError("a file system keeps nothing deleted to bring back")
+
     def _unlink(self, rel: str, version: str | None) -> None:
         """Delete a file if it is still this version. (Someone who holds it open can still write
         to it after the check.)"""

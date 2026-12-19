@@ -234,11 +234,36 @@ def _compare(src: Spec, dst: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Tabl
     return to_table(extra), found
 
 
-def _delete(disp: Any, tables: list[Any], mirror: bool = True) -> None:
+def undelete(disp: Any) -> None:
+    """rayferry undelete: list what the source can bring back that the filters select, by
+    when it was deleted for the age filters; then bring it back, or count it, in a dry run."""
+    cfg = disp.cfg if disp.cfg.files is None else ray.put(disp.cfg)
+    try:
+        for (table, _), count in _everywhere(disp, _gone, [""], (disp.src.spec, cfg)):
+            if disp.cfg.dry_run:
+                disp.ledger.counts["undeleted"] = count
+            else:
+                _delete(disp, [table] if count else [], mirror=False, kind=OpKind.UNDELETE)
+    except (RayError, RootLost) as exc:
+        disp.ledger.record("(undelete)", "failed", f"stopped after bringing back "
+                           f"{disp.ledger.counts['undeleted']:,} files: {exc}")
+
+
+@ray.remote(num_returns=2)
+def _gone(src: Spec, cfg: ScanConfig, rel_dir: str) -> tuple[pa.Table, int]:
+    """What the source can bring back under rel_dir, that the filters select."""
+    s = open_backend(src)
+    files = [f for page in patiently(s, lambda: list(s.deleted(rel_dir))) for f in page
+             if wanted(f.rel, cfg) and fits(f, cfg)]
+    return to_table(files), len(files)
+
+
+def _delete(disp: Any, tables: list[Any], mirror: bool = True,
+            kind: OpKind = OpKind.DELETE) -> None:
     """Delete what the listing found, unless it has changed since, as ops of the dispatcher's:
     the plan counts what went (Plan._unmirrored, or Plan._deleted). Before December 2026 two
     tasks a node deleted batch after batch, with no estimate of what the store takes and deaf
-    to its throttles."""
+    to its throttles. Or bring back what an undelete listed (Plan._undeleted)."""
     if not tables:
         return
     store, where = (disp.dst, "at the destination: ") if mirror else (disp.src, "")
@@ -255,13 +280,15 @@ def _delete(disp: Any, tables: list[Any], mirror: bool = True) -> None:
             batch = store.caps.delete_batch
             for n in range(0, len(held), batch):
                 disp.plan.queues.meta.append(
-                    Op(OpKind.DELETE, spent=tuple(held[n:n + batch]), mirror=mirror))
+                    Op(kind, spent=tuple(held[n:n + batch]), mirror=mirror))
             held = []
             disp.run([])
             if disp.stopping:
-                done = ledger.counts["removed" if mirror else "deleted"]
-                ledger.record("(mirror)" if mirror else "(delete)", "failed",
-                              f"stopped after deleting {done:,} files: {disp.stopping}")
+                undo = kind is OpKind.UNDELETE
+                done = ledger.counts["undeleted" if undo else "removed" if mirror else "deleted"]
+                ledger.record("(undelete)" if undo else "(mirror)" if mirror else "(delete)",
+                              "failed", f"stopped after {'bringing back' if undo else 'deleting'}"
+                              f" {done:,} files: {disp.stopping}")
                 return
 
 

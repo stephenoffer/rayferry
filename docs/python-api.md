@@ -14,6 +14,11 @@ summary = rayferry.transfer("s3://source/data", "/mnt/nvme/data", verify="checks
 options as `check` without `dst_options`, and counts the rows of `hashes.parquet` as `hashed`.
 `rewrite(uri, options={...}, **options)` does what `rayferry rewrite --set` does, and takes
 the filters, `dry_run`, `src_options`, `state_dir`, `max_cpus`, `max_connections` and `progress`.
+`restore(uri, days=7, tier="bulk", **options)` does what `rayferry restore` does, takes the
+filters, `dry_run`, `src_options`, `state_dir`, `max_cpus`, `max_connections` and `progress`, and
+counts `restoring`, `already_restoring` and `same` in the summary.
+`undelete(uri, **options)` does what `rayferry undelete` does, takes the same options as
+`restore` but `days` and `tier`, and counts what came back as `undeleted`.
 `delete(uri, **options)` does what `rayferry delete` does: it takes `max_delete`, `dry_run`, the
 filters, `src_options`, `state_dir`, `max_cpus`, `max_connections` and `progress`, as below, and
 the summary counts what it deleted as `deleted`.

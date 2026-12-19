@@ -16,7 +16,7 @@ from dataclasses import dataclass, field, replace
 from itertools import islice, takewhile
 
 from rayferry.backends.base import POOL, Caps, MiB
-from rayferry.meta import FileMeta, Op, OpKind
+from rayferry.meta import BATCHED, FileMeta, Op, OpKind
 from rayferry.model import Model
 from rayferry.pipe import HELD
 
@@ -44,8 +44,8 @@ PIPED_FROM = MiB  # a smaller file comes in a read or two: there is nothing to o
 
 
 def op_size(op: Op) -> int:
-    """The bytes an op reads: its range, or its whole file."""
-    if op.kind in (OpKind.PART, OpKind.COPY_PART, OpKind.CHECK, OpKind.HASH):
+    """The bytes an op reads: its range, or its whole file. A restore reads none."""
+    if op.kind in (OpKind.PART, OpKind.COPY_PART, OpKind.CHECK, OpKind.HASH, OpKind.RESTORE):
         return op.end - op.start
     return op.file.size if op.file else 0
 
@@ -112,6 +112,7 @@ class Route:
     piped: bool = False  # reads go to their writes as they arrive (rayferry.pipe)
     job: str = "copy"  # or "check" (both ends are read) or "hash" (the source is): no writes
     algos: tuple[str, ...] = ()  # hash: the digests to make
+    restore: tuple[int, str] = (0, "")  # restore: days readable, and the tier
 
     @property
     def name(self) -> str:
@@ -163,8 +164,11 @@ def op_cost(op: Op, route: Route, model: Model) -> OpCost:
         t, c = model.predict(route.dst_ep, "c", tkey, size)
         moved = size if route.copy_bytes and op.kind is not OpKind.RENAME else 0
         return t, c, moved, 0, ((src_r, 1), (dst_w, 1))
-    if op.kind is OpKind.DELETE:
+    if op.kind in BATCHED:
         return delete_cost(op, route, model)
+    if op.kind is OpKind.RESTORE:  # one request that changes the object
+        t, c = model.predict(route.src_ep, "u", "restore", 0)
+        return t, c, 0, 0, ((f"{route.src_ep}|w", 1),)
     if op.kind is OpKind.START:  # the source is looked at again first
         th, ch = model.predict(route.src_ep, "m", "head", 0)
         t, c = model.predict(route.dst_ep, "u", "start", 0)
@@ -174,13 +178,18 @@ def op_cost(op: Op, route: Route, model: Model) -> OpCost:
     return t, c, 0, 0, ((dst_w, 1),)
 
 
+def batch_key(op: Op) -> str:
+    """The type key a batch's keys are timed under: a delete's, or an undelete's."""
+    return "undelete" if op.kind is OpKind.UNDELETE else ""
+
+
 def delete_cost(op: Op, route: Route, model: Model) -> OpCost:
     """A store counts each key of a delete as a request that changes it. A move's deletes are
     at its source, after looking at the copies if an earlier attempt sent them; a mirror's at
     its destination, after looking at the source."""
     keys = len(op.spent)
     at, looked = (route.dst_ep, route.src_ep) if op.mirror else (route.src_ep, route.dst_ep)
-    t, c = model.predict(at, "d", "", keys)
+    t, c = model.predict(at, "d", batch_key(op), keys)
     reqs: Requests = ((f"{at}|w", keys),)
     if op.mirror:
         tl, cl = model.predict(looked, "m", "lookup", keys)
@@ -251,12 +260,15 @@ def hash_key(tkey: str, algos: tuple[str, ...]) -> str:
     return f"{tkey}#{'+'.join(algos)}"
 
 
+ONE_SIDED = ("hash", "restore")  # jobs with nothing to do at the destination
+
+
 def byte_dims(route: Route) -> tuple[str, ...]:
     """The node resources a route's bytes pass through: in, then out. A check reads the same
     bytes at both ends instead, each through its own: rx twice for two stores. A hash only
-    reads."""
+    reads, and a restore only asks."""
     src = "rx" if route.src_net else "disk_r"
-    if route.job == "hash":
+    if route.job in ONE_SIDED:
         return (src,)
     if route.job == "check":
         return src, "rx" if route.dst_net else "disk_r"
@@ -271,7 +283,8 @@ def dst_side(route: Route) -> str:
 def store_bytes(route: Route) -> tuple[str, ...]:
     """The stores' byte estimates a route's bytes count against, in byte_dims' order."""
     src = f"{route.src_ep}|r|bytes"
-    return (src,) if route.job == "hash" else (src, f"{route.dst_ep}|{dst_side(route)}|bytes")
+    return (src,) if route.job in ONE_SIDED else (
+        src, f"{route.dst_ep}|{dst_side(route)}|bytes")
 
 
 def candidate(queue: int, cost: Cost, threads: int, route: Route, model: Model) -> Candidate:
@@ -455,9 +468,9 @@ def meta_candidate(queues: Queues, route: Route, model: Model, most: int = COPY_
                    caps: dict[str, float] | None = None) -> Candidate:
     """The next metadata ops, one a thread: deletes, or the others, never both, as uploads wait
     for their starts."""
-    if queues.meta[0].kind is OpKind.DELETE:
+    if queues.meta[0].kind in BATCHED:
         return deletes_candidate(queues, route, model, most, caps or {})
-    ops = list(islice(takewhile(lambda op: op.kind is not OpKind.DELETE, queues.meta),
+    ops = list(islice(takewhile(lambda op: op.kind not in BATCHED, queues.meta),
                       min(MAX_META, most)))
     cand = candidate(META, cost_of(ops, route, model), len(ops), route, model)
     cand.ops = ops
@@ -476,7 +489,7 @@ def deletes_candidate(queues: Queues, route: Route, model: Model, most: int,
     head = queues.meta[0]
     at = route.dst_ep if head.mirror else route.src_ep
     room = caps.get(f"{at}|w|ops", math.inf) / DELETE_SHARE
-    p = model.params(at, "d", "")
+    p = model.params(at, "d", batch_key(head))
     if p.beta * room < 1:  # k keys at a time, as k / (a + beta k) keys a second, within room
         k = max(1, int(room * p.a / (1 - p.beta * room)))
         if k < len(head.spent):
@@ -486,7 +499,7 @@ def deletes_candidate(queues: Queues, route: Route, model: Model, most: int,
     most = min(most, MAX_META)
     ops: list[Op] = []
     keys, seconds = 0, 0.0
-    for op in takewhile(lambda op: op.kind is OpKind.DELETE, queues.meta):
+    for op in takewhile(lambda op: op.kind is head.kind, queues.meta):
         t = op_cost(op, route, model)[0]
         if ops and (keys + len(op.spent) > room * DELETE_UNIT or seconds + t > most * DELETE_UNIT):
             break

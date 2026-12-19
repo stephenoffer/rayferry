@@ -39,6 +39,7 @@ from rayferry.pack import (
     LIMITS,
     META,
     NODE_DIMS,
+    ONE_SIDED,
     QUEUE_NAMES,
     RANGE,
     Candidate,
@@ -351,7 +352,7 @@ class Dispatcher:
         unit = Unit(self.uid, cand.queue, cand.ops, cand.threads, self.src.spec, self.dst.spec,
                     self.verify, self.cfg.overwrite == "never", 2 * rate or math.inf,
                     cand.seconds, nc, memory, node.id, cand.demand.get(self.capped, math.inf),
-                    self.plan.move, self.cfg.case_insensitive)
+                    self.plan.move, self.cfg.case_insensitive, self.route.restore)
         self._launch(Flight(unit, cand, now, self.model.unit_scale(cand.queue)), node)
         self.explore_until = self.explore_until or now + 2 * TARGET
 
@@ -506,7 +507,7 @@ class Dispatcher:
             self.route.copy_bytes) else 0.0  # what the kernel copied between two filesystems
         # A check reads as much at each end, and a hash only reads: neither writes.
         job, read = self.route.job, result.bytes_read
-        sides = (read,) if job == "hash" else (read / 2, read / 2) if job == "check" else (
+        sides = (read,) if job in ONE_SIDED else (read / 2, read / 2) if job == "check" else (
             read, result.bytes_written)
         for dim, n in zip(byte_dims(self.route), sides, strict=True):
             node.carried[dim] = node.carried.get(dim, 0.0) + n + inside

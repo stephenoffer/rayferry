@@ -14,13 +14,16 @@ from typing import IO, Any
 
 from rayferry import (
     ALGOS,
+    TIERS,
     TransferError,
     __version__,
     check,
     delete,
     hashes,
+    restore,
     rewrite,
     transfer,
+    undelete,
 )
 
 GB = 1e9
@@ -102,12 +105,23 @@ def _parser() -> argparse.ArgumentParser:
                    help="what to change, as --dst-opt takes it: storage_class, sse, kms_key_id, "
                         "acl (S3); storage_class, kms_key (GCS)")
     w.add_argument("--dry-run", action="store_true", help="list and count, change nothing")
+    r = sub.add_parser("restore", help="ask for the archived objects under URI to be readable")
+    r.add_argument("uri")
+    r.add_argument("--days", type=int, default=7,
+                   help="how long S3 keeps each readable copy (default: 7)")
+    r.add_argument("--tier", choices=TIERS, default="bulk",
+                   help="how fast, and so how dear: bulk takes up to two days (default: bulk)")
+    r.add_argument("--dry-run", action="store_true", help="list and count, ask for nothing")
+    u = sub.add_parser("undelete", help="bring back what was deleted under URI (--max-age: "
+                       "deleted since)")
+    u.add_argument("uri")
+    u.add_argument("--dry-run", action="store_true", help="list and count, bring back nothing")
     d = sub.add_parser("delete", help="delete everything under URI that the filters select")
     d.add_argument("uri")
     d.add_argument("--max-delete", type=int, metavar="N",
                    help="delete nothing if there are more than N files")
     d.add_argument("--dry-run", action="store_true", help="list and count, delete nothing")
-    for c in (k, h, w, d):
+    for c in (k, h, w, r, u, d):
         c.add_argument("--state-dir", help="where run state goes (a path or URI)")
         c.add_argument("--max-cpus", type=float,
                        help="most Ray CPUs to hold across the cluster (default: all free)")
@@ -116,7 +130,7 @@ def _parser() -> argparse.ArgumentParser:
     for name, c in sub.choices.items():
         c.add_argument("--include", action="append", default=[], metavar="GLOB")
         c.add_argument("--exclude", action="append", default=[], metavar="GLOB")
-        if name not in ("delete", "rewrite"):  # links: what one leads to is not under URI
+        if name not in ("delete", "rewrite", "restore", "undelete"):  # a link leads elsewhere
             c.add_argument("--symlinks", choices=("follow", "skip"), default="follow")
         c.add_argument("--min-size", type=size, default=0, help="skip smaller files (64K, 1G)")
         c.add_argument("--max-size", type=size, help="skip larger files")
@@ -223,6 +237,14 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
             summary = rewrite(args.uri, options=dict(args.set), dry_run=args.dry_run,
                               state_dir=args.state_dir, max_cpus=args.max_cpus,
                               max_connections=args.max_connections, **common)
+        elif args.command == "restore":
+            summary = restore(args.uri, days=args.days, tier=args.tier, dry_run=args.dry_run,
+                              state_dir=args.state_dir, max_cpus=args.max_cpus,
+                              max_connections=args.max_connections, **common)
+        elif args.command == "undelete":
+            summary = undelete(args.uri, dry_run=args.dry_run, state_dir=args.state_dir,
+                               max_cpus=args.max_cpus, max_connections=args.max_connections,
+                               **common)
         elif args.command == "delete":
             summary = delete(args.uri, max_delete=args.max_delete, dry_run=args.dry_run,
                              state_dir=args.state_dir, max_cpus=args.max_cpus,
@@ -263,6 +285,13 @@ def describe(s: dict[str, Any], command: str = "copy") -> str:
         return _deleted(s)
     if command == "check":
         return _checked(s)
+    if command == "restore":
+        return _restoring(s)
+    if command == "undelete":
+        line = (f"rayferry: would bring back {s['undeleted']:,} files" if s.get("dry_run") else
+                f"rayferry: brought back {s['undeleted']:,} files in {s['seconds']:,.0f} s")
+        return line + (f"; {s['failed']:,} failed: see {s['state_dir']}/failures.parquet"
+                       if s.get("failed") else "")
     if command == "hash":
         line = (f"rayferry: hashed {s['hashed']:,} files ({s['bytes'] / 1e9:,.1f} GB read) in "
                 f"{s['seconds']:,.0f} s; see {s['state_dir']}/hashes.parquet")
@@ -294,6 +323,20 @@ def _deleted(s: dict[str, Any]) -> str:
                                                         ("special", "left out")) if s.get(k))
     see = f"{s['state_dir']}/{'failures' if rest else 'removed'}.parquet"
     return line + (f"; {rest}" if rest else "") + f"; see {see}"
+
+
+def _restoring(s: dict[str, Any]) -> str:
+    if s.get("dry_run"):
+        line = (f"rayferry: would restore {s['files_planned']:,} archived objects "
+                f"({s['bytes_planned'] / GB:,.1f} GB)")
+    else:
+        line = (f"rayferry: asked to restore {s['restoring']:,} archived objects "
+                f"({s['bytes'] / GB:,.1f} GB) in {s['seconds']:,.0f} s")
+    rest = [f"{s[k]:,} {name}" for k, name in (
+        ("already_restoring", "already on their way"), ("same", "readable already"),
+        ("failed", "failed")) if s.get(k)]
+    return line + (f"; {', '.join(rest)}" if rest else "") + (
+        f"; see {s['state_dir']}/failures.parquet" if s.get("failed") else "")
 
 
 def _checked(s: dict[str, Any]) -> str:
