@@ -22,6 +22,7 @@ import google_crc32c
 import psutil
 import ray
 
+from rayferry import maps
 from rayferry.backends import open_backend
 from rayferry.backends.base import Backend, MiB, redact
 from rayferry.meta import FileMeta, Kind, Scope, Spec
@@ -246,9 +247,12 @@ class NodeProbe:
                         retrans, segments)
 
     def preflight(self, src: Spec, dst: Spec, write: bool,
-                  samples: Sequence[FileMeta] = (), deletes: bool = False) -> Preflight:
+                  samples: Sequence[FileMeta] = (), deletes: bool = False, gone: bool = False,
+                  imports: str = "") -> Preflight:
         """Check this node against both stores; write=False (a dry run) changes neither. samples:
-        files of the source to try to read. deletes: for a sync or a move."""
+        files of the source to try to read. deletes: for a sync or a move. gone: the source may
+        be all deleted (rayferry undelete). imports: a map's function, "module:function", which
+        must load here."""
         threads, files = _thread_limits()
         out = Preflight(ok=True, cpu_limit=_cpu_limit(), mem_limit=_memory()[1],
                         threads=threads, files=files)
@@ -260,7 +264,7 @@ class NodeProbe:
         try:
             s = open_backend(src)
             kind = patiently(s, s.stat_root)
-            if kind == "missing":
+            if kind == "missing" and not gone:
                 out.errors.append(f"source not found: {redact(src.uri)}")
             elif kind == "dir":
                 patiently(s, s.peek)
@@ -269,6 +273,8 @@ class NodeProbe:
                 out.errors.append("source directory is not shared with this node")
         except Exception as exc:
             out.errors.append(f"source: {type(exc).__name__}: {exc}"[:300])
+        if imports and (why := maps.unloadable(imports)):
+            out.errors.append(why)
         try:
             if not sees(dst):  # and do not write to whatever is there instead
                 out.errors.append("destination directory is not shared with this node")

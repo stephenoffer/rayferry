@@ -13,12 +13,13 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
-from typing import Any, TypeVar, cast
+from dataclasses import dataclass, field, replace
+from typing import Any, Protocol, TypeVar, cast
 
 import google_crc32c
 import ray
 
+from rayferry import maps
 from rayferry.backends import open_backend
 from rayferry.backends.base import MISREAD, Backend, Pipes, SourceChanged
 from rayferry.meta import (
@@ -28,6 +29,7 @@ from rayferry.meta import (
     Classified,
     FileMeta,
     Kind,
+    MapJob,
     Op,
     OpKind,
     OpResult,
@@ -131,6 +133,14 @@ class Pace:
         return self.pay(0, ahead=0.0)
 
 
+class Timed(Protocol):
+    """What the meter times: a store, or a map's function."""
+
+    endpoint: str
+
+    def classify(self, exc: BaseException) -> Classified: ...
+
+
 class Meter:
     """Thread-safe counters a unit returns: per-key sufficient statistics and error counts."""
 
@@ -141,7 +151,7 @@ class Meter:
         self.throttled: dict[tuple[str, str], float] = {}  # when, the last time
         self.read = self.written = self.transient = 0
 
-    def timed(self, backend: Backend, side: str, tkey: str, size: int,
+    def timed(self, backend: Timed, side: str, tkey: str, size: int,
               fn: Callable[..., T], *args: Any, requests: int = 1) -> T:
         """fn(*args), timed under (backend, side, tkey) and counted as requests to the store:
         a delete of many keys is that many, as the store counts them."""
@@ -291,6 +301,52 @@ def _restore(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     days, tier = x.unit.restore
     asked = x.meter.timed(x.src, "u", "restore", 0, x.src.restore, f.rel, days, tier)
     return OpResult(i, Outcome.DONE, asked)
+
+
+def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    """Give a file to the map's function. Bytes it returns are written as the file's output;
+    anything else but None is kept, as text, for results.parquet."""
+    job = cast(MapJob, x.unit.map)
+    if job.remote:
+        return _invoke(i, f, job, x)
+    data, _ = _read(x, f)
+    fn = maps.Function(job)
+    try:
+        got = x.meter.timed(fn, "f", f.type_key, len(data), fn, data, f)
+    except PhaseError as err:  # anything else it raises is this file's failure
+        if isinstance(err.__cause__, maps.TryAgain):
+            return OpResult(i, Outcome.RETRY, f"the function asked to try again: {err.__cause__}")
+        raise
+    if got is None:
+        return OpResult(i, Outcome.DONE)
+    if not isinstance(got, (bytes, bytearray, memoryview)):
+        return OpResult(i, Outcome.DONE, attrs=(("result", str(got)[:RESULT_MOST]),))
+    if not job.writes:
+        return OpResult(i, Outcome.FAILED, "the function returned bytes, and there is no "
+                        "destination to write them to")
+    rel, out = maps.out_name(f.rel, job.suffix, job.swap), bytes(got)
+    crc = _crc(out, x.unit.verify)
+    made = replace(f, rel=rel, size=len(out), crc32c=crc, sparse=False)
+    x.meter.timed(x.dst, "w", f.type_key, len(out), x.dst.write, rel, out, {}, made,
+                  x.unit.no_clobber, crc)
+    return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", rel),))
+
+
+RESULT_MOST = 4096  # characters of a function's result kept for results.parquet
+
+
+def _invoke(i: int, f: FileMeta, job: MapJob, x: Ctx) -> OpResult:
+    """Give an object to a Lambda function, as S3 Batch Operations would. A TemporaryFailure
+    is tried again later; a PermanentFailure, or the function raising, fails the object."""
+    fn = maps.lambda_for(cast(str, job.fn))
+    src = cast(Any, x.src)  # S3: other stores are refused before the run
+    code, text = x.meter.timed(fn, "w", f.type_key, f.size, fn.invoke, src.bucket,
+                               src.key(f.rel), dict(job.args), job.run)
+    if code == "Succeeded":
+        return OpResult(i, Outcome.DONE, attrs=(("result", text[:RESULT_MOST]),))
+    if code == "TemporaryFailure":
+        return OpResult(i, Outcome.RETRY, f"TemporaryFailure: {text}"[:1000])
+    return OpResult(i, Outcome.FAILED, f"{code}: {text}"[:1000])
 
 
 def _piped(x: Ctx, f: FileMeta, start: int, end: int | None,
@@ -471,7 +527,7 @@ HANDLERS: dict[OpKind, Callable[[int, Op, FileMeta, Ctx], OpResult]] = {
     OpKind.FILE: _file, OpKind.PART: _part, OpKind.STREAM: _stream_op, OpKind.COPY: _copy,
     OpKind.COPY_PART: _copy_part, OpKind.RENAME: _rename, OpKind.START: _start,
     OpKind.FINALIZE: _finalize, OpKind.ABORT: _abort, OpKind.CHECK: _check,
-    OpKind.HASH: _hash, OpKind.RESTORE: _restore,
+    OpKind.HASH: _hash, OpKind.RESTORE: _restore, OpKind.MAP: _map,
 }
 
 

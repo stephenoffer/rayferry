@@ -15,8 +15,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from itertools import islice, takewhile
 
-from rayferry.backends.base import POOL, Caps, MiB
-from rayferry.meta import BATCHED, FileMeta, Op, OpKind
+from rayferry.backends.base import POOL, Caps, GiB, MiB
+from rayferry.meta import BATCHED, FileMeta, MapJob, Op, OpKind
 from rayferry.model import Model
 from rayferry.pipe import HELD
 
@@ -76,6 +76,12 @@ def footprint(threads: int, held: int) -> int:
         min(threads, CONNECTIONS) * CONNECTION))
 
 
+def held_by(peak: int, threads: int, size: float) -> float:
+    """What footprint() says each thread held, per byte of the file it was given, of a unit
+    whose memory peaked at `peak`: footprint(threads, size * held_by(...)) == peak."""
+    return max(0, peak - OVERHEAD) / (1.5 * threads + 1) / max(size, 1.0)
+
+
 def memory_for(threads: int, held: int) -> int:
     return mem_round(footprint(threads, held))
 
@@ -113,6 +119,7 @@ class Route:
     job: str = "copy"  # or "check" (both ends are read) or "hash" (the source is): no writes
     algos: tuple[str, ...] = ()  # hash: the digests to make
     restore: tuple[int, str] = (0, "")  # restore: days readable, and the tier
+    map: MapJob | None = None  # map, apply and lambda: what each file is given to
 
     @property
     def name(self) -> str:
@@ -166,6 +173,8 @@ def op_cost(op: Op, route: Route, model: Model) -> OpCost:
         return t, c, moved, 0, ((src_r, 1), (dst_w, 1))
     if op.kind in BATCHED:
         return delete_cost(op, route, model)
+    if op.kind is OpKind.MAP:
+        return map_cost(size, tkey, route, model)
     if op.kind is OpKind.RESTORE:  # one request that changes the object
         t, c = model.predict(route.src_ep, "u", "restore", 0)
         return t, c, 0, 0, ((f"{route.src_ep}|w", 1),)
@@ -255,18 +264,39 @@ class Candidate:
     ops: list[Op] = field(default_factory=list)  # filled when the unit is taken
 
 
+def map_cost(size: int, tkey: str, route: Route, model: Model) -> OpCost:
+    """A file given to a map's function: read whole, the function run on it in the thread, and
+    what it returns written. A Lambda function is one request, and moves nothing here."""
+    job = route.map
+    assert job is not None
+    if job.remote:
+        t, c = model.predict(job.endpoint, "w", tkey, size)
+        return t, c, 0, 0, ((f"{job.endpoint}|w", 1),)
+    out, held = model.map_ratios(job.endpoint, min(queue_of(size), len(LIMITS) - 1))
+    tr, cr = model.predict(route.src_ep, "r", tkey, size)
+    tf, cf = model.predict(job.endpoint, "f", tkey, size)
+    reqs: Requests = ((f"{route.src_ep}|r", 1),)
+    if not job.writes:
+        return tr + tf, cr + cf, size, int(size * held), reqs
+    tw, cw = model.predict(route.dst_ep, "w", tkey, int(size * out))
+    return (tr + tf + tw, cr + cf + cw, size, int(size * held),
+            (*reqs, (f"{route.dst_ep}|w", 1)))
+
+
 def hash_key(tkey: str, algos: tuple[str, ...]) -> str:
     """The model's key for reads that are digested as they arrive: they cost more CPU."""
     return f"{tkey}#{'+'.join(algos)}"
 
 
-ONE_SIDED = ("hash", "restore")  # jobs with nothing to do at the destination
+ONE_SIDED = ("hash", "restore", "apply", "lambda")  # jobs that write nothing at the destination
+MAPS = ("map", "apply", "lambda")  # rayferry map: to a destination, or results alone, or Lambda
+MAP_MOST = GiB  # a larger file is more than a unit's memory budget holds, read whole
 
 
 def byte_dims(route: Route) -> tuple[str, ...]:
     """The node resources a route's bytes pass through: in, then out. A check reads the same
     bytes at both ends instead, each through its own: rx twice for two stores. A hash only
-    reads, and a restore only asks."""
+    reads, and a restore or a Lambda function only asks."""
     src = "rx" if route.src_net else "disk_r"
     if route.job in ONE_SIDED:
         return (src,)

@@ -6,6 +6,7 @@ import math
 import mimetypes
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Any
 
 
 class Kind(StrEnum):
@@ -55,6 +56,7 @@ class OpKind(StrEnum):
     HASH = "hash"  # read a byte range and digest it: rayferry hash
     RESTORE = "restore"  # ask for an archived object to be made readable: rayferry restore
     UNDELETE = "undelete"  # bring back a batch of deleted objects: rayferry undelete
+    MAP = "map"  # a function on a whole file, or a Lambda function on an object: rayferry map
 
 
 BATCHED = (OpKind.DELETE, OpKind.UNDELETE)  # ops on the many files of Op.spent at once
@@ -176,6 +178,28 @@ class Unit:
     move: bool = False  # a copy goes in place only while its source is the version it read
     fold: bool = False  # names that differ only in case are one file (a mirror's lookups)
     restore: tuple[int, str] = (0, "")  # rayferry restore: days readable, and how fast
+    map: MapJob | None = None  # rayferry map: what each file is given to
+
+
+class TryAgain(Exception):
+    """Raise it from a map's function to have the file tried again later: three tries in all."""
+
+
+@dataclass(frozen=True, slots=True)
+class MapJob:
+    """What rayferry map gives each file to, and where what it returns goes."""
+
+    fn: Any  # "module:function", a Ray reference to a callable, or a Lambda function's ARN
+    endpoint: str  # where the model learns its cost: fn://module.function or lambda://name
+    args: tuple[tuple[str, str], ...] = ()  # keyword arguments, or a Lambda's userArguments
+    suffix: str = ""  # added to each output's name
+    swap: bool = False  # in place of its extension
+    writes: bool = False  # bytes it returns are written to the destination
+    run: str = ""  # this run's id: the job id a Lambda function is given
+
+    @property
+    def remote(self) -> bool:
+        return isinstance(self.fn, str) and self.fn.startswith("arn:") and ":lambda:" in self.fn
 
 
 @dataclass(slots=True)

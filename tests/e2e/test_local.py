@@ -15,6 +15,7 @@ import pyarrow.parquet as pq
 import pytest
 import ray
 
+import rayferry
 from rayferry import TransferError, check, delete, hashes, transfer
 from rayferry.backends.base import MiB
 from rayferry.model import Model
@@ -396,3 +397,62 @@ def test_hashes_lists_every_file_with_its_digests(tmp_path: Path) -> None:
     assert got["d/b"]["crc32c"] == "00000000" and got["a"]["size"] == 5
     inventory = hashes(str(src), algos=[])
     assert (inventory["hashed"], inventory["bytes"]) == (3, 0)
+
+
+def shout(data: bytes, meta: Any, end: str = "") -> Any:
+    """A map's function, for every node to import as tests.e2e.test_local:shout."""
+    if meta.rel.endswith(".skip"):
+        return None
+    if meta.rel.endswith(".count"):
+        return len(data)
+    if meta.rel.endswith(".bad"):
+        raise ValueError("not text")
+    return data.upper() + end.encode()
+
+
+def test_map_writes_what_a_function_returns_and_redoes_only_what_changed(
+        tmp_path: Path) -> None:
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    (src / "d").mkdir(parents=True)
+    for rel, data in {"a.txt": b"alpha", "d/b.txt.gz": b"beta", "c.skip": b"x",
+                      "n.count": b"12345", "z.bad": b"z"}.items():
+        (src / rel).write_bytes(data)
+    s = rayferry.map(str(src), str(dst), fn="tests.e2e.test_local:shout", args={"end": "?"},
+                     suffix=".up", replace_extension=True)
+    assert (s["mapped"], s["failed"], s["status"]) == (4, 1, "partial")
+    assert digest(dst) == {rel: hashlib.sha256(data).hexdigest() for rel, data in (
+        ("a.up", b"ALPHA?"), ("d/b.up", b"BETA?"))}
+    rows = {r["rel"]: r for r in pq.read_table(
+        os.path.join(s["state_dir"], "results.parquet")).to_pylist()}
+    assert (rows["a.txt"]["output"], rows["n.count"]["result"]) == ("a.up", "5")
+    assert rows["c.skip"]["output"] is None and "z.bad" not in rows
+    failed = pq.read_table(os.path.join(s["state_dir"], "failures.parquet")).to_pylist()
+    assert [(f["rel"], "ValueError: not text" in f["detail"]) for f in failed] == [("z.bad", True)]
+    # Those with an output newer than they are are done; the rest, and what changed, again.
+    later = time.time() + 60
+    os.utime(src / "a.txt", (later, later))
+    again = rayferry.map(str(src), str(dst), fn="tests.e2e.test_local:shout",
+                         args={"end": "?"}, suffix=".up", replace_extension=True)
+    assert (again["same"], again["mapped"], again["failed"]) == (1, 3, 1)
+
+
+def test_map_of_a_function_keeps_what_it_returns(tmp_path: Path) -> None:
+    """A function defined anywhere, shipped to the nodes; with no destination, what it
+    returns is the result."""
+    src = tmp_path / "src"
+    src.mkdir()
+    for i in range(50):
+        (src / f"f{i:02d}").write_bytes(b"x" * i)
+    unit = "bytes"
+
+    def size_of(data: bytes, meta: Any) -> str:
+        return f"{len(data)} {unit}"
+
+    s = rayferry.map(str(src), fn=size_of)
+    assert (s["mapped"], s["bytes"], s["failed"]) == (50, sum(range(50)), 0)
+    rows = pq.read_table(os.path.join(s["state_dir"], "results.parquet")).to_pylist()
+    assert sorted((r["rel"], r["result"]) for r in rows) == [
+        (f"f{i:02d}", f"{i} bytes") for i in range(50)]
+    with pytest.raises(TransferError, match="cannot load --fn"):
+        rayferry.map(str(src), fn="tests.e2e.no_such_module:f")
+

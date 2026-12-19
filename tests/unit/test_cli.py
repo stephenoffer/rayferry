@@ -1,6 +1,7 @@
 """Parsing the command line, and the summary people read."""
 
 import argparse
+import ast
 import json
 import os
 from pathlib import Path
@@ -172,3 +173,12 @@ def test_limits_reach_the_transfer(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(cli, "transfer", fake)
     cli.main(["copy", "/a", "/b", "--max-connections", "7", "--manifest"])
     assert given["max_connections"] == 7 and given["manifest"] is True
+
+
+def test_python_m_runs_main_once_everything_is_defined() -> None:
+    """Run as python -m rayferry.cli, the module runs top to bottom: a summary described by a
+    function defined below the main guard was a NameError."""
+    tree = ast.parse(Path(cli.__file__).read_text())
+    last = tree.body[-1]
+    assert isinstance(last, ast.If) and "__main__" in ast.unparse(last.test)
+

@@ -6,6 +6,8 @@
         --include 'large/0000/0000*' --methods rayferry,rclone --out results.json
     python benchmarks/command_bench.py rewrite s3://bucket/data/full s3://bucket/runs/cmd \
         --include 'tiny/00*' --methods rayferry,rclone --out results.json
+    python benchmarks/command_bench.py map s3://bucket/data/full s3://bucket/runs/cmd \
+        --include 'tiny/00*' --methods rayferry,raydata --out results.json
 
 delete: before each run, rayferry copies what --include selects of SRC to a new folder under
 DST (inside S3, untimed). The method then deletes that folder, timed, and the run counts what is
@@ -19,6 +21,10 @@ rewrite: a fresh copy before each run, as for delete. The method moves every obj
 folder to the STANDARD_IA storage class with a copy onto itself: rayferry rewrite --set
 storage_class=STANDARD_IA against rclone settier. The run counts the objects still in another
 class. Each run's objects cost a month of STANDARD_IA storage, at least 128 KiB each.
+
+map: each run gzips every file --include selects of SRC into a new folder under DST, each to an
+object of its own (benchmarks/map_bench.py): rayferry map with the function, against Ray Data's
+read_binary_files and a map_batches that writes. The run counts the files left without one.
 """
 
 from __future__ import annotations
@@ -37,6 +43,7 @@ import baselines
 import boto3
 import pyarrow.fs as pafs
 import ray
+from map_bench import listed
 from ray import cloudpickle
 from run_bench import made_with, save
 from wipe import own_folder, wipe
@@ -99,9 +106,22 @@ def not_rewritten(uri: str) -> int:
                for page in pages for o in page.get("Contents", []))
 
 
+MAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "map_bench.py")
+
+
+def rayferry_map(src: str, out: str, include: str) -> list[str]:
+    return [sys.executable, MAP, "rayferry", src, out, "--include", include, "--state-dir",
+            f"/tmp/rayferry-map-{uuid.uuid4().hex}"]
+
+
+def raydata_map(src: str, out: str, include: str) -> list[str]:
+    return [sys.executable, MAP, "raydata", src, out, "--include", include]
+
+
 METHODS = {"delete": {"rayferry": rayferry, "s5cmd": s5cmd, "rclone": rclone},
            "check": {"rayferry": rayferry_check, "rclone": rclone_check},
-           "rewrite": {"rayferry": rayferry_rewrite, "rclone": rclone_settier}}
+           "rewrite": {"rayferry": rayferry_rewrite, "rclone": rclone_settier},
+           "map": {"rayferry": rayferry_map, "raydata": raydata_map}}
 ENV = {**os.environ, "RCLONE_S3_PROVIDER": "AWS", "RCLONE_S3_ENV_AUTH": "true",
        "RCLONE_S3_REGION": os.environ.get("AWS_REGION", "us-east-1")}
 
@@ -143,6 +163,18 @@ def fresh(command: str, method: str, src: str, dst: str, include: str) -> dict[s
             "summary": summary}
 
 
+def mapped(method: str, src: str, dst: str, include: str, made: int) -> dict[str, Any]:
+    """A function over what include selects, into a new folder: left is what has no output."""
+    out = own_folder(src, dst)
+    try:
+        code, seconds, summary = timed(METHODS["map"][method](src, out, include))
+        left = made - count(out)
+    finally:
+        wipe(out)
+    return {"method": method, "exit": code, "seconds": seconds, "objects": made, "left": left,
+            "per_s": round((made - left) / seconds) if seconds else None, "summary": summary}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=METHODS)
@@ -168,6 +200,8 @@ def main() -> None:
         first = copy(args.src, args.dst, "--include", args.include)
         pair = (first, copy(first, args.dst))
         made = count(first)
+    elif args.command == "map":
+        made = len(listed(args.src, args.include))
     rows = []
     try:
         for rep in range(args.repeats):  # each method first in turn
@@ -177,6 +211,8 @@ def main() -> None:
                     row = {"method": method, "exit": code, "seconds": seconds, "objects": made,
                            "left": 0, "per_s": round(made / seconds) if seconds else None,
                            "summary": summary}
+                elif args.command == "map":
+                    row = mapped(method, args.src, args.dst, args.include, made)
                 else:
                     row = fresh(args.command, method, args.src, args.dst, args.include)
                 print(json.dumps({**row, "repeat": rep}), flush=True)

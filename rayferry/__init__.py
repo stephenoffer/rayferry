@@ -14,8 +14,10 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 __version__ = "0.1.0"
-__all__ = ["TransferError", "check", "delete", "hashes", "restore", "rewrite", "transfer",
-           "undelete"]
+__all__ = ["TransferError", "TryAgain", "check", "delete", "hashes", "map", "restore",
+           "rewrite", "transfer", "undelete"]
+
+from rayferry.meta import TryAgain
 
 log = logging.getLogger("rayferry")
 
@@ -362,6 +364,88 @@ def undelete(
                 max_cpus=max_cpus, max_connections=max_connections, progress=progress)
 
 
+LAMBDA_ARN = re.compile(r"arn:aws[a-z-]*:lambda:[a-z0-9-]+:\d{12}:function:[\w-]+(:[\w$-]+)?")
+
+
+def map(
+    src: str,
+    dst: str | None = None,
+    *,
+    fn: Callable[..., Any] | str | None = None,
+    lambda_function: str | None = None,
+    args: dict[str, str] | None = None,
+    suffix: str = "",
+    replace_extension: bool = False,
+    overwrite: str = "if-different",
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    symlinks: str = "follow",
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    dst_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Give every file under src that the filters select to fn, or every object to an AWS
+    Lambda function, and return the run summary. results.parquet, in the state directory, gets
+    a row a file done: its output's name, or what fn returned.
+
+    fn(data, meta, **args) gets the file's bytes and its FileMeta (rel, size, mtime, version).
+    Bytes it returns are written to dst as the file's output, named rel + suffix (with
+    replace_extension, in place of its extension and a compression extension after it); None
+    writes nothing; anything else is kept as text in results.parquet. It raises TryAgain to have
+    the file tried again later, and anything else to fail it, with its message. fn is a function,
+    shipped to every node, or "module:function", which every node must import: preflight checks.
+    Files are read whole: one over 1 GiB fails. Units are sized by what the function costs, as
+    learned: its time and CPU, the bytes it returns, and the memory it holds, per byte. A rerun
+    leaves files whose output is newer than they are; overwrite="always" does them all again.
+
+    lambda_function: the ARN of a Lambda function, invoked once for each object of an S3 src
+    with the event S3 Batch Operations sends (schema 2.0, one task, args as userArguments), so
+    that a function written for it works unchanged. Its resultString goes in results.parquet; a
+    TemporaryFailure is tried again later, and a PermanentFailure fails the object. Invocations
+    go at the rate the function takes, slowing down for TooManyRequestsException.
+    """
+    from rayferry.maps import endpoint
+    from rayferry.meta import MapJob
+
+    if (fn is None) == (lambda_function is None):
+        raise ValueError("map needs a function: fn, or lambda_function, not both")
+    if lambda_function is not None:
+        if not LAMBDA_ARN.fullmatch(lambda_function):
+            raise ValueError(f"not the ARN of a Lambda function: {lambda_function!r}")
+        if dst is not None or suffix or replace_extension:
+            raise ValueError("a Lambda function writes where it likes: give it no destination")
+        if not src.startswith("s3://"):
+            raise ValueError("a Lambda function is given S3 objects: the source must be S3")
+        name = lambda_function.split(":")[6]
+        job = MapJob(lambda_function, f"lambda://{name}", tuple(sorted((args or {}).items())))
+    else:
+        if isinstance(fn, str) and ":" not in fn:
+            raise ValueError(f"fn {fn!r} must be module:function")
+        if not (isinstance(fn, str) or callable(fn)):
+            raise ValueError("fn must be a function, or module:function")
+        if dst is None and (suffix or replace_extension):
+            raise ValueError("suffix names outputs: give a destination for them")
+        if replace_extension and not suffix:
+            raise ValueError("replace_extension needs a suffix to put in its place")
+        job = MapJob(fn, endpoint(fn), tuple(sorted((args or {}).items())), suffix,
+                     replace_extension, writes=dst is not None)
+    return _run(src, dst or "memory://rayferry-map", command="map", map_job=job,
+                overwrite=overwrite, include=include, exclude=exclude, symlinks=symlinks,
+                src_options=src_options, dst_options=dst_options, state_dir=state_dir,
+                dry_run=dry_run, progress=progress, min_size=min_size, max_size=max_size,
+                min_age=min_age, max_age=max_age, files_from=files_from, max_cpus=max_cpus,
+                max_connections=max_connections)
+
+
 def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
          algos: tuple[str, ...] = (), restore_as: tuple[int, str] = (0, ""), move: bool = False,
          overwrite: str = "if-different",
@@ -374,7 +458,8 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
          max_size: int | None = None, min_age: float | None = None,
          max_age: float | None = None, files_from: Iterable[str] | None = None,
          max_cpus: float | None = None, mirror: bool = False, max_delete: int | None = None,
-         max_connections: int | None = None, manifest: bool = False) -> dict[str, Any]:
+         max_connections: int | None = None, manifest: bool = False,
+         map_job: Any = None) -> dict[str, Any]:
     """transfer(), or another command: delete() lists src against an empty dst, then deletes
     it; check() and hash() write nothing but the run's state, which check keeps apart from
     copies'. hash() lists against an empty dst too."""
@@ -390,10 +475,11 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     from rayferry.state import State, default_dir, hold
 
     begun = time.monotonic()
-    purge, check, hashing, restoring, undoing = (
-        command == c for c in ("delete", "check", "hash", "restore", "undelete"))
-    reads = check or hashing or restoring  # and writes nothing at the destination
-    one_sided = purge or hashing or restoring or undoing  # lists against an empty destination
+    purge, check, hashing, restoring, undoing, mapping = (
+        command == c for c in ("delete", "check", "hash", "restore", "undelete", "map"))
+    applying = mapping and not map_job.writes  # results alone, or a Lambda function
+    reads = check or hashing or restoring or applying  # and writes nothing at the destination
+    one_sided = purge or hashing or restoring or undoing or applying  # lists against nothing
     _check(move, mirror or purge, {"overwrite": overwrite, "verify": verify,
                                    "server_side": server_side, "symlinks": symlinks},
            {"max_cpus": max_cpus, "max_connections": max_connections, "max_gbps": max_gbps,
@@ -415,7 +501,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         kind == "file" and target.caps.dirs and target.stat_root() == "dir"))
     if mirror and roots.single:
         raise ValueError("mirror needs a source directory, not a single file")
-    if one_sided and roots.single:
+    if (one_sided or mapping) and roots.single:
         raise ValueError(f"{command} takes a directory or a prefix, not a single file")
     if undoing and not source.caps.undeletes:
         raise ValueError("undelete works on S3 with versioning, and on Google Cloud Storage and "
@@ -426,6 +512,12 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     if command == "rewrite" and not (target.network and target.can_copy_from(source)):
         raise ValueError(STORES_THAT_COPY)
     mode = cluster.connect()
+    if mapping and callable(map_job.fn):  # once, for every unit to fetch
+        import ray
+
+        map_job = replace(map_job, fn=ray.put(map_job.fn), run=os.urandom(8).hex())
+    elif mapping:
+        map_job = replace(map_job, run=os.urandom(8).hex())
     src_spec, dst_spec = Spec(roots.src, src_opts), Spec(roots.dst, dst_opts)
     source, target = open_backend(src_spec), open_backend(dst_spec)
     where = Spec(_normalize(state_dir) if state_dir else default_dir(src_spec, dst_spec) + (
@@ -453,14 +545,20 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
             with open(profile) as f:
                 model.load_json(json.load(f))
         route = make_route(source, target, move, server_side)
-        if reads:
+        if reads and not mapping:
             route = replace(route, job=command, algos=algos, restore=restore_as)
+        if mapping:
+            route = replace(route, job="lambda" if map_job.remote else (
+                "map" if map_job.writes else "apply"), map=map_job)
+            if map_job.remote:  # its invocations are the requests to pace
+                route = replace(route, dst_ep=map_job.endpoint, dst_net=True)
         dst_posix = local_root(dst_spec) is not None
         key_prefix = roots.dst if dst_posix else target.prefix
         cfg = ScanConfig(
             overwrite=overwrite, run_start=state.start, resumed=state.resumed, skip=skip,
             reserved=reserved, single=roots.single, dry_run=dry_run, move=move,
             mirror=mirror, purge=purge, check=check, checksum=checksum, restore=restoring,
+            outputs=(map_job.suffix, map_job.swap) if mapping and map_job.writes else None,
             keep_class=(dst_options or {}).get("storage_class", "").lower() if (
                 command == "rewrite" and set(dst_options or {}) == {"storage_class"}) else "",
             dst_dirs=target.caps.dirs, max_key=target.caps.key_limit,
@@ -476,8 +574,10 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
                 purge or undoing)) else []
         samples = () if dry_run or purge or undoing or reads or not source.network else (
             _samples(source, cfg))
+        imports = map_job.fn if mapping and isinstance(map_job.fn, str) and (
+            not map_job.remote) else ""
         found = _preflight(src_spec, dst_spec, not (dry_run or purge or undoing or reads),
-                           samples, move or mirror)
+                           samples, move or mirror, gone=undoing, imports=imports)
         if dst_posix:
             cfg = replace(cfg, case_insensitive=any(
                 pf.case_insensitive for _, _, pf in found.values()))
@@ -488,6 +588,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
                           max_gbps * 1.25e8 if max_gbps else None, progress, max_cpus,
                           max_connections, samples, manifest)
         disp.phases["start"] = disp.started - begun
+        disp.gone, disp.imports = undoing, imports  # for nodes that join later
         if early:
             disp.listing.adopt(zip(work, early, strict=True))
         try:
@@ -518,6 +619,8 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
             disp.close()
         if hashing:
             state.write_parquet("hashes.parquet", disp.plan.hashes.parquet())
+        if mapping and not dry_run:
+            state.write_parquet("results.parquet", disp.plan.results.parquet())
         summary = _finish(disp, state, model, target, profile, abort_incomplete, dry_run,
                           ray=mode, route=route.name if command == "copy" else command)
     finally:
@@ -601,7 +704,7 @@ def _samples(source: Any, cfg: Any) -> tuple[Any, ...]:
 
 
 def _preflight(src: Any, dst: Any, write: bool, samples: tuple[Any, ...] = (),
-               deletes: bool = False) -> dict[str, Any]:
+               deletes: bool = False, gone: bool = False, imports: str = "") -> dict[str, Any]:
     """Check every node in parallel; nodes that do not answer in time are left out."""
     import ray
 
@@ -609,7 +712,8 @@ def _preflight(src: Any, dst: Any, write: bool, samples: tuple[Any, ...] = (),
 
     nodes = cluster.alive_nodes()
     probes = {i: cluster.start_probe(i) for i in nodes}
-    refs = {i: p.preflight.remote(src, dst, write, samples, deletes) for i, p in probes.items()}
+    refs = {i: p.preflight.remote(src, dst, write, samples, deletes, gone, imports)
+            for i, p in probes.items()}
     ready = set(ray.wait(list(refs.values()), num_returns=len(refs),
                          timeout=cluster.PREFLIGHT_TIMEOUT)[0]) if refs else set()
     found = {i: cluster.checked(nodes[i], probes[i], r if r in ready else None)

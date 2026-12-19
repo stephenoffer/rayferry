@@ -61,6 +61,8 @@ jobs:
           cp /tmp/src/a /tmp/copy/a
           cp /tmp/src/a /tmp/src/twin && .venv/bin/python examples/find_duplicates.py /tmp/src | grep twin
           rm /tmp/src/twin
+          .venv/bin/python examples/compress_files.py /tmp/src /tmp/gz
+          zcat /tmp/gz/a.gz | diff - /tmp/src/a && zcat /tmp/gz/logs/b.gz | diff - /tmp/src/logs/b
           .venv/bin/python examples/sync_safely.py /tmp/src /tmp/dst --yes
           test -f /tmp/dst/a && test ! -e /tmp/dst/gone
           touch -d '40 days ago' /tmp/dst/a

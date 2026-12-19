@@ -7,6 +7,8 @@ rayferry sync SRC DST [options]     copy, then delete what DST has and SRC lacks
 rayferry scan SRC [options]         list SRC and report what a copy would move
 rayferry check SRC DST [options]    compare SRC with DST: what is missing, different or extra
 rayferry hash URI [options]         digest every file under URI into hashes.parquet
+rayferry map SRC [DST] --fn M:F     give every file under SRC to a Python function
+rayferry map SRC --lambda ARN       give every S3 object under SRC to an AWS Lambda function
 rayferry rewrite URI --set K=V      copy every object under URI onto itself, changed
 rayferry restore URI [options]      ask for the archived objects under URI to be readable
 rayferry undelete URI [options]     bring back what was deleted under URI
@@ -50,6 +52,20 @@ List every file of a bucket with its MD5 and SHA-256:
 
 ```bash
 rayferry hash s3://data/train --algo md5,sha256 --state-dir s3://data/inventory
+```
+
+Gzip every log file into another bucket with a function of yours, on every node. A rerun does
+only the files changed since:
+
+```bash
+rayferry map s3://ours/logs s3://ours/logs-gz --fn mytools.logs:gzip_it --suffix .gz
+```
+
+Run a Lambda function written for S3 Batch Operations on every object, with no manifest, job or
+report bucket:
+
+```bash
+rayferry map s3://ours/images --lambda arn:aws:lambda:us-east-1:123456789012:function:thumbnail
 ```
 
 Move logs older than 90 days to a cheaper storage class, in place:
@@ -183,6 +199,68 @@ from start to end. `--algo none` reads nothing: the table is an inventory of the
 `hash` takes the [filters](#choosing-files), `--symlinks`, `--max-cpus`, `--max-connections` and
 `--state-dir`. A rerun reads everything again.
 
+## Mapping
+
+`rayferry map SRC [DST] --fn MODULE:FUNCTION` runs a Python function on every file the filters
+select, on the cluster's nodes. Each file is read whole and given to it as
+`fn(data, meta, **args)`: its bytes, and a `FileMeta` with its `rel`, `size`, `mtime` and
+`version`. What it returns decides what happens:
+
+| The function | Then |
+|---|---|
+| returns bytes | They are written to DST as the file's output, named as below. Without DST the file fails. |
+| returns `None` | Nothing more. |
+| returns anything else | Its text, up to 4,096 characters, goes in `results.parquet`. |
+| raises `rayferry.TryAgain` | The file is tried again later, three times in all. |
+| raises anything else | The file fails, with the exception's message, in `failures.parquet`. |
+
+Every node must be able to import MODULE: install it there, or ship it in the job's working
+directory. Each node's preflight imports it, so a missing module stops the run before any work.
+From Python, [`rayferry.map`](python-api.md) also takes the function itself, and ships it.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--arg KEY=VALUE` | | A keyword argument for the function, as a string. Repeat it for more. |
+| `--suffix S` | | Added to each output's name: `a.csv` and `--suffix .gz` make `a.csv.gz`. |
+| `--replace-extension` | | The suffix takes the place of the name's extension, and of a compression extension after it: `a.csv.gz` and `--suffix .parquet` make `a.parquet`. Two files that would make one output are left out. |
+| `--overwrite if-different\|always\|never` | `if-different` | `if-different` leaves a file whose output is newer than it, so a rerun does only what changed since. `always` does every file again. A file with no output is done again by every run. |
+| `--dst-opt KEY=VALUE` | | An option for the destination store. |
+| `--dry-run` | | List and count, and run nothing. |
+
+It also takes the [filters](#choosing-files), `--symlinks`, `--max-cpus`, `--max-connections`
+and `--state-dir`. Units are sized as copies' are, from what each file costs. The model learns
+the function's time and CPU per byte, as it learns a store's. It learns the bytes the function
+returns per byte, which the write costs. And from each unit's peak memory it learns how much a
+thread holds per byte it's given. A function that decodes images into pixels gets fewer threads
+a unit, and one that only uses CPU gets one thread a unit and a unit a core. Files over 1 GiB
+fail, as each is read whole.
+
+### Lambda functions
+
+`rayferry map SRC --lambda ARN` invokes an AWS Lambda function once for each object under an S3
+SRC, with the event S3 Batch Operations sends: schema 2.0, one task an invocation, the key
+URL-encoded, and the `--arg` pairs as `userArguments`. A function written for Batch Operations
+works unchanged, with no manifest, job or report bucket to set up. No bytes pass through the
+cluster: its nodes only invoke.
+
+| The function answers | Then |
+|---|---|
+| `Succeeded` | Its `resultString` goes in `results.parquet`. |
+| `TemporaryFailure` | The object is tried again later, three times in all. |
+| `PermanentFailure` | The object fails, with its `resultString`. |
+| no result for the task | As its `treatMissingKeysAs` says, else `TemporaryFailure`. |
+| with an error | The object fails, with the error's type and message. |
+
+Invocations go at the rate the function takes. The run starts at 1,000 a second, slows down
+when Lambda answers `TooManyRequestsException`, and speeds up while it doesn't. A function that
+isn't there, or that the credentials may not invoke, stops the run. A rerun invokes every object
+again: give it `--files-from` with the failed ones to redo only those. Lambda bills each
+invocation, and its run time.
+
+`results.parquet` has a row for each file done: `rel`, `size`, `mtime`, `version`, `output` (the
+output's name) and `result`. The summary counts those as `mapped`, files whose output is newer
+as `same`, and `failed`.
+
 ## Rewriting
 
 `rayferry rewrite URI --set KEY=VALUE` copies every object the filters select onto itself,
@@ -294,6 +372,7 @@ is in a bucket, or in a shared folder without file locks, nothing stops it: give
 | `summary.json` | The last run's summary |
 | `failures.parquet` | Every path with a problem, and why: not copied (failed, vanished, kept changing, or not a regular file), or copied but not deleted as `move` or `sync` should. Only present when there is something to list. |
 | `hashes.parquet` | `rayferry hash`: a row a file, with its digests |
+| `results.parquet` | `rayferry map`: a row a file done, with its output's name or what the function returned |
 | `removed.parquet` | Every path `sync` deleted at the destination, or `delete` deleted. After a dry run, or when `--max-delete` stopped it, what it would have deleted. |
 | `copied-*.parquet` | With `--manifest`: every file copied, its size, version, CRC32C if one was computed, and the time. A resumed run adds its own. A run that is killed outright can leave out the last 5 minutes. |
 | `uploads.json` | Open multipart uploads and the parts that have arrived, for resume |

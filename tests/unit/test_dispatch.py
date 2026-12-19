@@ -496,7 +496,7 @@ class Nodes:
             monkeypatch.setattr(dispatch.ray, name, getattr(self, name))
 
     def probe(self, node: str) -> Any:
-        def remote(*args: Any) -> str:
+        def remote(*args: Any, **kw: Any) -> str:  # preflight's keywords: undelete's, map's
             self.asked.append(args)
             return node
 

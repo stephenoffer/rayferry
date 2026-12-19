@@ -23,6 +23,7 @@ import ray
 
 from rayferry.backends import open_backend
 from rayferry.backends.base import Backend, ours, shown, unsafe
+from rayferry.maps import out_name
 from rayferry.meta import FileMeta, Spec
 from rayferry.pack import LIMITS, queue_of
 from rayferry.roots import confirm, leads_inside, local_root
@@ -72,6 +73,7 @@ class ScanConfig:
     checksum: bool = False  # and those alike by size and listing are read at both ends
     keep_class: str = ""  # rayferry rewrite: objects in this storage class are as asked
     restore: bool = False  # rayferry restore: archived objects are planned, the rest readable
+    outputs: tuple[str, bool] | None = None  # rayferry map: its outputs' names, as out_name
     case_insensitive: bool = False
     dst_dirs: bool = False  # the destination's names are paths through directories
     max_key: int = 1024
@@ -175,6 +177,9 @@ def needs_copy(src: FileMeta, dst: FileMeta | None, cfg: ScanConfig) -> bool:
         return True
     if cfg.keep_class and dst.type_key.split("|")[1] == cfg.keep_class:
         return False
+    if cfg.outputs is not None:  # a map's output: done, unless its source changed since
+        return cfg.overwrite == "always" or (
+            cfg.overwrite != "never" and src.mtime > dst.mtime + 1.0)
     if cfg.overwrite == "never":
         return False
     crcs = src.crc32c is not None and dst.crc32c is not None
@@ -303,6 +308,7 @@ class _Collector:
                 parts = _key(f.rel, cfg).split("/")
                 dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
         lowered: set[str] = set()
+        outs: set[str] = set()  # a map's outputs' names
         self.info.listed += sum(not _ours(f.rel) for f in src)
         if cfg.files is not None:
             self.info.found += [f.rel for f in src if f.rel in cfg.files]
@@ -329,6 +335,10 @@ class _Collector:
                 key = f.rel.lower()
                 problem = "case-conflict" if key in lowered else ""
                 lowered.add(key)
+            if not problem and cfg.outputs is not None:  # a.csv and a.json, both to a.parquet
+                out = out_name(f.rel, *cfg.outputs)
+                problem = "output-name-conflict" if out in outs else ""
+                outs.add(out)
             if problem:
                 self.info.special.append((f.rel, problem))
             elif cfg.check and not self._to_read(f, existing.get(f.rel), cfg):
@@ -452,10 +462,20 @@ def _beside(dst: Backend, page: Page, work: Work, cfg: ScanConfig) -> list[FileM
                   if wanted(f.rel, cfg) and not _problem(f, cfg, set()))
     if not rels:
         return []
-    if not work.ranged and not page.part:
+    if cfg.outputs is None:
+        return _found(dst, page, work.ranged, work.lo, rels)
+    # A map's outputs, under their sources' names. They need not sort as those do.
+    named = {out_name(rel, *cfg.outputs): rel for rel in rels}
+    return [replace(f, rel=named[f.rel]) for f in _found(
+        dst, page, work.ranged, "", sorted(named)) if f.rel in named]
+
+
+def _found(dst: Backend, page: Page, ranged: bool, lo: str, rels: list[str]) -> list[FileMeta]:
+    """Which of these names, sorted, the destination has."""
+    if not ranged and not page.part:
         return patiently(dst, dst.list_dir, page.at)[0]
     if dst.caps.seekable:
-        return _among(dst, work.lo, rels)
+        return _among(dst, lo, rels)
     n = len(rels) // 16 + 1
     with ThreadPoolExecutor(16) as pool:
         found = pool.map(lambda i: _look(dst, rels[i:i + n]), range(0, len(rels), n))

@@ -50,6 +50,7 @@ from rayferry.pack import (
     cost_of,
     dst_side,
     files_candidate,
+    held_by,
     meta_candidate,
     num_cpus,
     range_candidate,
@@ -72,7 +73,9 @@ log = logging.getLogger("rayferry")
 TARGET = 5.0  # seconds per unit; shrinks to 0.5 s over the last 10% of the work
 # Requests a second to start from, (reads, writes). S3's are what it documents one key prefix to
 # serve at least; it is asked for less when it answers SlowDown, and for more while it does not.
-OPS_PRIORS = {"s3": (5500.0, 3500.0), "gs": (2500.0, 500.0), "az": (10_000.0, 10_000.0)}
+# A Lambda function runs 1,000 at once by default: a thousand a second of runs near a second.
+OPS_PRIORS = {"s3": (5500.0, 3500.0), "gs": (2500.0, 500.0), "az": (10_000.0, 10_000.0),
+              "lambda": (math.inf, 1000.0)}
 NO_NODES_GRACE = 300.0
 RECHECK = 300.0  # a node that failed preflight is checked again after this long
 OVERDUE = 300.0  # seconds a unit runs before it may be reported as stuck
@@ -100,6 +103,10 @@ class Flight:
 
 
 class Dispatcher:
+    # For the preflight of nodes that join: rayferry undelete's source may be all deleted, and
+    # map's --fn must import there.
+    gone, imports = False, ""
+
     def __init__(self, src: Backend, dst: Backend, route: Route, cfg: ScanConfig, state: State,
                  model: Model, verify: bool, move: bool, max_bps: float | None,
                  progress: Callable[[dict[str, Any]], None] | None = None,
@@ -352,7 +359,8 @@ class Dispatcher:
         unit = Unit(self.uid, cand.queue, cand.ops, cand.threads, self.src.spec, self.dst.spec,
                     self.verify, self.cfg.overwrite == "never", 2 * rate or math.inf,
                     cand.seconds, nc, memory, node.id, cand.demand.get(self.capped, math.inf),
-                    self.plan.move, self.cfg.case_insensitive, self.route.restore)
+                    self.plan.move, self.cfg.case_insensitive, self.route.restore,
+                    self.route.map)
         self._launch(Flight(unit, cand, now, self.model.unit_scale(cand.queue)), node)
         self.explore_until = self.explore_until or now + 2 * TARGET
 
@@ -517,6 +525,11 @@ class Dispatcher:
         moved = max(result.bytes_read, result.bytes_written)
         node.peak_unit = max(node.peak_unit, moved / max(result.duration, 1e-3))
         self._learn(result, node, flight.sent)
+        if (job := self.route.map) and not job.remote and result.bytes_read and result.peak:
+            ops = len(flight.unit.ops)
+            held = held_by(result.peak, min(flight.unit.threads, ops), result.bytes_read / ops)
+            self.model.mapped(job.endpoint, flight.unit.queue, result.bytes_read,
+                              result.bytes_written, held)
         for r in result.results:
             self.plan.outcome(flight.unit.ops[r.index], r)
             if r.outcome is Outcome.FATAL:
@@ -739,7 +752,8 @@ class Dispatcher:
                 ref = probe.preflight.remote(
                     self.src.spec, self.dst.spec,
                     not (self.cfg.dry_run or self.cfg.purge or self.cfg.check),
-                    self.samples, self.cfg.move or self.cfg.mirror)
+                    self.samples, self.cfg.move or self.cfg.mirror, gone=self.gone,
+                    imports=self.imports)
                 self.joining[ref] = (info, probe, now)
         ready = ray.wait(list(self.joining), num_returns=len(self.joining), timeout=0)[0] if (
             self.joining) else []

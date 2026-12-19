@@ -27,13 +27,25 @@ from rayferry.meta import (
     Outcome,
     Scope,
 )
-from rayferry.pack import CHECK_PIECE, LIMITS, Large, Queues, Route, footprint, part_size
+from rayferry.pack import (
+    CHECK_PIECE,
+    LIMITS,
+    MAP_MOST,
+    MAPS,
+    Large,
+    Queues,
+    Route,
+    footprint,
+    part_size,
+)
 from rayferry.roots import local_root
 from rayferry.state import State
 from rayferry.worker import retry_delay
 
 log = logging.getLogger("rayferry")
 MAX_TRIES = 3
+TOO_BIG = ("over 1 GiB: map reads each file whole, and more than a unit's memory holds "
+           "would take a node to itself")
 MAX_LOSSES = 10  # the same for tries that ended with their node, or without valid credentials,
 # which say little of the file
 COPY_WHOLE = GiB  # server-side copies above this use ranged part copies when the store can
@@ -53,6 +65,9 @@ class Plan:
         self.pieces: dict[str, tuple[list[int], list[tuple[int, int, OpResult]]]] = {}
         self.hashes = Rows("rel", "size", "mtime", "version", *dict.fromkeys(
             ("crc32c", *route.algos)), types={"size": pa.int64(), "mtime": pa.float64()})
+        # rayferry map: a row a file done, with its output's name or what the function returned
+        self.results = Rows("rel", "size", "mtime", "version", "output", "result",
+                            types={"size": pa.int64(), "mtime": pa.float64()})
         self.route, self.src, self.state, self.ledger = route, src, state, ledger
         self.move, self.verify = move, verify
         self.queues = Queues()
@@ -87,6 +102,12 @@ class Plan:
                 self.ledger.planned(f)
             if r.job == "restore":
                 self.queues.push(Op(OpKind.RESTORE, f))
+                continue
+            if r.job in MAPS:
+                if r.job != "lambda" and f.size > MAP_MOST:
+                    self.ledger.settled(f, "failed", TOO_BIG)
+                else:
+                    self.queues.push(Op(OpKind.MAP, f))
                 continue
             if r.job != "copy":
                 self._add_read(f)
@@ -215,6 +236,8 @@ class Plan:
             self._piece(op, r)
         elif op.kind is OpKind.RESTORE:
             self._restored(op, r)
+        elif op.kind is OpKind.MAP:
+            self._mapped(op, r)
         elif op.kind is OpKind.ABORT:
             self._aborted(op, r)
         elif op.kind in _WHOLE:
@@ -284,6 +307,24 @@ class Plan:
         elif o in _AGAIN or o is Outcome.FATAL:
             if self._again(f, r.detail, 0, o):
                 self.queues.push(op, front=True)
+        else:
+            self.ledger.settled(f, o.value, r.detail)
+
+    def _mapped(self, op: Op, r: OpResult) -> None:
+        """Its row in results.parquet; or tried again later, or failed."""
+        f, o = op.file, r.outcome
+        assert f is not None
+        if o is Outcome.DONE:
+            got = dict(r.attrs)
+            self.results.add({"rel": f.rel, "size": f.size, "mtime": f.mtime,
+                              "version": f.version, "output": got.get("output"),
+                              "result": got.get("result")})
+            self.ledger.counts["mapped"] += 1
+            self.ledger.moved(f.size)  # read, or given to a Lambda function
+            self.ledger.finished(f)
+        elif o in _AGAIN or o is Outcome.FATAL:
+            if self._again(f, r.detail, 0, o):
+                self.queues.push(op)  # behind the rest, as Batch Operations redrives
         else:
             self.ledger.settled(f, o.value, r.detail)
 

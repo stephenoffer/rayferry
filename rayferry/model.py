@@ -60,6 +60,11 @@ PRIORS: dict[str, dict[str, Params]] = {
         "d": Params(0.060, 1e-3, 0.003, 3e-5),
     },
 }
+# rayferry map: a function of the user's, run on a file's bytes in the unit's thread, at the
+# speed of a pure-Python one; and a Lambda function, a request that waits on its run.
+PRIORS["fn"] = {**PRIORS["other"], "f": Params(0.001, 1 / 50e6, 0.001, 1 / 50e6)}
+PRIORS["lambda"] = {**PRIORS["other"], "w": Params(0.200, 1 / 50e6, 0.0005, 0.0)}
+MAP_OUT, MAP_HELD = 1.0, 3.0  # a map's bytes out, and held, per byte in, until units tell
 
 
 def endpoint_kind(endpoint: str) -> str:
@@ -105,6 +110,7 @@ class Model:
         self.parents: dict[tuple[str, str], Stats] = {}
         self.last: dict[tuple[str, ...], float] = {}  # when each key last got data
         self.slow: dict[int, float] = {}  # per queue: unit time over what its ops predict
+        self.maps: dict[tuple[str, int], tuple[float, float]] = {}  # map_ratios, learned
         self._cache: dict[StatKey, Params] = {}
 
     def update(self, stats: dict[StatKey, Stats], now: float) -> None:
@@ -116,6 +122,24 @@ class Model:
                 acc.merge(st)
                 self.last[k] = now
         self._cache.clear()
+
+    def map_ratios(self, endpoint: str, queue: int) -> tuple[float, float]:
+        """Of a map's function, per byte of a file it is given: the bytes it returns, and the
+        bytes a thread holds at its peak, the file's among them. By queue: a function's own
+        memory weighs more on small files."""
+        return self.maps.get((endpoint, queue), (MAP_OUT, MAP_HELD))
+
+    def mapped(self, endpoint: str, queue: int, given: int, made: int, held: float) -> None:
+        """Learn map_ratios from a unit: the bytes given and returned, and what a thread held
+        per byte given. More held is taken at once: too little ends in running out of memory."""
+        if given <= 0:
+            return
+        if (endpoint, queue) not in self.maps:
+            self.maps[endpoint, queue] = (made / given, max(held, 1.0))
+            return
+        out, most = self.maps[endpoint, queue]
+        self.maps[endpoint, queue] = (out + 0.3 * (made / given - out),
+                                      max(held if held > most else most + 0.3 * (held - most), 1.0))
 
     def unit_scale(self, queue: int) -> float:
         """How much longer than its ops predict a unit of this queue takes: threads waiting

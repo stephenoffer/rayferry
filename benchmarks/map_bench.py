@@ -1,0 +1,79 @@
+"""One run of a function over files, for command_bench.py: gzip every file under SRC that
+--include selects into OUT, each to its own object named rel + ".gz".
+
+    python benchmarks/map_bench.py rayferry s3://b/data/full s3://b/runs/x --include 'tiny/00*' \
+        --state-dir /tmp/state
+    python benchmarks/map_bench.py raydata s3://b/data/full s3://b/runs/x --include 'tiny/00*'
+
+rayferry: rayferry.map with the function, shipped to the nodes. raydata: the files listed (as
+--include selects them, a * crossing folders), read with read_binary_files, and each compressed
+and written by map_batches through pyarrow's S3 filesystem, the way one would write a file per
+row with Ray Data. Both list inside the time.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import gzip
+import os
+from typing import Any
+
+import boto3
+import pyarrow.fs as pafs
+import ray
+
+import rayferry
+
+
+def gzip_it(data: bytes, meta: Any) -> bytes:
+    return gzip.compress(data, compresslevel=6, mtime=0)
+
+
+def listed(src: str, pattern: str) -> list[str]:
+    """Every rel path under src that pattern matches, as rayferry's --include matches."""
+    bucket, _, prefix = src.removeprefix("s3://").partition("/")
+    prefix = prefix.rstrip("/") + "/"
+    fixed = pattern.split("*", 1)[0]  # the start of every match: list only that
+    pages = boto3.client("s3").get_paginator("list_objects_v2").paginate(
+        Bucket=bucket, Prefix=prefix + fixed)
+    rels = (o["Key"][len(prefix):] for page in pages for o in page.get("Contents", []))
+    return [rel for rel in rels if fnmatch.fnmatchcase(rel, pattern)]
+
+
+def raydata(src: str, out: str, pattern: str) -> int:
+    rels = listed(src, pattern)
+    root = src.removeprefix("s3://").rstrip("/") + "/"
+    target = out.removeprefix("s3://").rstrip("/")
+    region = os.environ.get("AWS_REGION", "us-west-2")
+
+    def write(batch: dict[str, Any]) -> dict[str, Any]:
+        fs = pafs.S3FileSystem(region=region)
+        for path, data in zip(batch["path"], batch["bytes"], strict=True):
+            with fs.open_output_stream(f"{target}/{path.removeprefix(root)}.gz") as f:
+                f.write(gzip_it(data, None))
+        return {"n": [len(batch["path"])]}
+
+    ds = ray.data.read_binary_files([f"{src.rstrip('/')}/{rel}" for rel in rels],
+                                    include_paths=True)
+    return sum(int(n) for n in ds.map_batches(write, batch_size=16).to_pandas()["n"])
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("method", choices=("rayferry", "raydata"))
+    parser.add_argument("src")
+    parser.add_argument("out")
+    parser.add_argument("--include", required=True)
+    parser.add_argument("--state-dir")
+    args = parser.parse_args()
+    if args.method == "rayferry":
+        s = rayferry.map(args.src, args.out, fn=gzip_it, suffix=".gz", include=[args.include],
+                         state_dir=args.state_dir)
+        raise SystemExit(0 if s["status"] == "complete" else 1)
+    ray.init(address="auto")
+    print(f"wrote {raydata(args.src, args.out, args.include):,} files")
+
+
+if __name__ == "__main__":
+    main()

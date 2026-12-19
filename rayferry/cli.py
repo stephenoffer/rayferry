@@ -25,6 +25,7 @@ from rayferry import (
     transfer,
     undelete,
 )
+from rayferry import map as map_files
 
 GB = 1e9
 SIZES = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40, "p": 1 << 50}
@@ -116,12 +117,33 @@ def _parser() -> argparse.ArgumentParser:
                        "deleted since)")
     u.add_argument("uri")
     u.add_argument("--dry-run", action="store_true", help="list and count, bring back nothing")
+    m = sub.add_parser("map", help="give every file under SRC to a Python function, or every "
+                       "S3 object to an AWS Lambda function")
+    m.add_argument("src")
+    m.add_argument("dst", nargs="?", help="where the bytes the function returns are written")
+    how = m.add_mutually_exclusive_group(required=True)
+    how.add_argument("--fn", metavar="MODULE:FUNCTION",
+                     help="a function every node can import, called fn(data, meta, **args)")
+    how.add_argument("--lambda", dest="lambda_function", metavar="ARN",
+                     help="a Lambda function, invoked with the event S3 Batch Operations sends")
+    m.add_argument("--arg", type=pair, action="append", default=[], metavar="KEY=VALUE",
+                   help="a keyword argument for the function; a Lambda's userArguments")
+    m.add_argument("--suffix", default="", help="added to each output's name")
+    m.add_argument("--replace-extension", action="store_true",
+                   help="the suffix takes the place of each name's extension (a.csv.gz, "
+                        "--suffix .parquet: a.parquet)")
+    m.add_argument("--overwrite", choices=("never", "if-different", "always"),
+                   default="if-different",
+                   help="if-different: redo only files changed since their output was written")
+    m.add_argument("--dst-opt", type=pair, action="append", default=[], metavar="KEY=VALUE",
+                   help="an option for the destination store")
+    m.add_argument("--dry-run", action="store_true", help="list and count, run nothing")
     d = sub.add_parser("delete", help="delete everything under URI that the filters select")
     d.add_argument("uri")
     d.add_argument("--max-delete", type=int, metavar="N",
                    help="delete nothing if there are more than N files")
     d.add_argument("--dry-run", action="store_true", help="list and count, delete nothing")
-    for c in (k, h, w, r, u, d):
+    for c in (k, h, w, r, u, m, d):
         c.add_argument("--state-dir", help="where run state goes (a path or URI)")
         c.add_argument("--max-cpus", type=float,
                        help="most Ray CPUs to hold across the cluster (default: all free)")
@@ -245,6 +267,14 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
             summary = undelete(args.uri, dry_run=args.dry_run, state_dir=args.state_dir,
                                max_cpus=args.max_cpus, max_connections=args.max_connections,
                                **common)
+        elif args.command == "map":
+            summary = map_files(
+                args.src, args.dst, fn=args.fn, lambda_function=args.lambda_function,
+                args=dict(args.arg), suffix=args.suffix,
+                replace_extension=args.replace_extension, overwrite=args.overwrite,
+                symlinks=args.symlinks, dry_run=args.dry_run, dst_options=dict(args.dst_opt),
+                state_dir=args.state_dir, max_cpus=args.max_cpus,
+                max_connections=args.max_connections, **common)
         elif args.command == "delete":
             summary = delete(args.uri, max_delete=args.max_delete, dry_run=args.dry_run,
                              state_dir=args.state_dir, max_cpus=args.max_cpus,
@@ -292,6 +322,8 @@ def describe(s: dict[str, Any], command: str = "copy") -> str:
                 f"rayferry: brought back {s['undeleted']:,} files in {s['seconds']:,.0f} s")
         return line + (f"; {s['failed']:,} failed: see {s['state_dir']}/failures.parquet"
                        if s.get("failed") else "")
+    if command == "map":
+        return _mapped(s)
     if command == "hash":
         line = (f"rayferry: hashed {s['hashed']:,} files ({s['bytes'] / 1e9:,.1f} GB read) in "
                 f"{s['seconds']:,.0f} s; see {s['state_dir']}/hashes.parquet")
@@ -310,9 +342,6 @@ def describe(s: dict[str, Any], command: str = "copy") -> str:
     return f"rayferry: {verb} {planned if s.get('dry_run') else done}" + (
         f"; {rest}" if rest else "") + (f"; see {see}" if see else "")
 
-
-if __name__ == "__main__":
-    sys.exit(main())
 
 
 def _deleted(s: dict[str, Any]) -> str:
@@ -346,3 +375,19 @@ def _checked(s: dict[str, Any]) -> str:
     line = (f"rayferry: checked {s['same'] + s['missing'] + s['different']:,} files in "
             f"{s['seconds']:,.0f} s: ") + (", ".join(found) if found else "all alike")
     return line + (f"; see {s['state_dir']}/failures.parquet" if found else "")
+
+
+def _mapped(s: dict[str, Any]) -> str:
+    if s.get("dry_run"):
+        return (f"rayferry: would map {s['files_planned']:,} files "
+                f"({s['bytes_planned'] / GB:,.1f} GB)")
+    line = (f"rayferry: mapped {s['mapped']:,} files ({s['bytes'] / GB:,.1f} GB read) in "
+            f"{s['seconds']:,.0f} s; see {s['state_dir']}/results.parquet")
+    rest = ", ".join(f"{s[k]:,} {name}" for k, name in (
+        ("same", "done already"), ("failed", "failed"), ("special", "left out")) if s.get(k))
+    return line + (f"; {rest}" if rest else "") + (
+        "; failures.parquet says why" if s.get("failed") or s.get("special") else "")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

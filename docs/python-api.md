@@ -19,6 +19,12 @@ filters, `dry_run`, `src_options`, `state_dir`, `max_cpus`, `max_connections` an
 counts `restoring`, `already_restoring` and `same` in the summary.
 `undelete(uri, **options)` does what `rayferry undelete` does, takes the same options as
 `restore` but `days` and `tier`, and counts what came back as `undeleted`.
+`map(src, dst=None, fn=..., args=None, suffix="", replace_extension=False, **options)` does what
+`rayferry map --fn` does. `fn` is a function, which is shipped to every node, or
+`"module:function"`. `map(src, lambda_function=ARN, args=None, **options)` does what
+`rayferry map --lambda` does. Both take `overwrite`, the filters, `symlinks`, `dry_run`,
+`src_options`, `dst_options`, `state_dir`, `max_cpus`, `max_connections` and `progress`, and count
+the files done as `mapped`. A function raises `rayferry.TryAgain` to have a file tried again.
 `delete(uri, **options)` does what `rayferry delete` does: it takes `max_delete`, `dry_run`, the
 filters, `src_options`, `state_dir`, `max_cpus`, `max_connections` and `progress`, as below, and
 the summary counts what it deleted as `deleted`.
