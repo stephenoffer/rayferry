@@ -26,7 +26,6 @@ from rayferry.backends import open_backend
 from rayferry.backends.base import CHANGED, Backend, MiB
 from rayferry.meta import FileMeta, Kind, Spec
 from rayferry.roots import RootLost
-from rayferry.scan import ScanConfig
 from rayferry.state import State
 from rayferry.sync import lacking, still_there
 
@@ -362,7 +361,7 @@ def test_a_sync_knows_what_any_store_lacks(store: Backend) -> None:
         put(store, rel, b"x")
     asked = ["a", "a.", "b", "b/c", "b/d", "b/e", "b/e/f", "b/e/g/h", "no/such", "z", "zz"]
     for fold in (False, True):
-        gone, unsure = lacking(store, asked, ScanConfig("always", 0, case_insensitive=fold))
+        gone, unsure = lacking(store, asked, fold)
         assert sorted(gone) == ["a.", "b", "b/d", "b/e", "b/e/g/h", "no/such", "zz"]
         assert not unsure
     still_there(store, store)

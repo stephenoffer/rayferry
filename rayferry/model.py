@@ -36,6 +36,8 @@ _OBJECT = {
     "w": Params(0.040, 1 / 60e6, 0.003, 1 / 1.2e9),
     "c": Params(0.100, 1 / 50e6, 0.001, 0.0),  # S3 copies ran ~25 MB/s a request, 2,600 at once
     "m": Params(0.040, 0.0, 0.002, 0.0),
+    "u": Params(0.060, 5e-4, 0.003, 2e-5),  # per part, of a finalize
+    "d": Params(0.050, 5e-4, 0.002, 3e-5),  # per key: 1,000 in about half a second
 }
 PRIORS: dict[str, dict[str, Params]] = {
     "s3": _OBJECT,
@@ -46,12 +48,16 @@ PRIORS: dict[str, dict[str, Params]] = {
         "w": Params(0.002, 1 / 5e8, 0.0003, 1 / 3e9),
         "c": Params(0.001, 1 / 1e9, 0.0002, 1 / 8e9),
         "m": Params(0.001, 0.0, 0.0002, 0.0),
+        "u": Params(0.002, 1e-5, 0.0003, 1e-6),
+        "d": Params(0.0002, 2e-5, 0.0001, 1e-5),
     },
     "other": {
         "r": Params(0.050, 1 / 30e6, 0.003, 1 / 1e9),
         "w": Params(0.060, 1 / 25e6, 0.003, 1 / 1e9),
         "c": Params(0.060, 1 / 25e6, 0.003, 1 / 1e9),
         "m": Params(0.050, 0.0, 0.003, 0.0),
+        "u": Params(0.060, 5e-4, 0.003, 2e-5),
+        "d": Params(0.060, 1e-3, 0.003, 3e-5),
     },
 }
 

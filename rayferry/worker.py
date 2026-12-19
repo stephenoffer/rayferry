@@ -21,6 +21,7 @@ import ray
 from rayferry.backends import open_backend
 from rayferry.backends.base import MISREAD, Backend, Pipes, SourceChanged
 from rayferry.meta import (
+    STILL_THERE,
     Classified,
     FileMeta,
     Kind,
@@ -36,7 +37,7 @@ from rayferry.meta import (
 )
 from rayferry.pack import LIMITS, PIPED_FROM, STREAM_CHUNK, pipes
 from rayferry.pipe import Pipe
-from rayferry.roots import confirm
+from rayferry.roots import RootLost, confirm
 
 log = logging.getLogger("rayferry")
 ATTEMPTS = 8
@@ -138,10 +139,12 @@ class Meter:
         self.read = self.written = self.transient = 0
 
     def timed(self, backend: Backend, side: str, tkey: str, size: int,
-              fn: Callable[..., T], *args: Any) -> T:
+              fn: Callable[..., T], *args: Any, requests: int = 1) -> T:
+        """fn(*args), timed under (backend, side, tkey) and counted as requests to the store:
+        a delete of many keys is that many, as the store counts them."""
         key = (backend.endpoint, side)
         with self.lock:
-            self.requests[key] = self.requests.get(key, 0) + 1
+            self.requests[key] = self.requests.get(key, 0) + requests
         t, c = time.perf_counter(), time.thread_time()
         try:
             result = fn(*args)
@@ -276,7 +279,7 @@ def _unchanged(f: FileMeta, x: Ctx) -> None:
     left. A read pins the version, but only while it reads."""
     if not (x.unit.move and f.version):
         return
-    now = x.meter.timed(x.src, "m", "", 0, x.src.head, f.rel)
+    now = x.meter.timed(x.src, "m", "head", 0, x.src.head, f.rel)
     if now is None or now.version != f.version:
         raise PhaseError("r", x.src.endpoint, Classified(
             Kind.NOT_FOUND if now is None else Kind.PRECONDITION), SourceChanged(f.rel))
@@ -327,7 +330,7 @@ def _inside(f: FileMeta, x: Ctx, how: Callable[..., None]) -> None:
         x.meter.timed(x.dst, "c", f.type_key, f.size, how, x.src, f.rel, f, x.unit.no_clobber)
     except PhaseError as err:
         if err.classified.kind is Kind.NOT_FOUND and x.meter.timed(
-                x.src, "m", "", 0, x.src.head, f.rel) is not None:
+                x.src, "m", "head", 0, x.src.head, f.rel) is not None:
             raise PhaseError("c", x.dst.endpoint, Classified(Kind.TRANSIENT), FileNotFoundError(
                 f"the store did not find the source, which is there: {err}")) from err
         raise
@@ -352,26 +355,27 @@ def _rename(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 
 
 def _start(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
-    fresh = x.meter.timed(x.src, "m", "", 0, x.src.head, f.rel)
+    fresh = x.meter.timed(x.src, "m", "head", 0, x.src.head, f.rel)
     if fresh is None:
         return OpResult(i, Outcome.VANISHED)
     if fresh.size < LIMITS[-1]:  # it shrank, and is copied whole
         return OpResult(i, Outcome.DONE, meta=fresh)
     attrs = fresh.attrs or f.attrs
-    upload = x.meter.timed(x.dst, "m", "", 0, x.dst.mpu_start, f.rel, dict(attrs), fresh,
+    upload = x.meter.timed(x.dst, "u", "start", 0, x.dst.mpu_start, f.rel, dict(attrs), fresh,
                            x.unit.verify)
     return OpResult(i, Outcome.DONE, etag=upload, meta=fresh, attrs=attrs)
 
 
 def _finalize(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     _unchanged(f, x)
-    x.meter.timed(x.dst, "m", "", 0, x.dst.mpu_complete, f.rel, op.upload_id, op.parts,
+    x.meter.timed(x.dst, "u", "finalize", len(op.parts), x.dst.mpu_complete, f.rel, op.upload_id,
+                  op.parts,
                   dict(op.attrs), f, op.crc32c, x.unit.no_clobber)
     return OpResult(i, Outcome.DONE)
 
 
 def _abort(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
-    x.meter.timed(x.dst, "m", "", 0, x.dst.mpu_abort, f.rel, op.upload_id)
+    x.meter.timed(x.dst, "u", "abort", 0, x.dst.mpu_abort, f.rel, op.upload_id)
     return OpResult(i, Outcome.DONE)
 
 
@@ -386,20 +390,42 @@ HANDLERS: dict[OpKind, Callable[[int, Op, FileMeta, Ctx], OpResult]] = {
 }
 
 
+def _delete(i: int, op: Op, x: Ctx) -> OpResult:
+    """Delete a batch of files, each only as the version listed. A move's are its sources, once
+    copied, looked for at the destination first if an earlier attempt left them (check). A
+    mirror's are at the destination, and looked for at the source first."""
+    at, kept = x.dst if op.mirror else x.src, dict[str, str]()
+    if op.mirror:
+        kept = _found(op, x)
+    elif op.check:
+        with ThreadPoolExecutor(16) as pool:
+            heads = pool.map(lambda f: x.meter.timed(
+                x.dst, "m", "head", 0, x.dst.head, f.rel), op.spent)
+            kept = {f.rel: "kept: its copy is not at the destination"
+                    for f, copy in zip(op.spent, heads, strict=True)
+                    if copy is None or copy.size != f.size}
+    doomed = {f.rel: f.version for f in op.spent if f.rel not in kept}
+    if doomed:
+        kept |= x.meter.timed(at, "d", "", len(doomed), at.delete, doomed, requests=len(doomed))
+    return OpResult(i, Outcome.DONE, kept=tuple(kept.items()))
+
+
+def _found(op: Op, x: Ctx) -> dict[str, str]:
+    """Of a mirror's deletes, those the source has now, or may: they stay. None goes if the
+    source's root has gone, from where everything would look missing."""
+    from rayferry.sync import lacking, still_there  # which uses this module
+
+    rels = sorted(f.rel for f in op.spent)  # a batch may span pieces of the listing
+    gone, _ = x.meter.timed(x.src, "m", "lookup", len(rels), lacking, x.src, rels, x.unit.fold)
+    still_there(x.src, x.dst)
+    lacks = set(gone)
+    return {rel: STILL_THERE for rel in rels if rel not in lacks}
+
+
 def _execute(i: int, op: Op, x: Ctx, bucket: TokenBucket) -> OpResult:
     bucket.take()
     if op.kind is OpKind.DELETE:
-        spent, kept = {f.rel: f for f in op.spent}, dict[str, str]()
-        if op.check:
-            with ThreadPoolExecutor(16) as pool:
-                heads = pool.map(lambda rel: x.meter.timed(
-                    x.dst, "m", "", 0, x.dst.head, rel), spent)
-                kept = {f.rel: "kept: its copy is not at the destination"
-                        for f, copy in zip(op.spent, heads, strict=True)
-                        if copy is None or copy.size != f.size}
-        kept |= x.meter.timed(x.src, "m", "", 0, x.src.delete,
-                              {rel: f.version for rel, f in spent.items() if rel not in kept})
-        return OpResult(i, Outcome.DONE, kept=tuple(kept.items()))
+        return _delete(i, op, x)
     assert op.file is not None
     return HANDLERS[op.kind](i, op, op.file, x)
 
@@ -407,7 +433,7 @@ def _execute(i: int, op: Op, x: Ctx, bucket: TokenBucket) -> OpResult:
 def _stream(f: FileMeta, x: Ctx) -> int | None:
     """Sequential ranges into a destination that has no multipart upload."""
     dst, meter = x.dst, x.meter
-    writer = meter.timed(dst, "m", "", 0, dst.open_write, f.rel, dict(f.attrs), f)
+    writer = meter.timed(dst, "u", "open", 0, dst.open_write, f.rel, dict(f.attrs), f)
     crc: int | None = 0 if x.unit.verify else None
     try:
         for off in range(0, f.size, STREAM_CHUNK):
@@ -417,7 +443,7 @@ def _stream(f: FileMeta, x: Ctx) -> int | None:
             meter.timed(dst, "w", f.type_key, len(data), writer.write, data)
         _compare(f, crc, x)
         _unchanged(f, x)
-        meter.timed(dst, "m", "", 0, writer.commit, x.unit.no_clobber)
+        meter.timed(dst, "u", "commit", 0, writer.commit, x.unit.no_clobber)
     except BaseException:
         with contextlib.suppress(Exception):
             writer.abort()
@@ -460,6 +486,9 @@ def _run_op(i: int, op: Op, x: Ctx, bucket: TokenBucket, stop: threading.Event) 
             if delay is None:
                 return _outcome(i, op, err, stop, x.unit.no_clobber)
             time.sleep(delay)
+        except RootLost as exc:  # this node may not see it: nothing more is done here
+            stop.set()
+            return OpResult(i, Outcome.RETRY, str(exc))
         except Exception as exc:  # a defect here must not fail the unit's other ops
             return OpResult(i, Outcome.FAILED, f"internal error: {exc!r}"[:1000])
     return OpResult(i, Outcome.RETRY, "attempts exhausted")
@@ -537,6 +566,10 @@ def run_unit(unit: Unit) -> UnitResult:
     _peak_memory(reset=True)
     confirm(unit.src, unit.dst)
     src, dst = open_backend(unit.src), open_backend(unit.dst)
+    if any(op.mirror for op in unit.ops):  # else the node is dropped, as a listing's would be
+        from rayferry.sync import still_there
+
+        still_there(src, dst)
     meter, bucket, stop = Meter(), TokenBucket(unit.ops_rate, unit.threads), threading.Event()
     pace = Pace(unit.bytes_rate)
     ctx = Ctx(unit, src, dst, meter, pace)

@@ -14,7 +14,7 @@ from typing import Any
 from rayferry.backends.base import CHANGED, MISREAD, UNVERSIONED, Backend, GiB
 from rayferry.crc import crc32c_combine
 from rayferry.ledger import Ledger
-from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome, Scope
+from rayferry.meta import STILL_THERE, FileMeta, Op, OpKind, OpResult, Outcome, Scope
 from rayferry.pack import LIMITS, Large, Queues, Route, footprint, part_size
 from rayferry.roots import local_root
 from rayferry.state import State
@@ -360,7 +360,9 @@ class Plan:
                         op.file.rel, r.detail)
 
     def _deleted(self, op: Op, r: OpResult) -> None:
-        if r.outcome is Outcome.DONE:
+        if op.mirror:
+            self._unmirrored(op, r)
+        elif r.outcome is Outcome.DONE:
             self.ledger.counts["deleted"] += len(op.spent) - len(r.kept)
             kept = dict(r.kept)
             for rel, why in kept.items():
@@ -373,6 +375,23 @@ class Plan:
         else:
             for f in op.spent:
                 self.ledger.record(f.rel, "delete-failed", r.detail)
+
+    def _unmirrored(self, op: Op, r: OpResult) -> None:
+        """A mirror's deletes at the destination: removed, or failed there. What the source has
+        again is neither."""
+        if r.outcome is Outcome.DONE:
+            kept = dict(r.kept)
+            gone = [f.rel for f in op.spent if f.rel not in kept]
+            self.ledger.counts["removed"] += len(gone)
+            self.ledger.removed.add(*({"rel": rel} for rel in gone))
+            for rel, why in kept.items():
+                if why != STILL_THERE:
+                    self.ledger.record(rel, "failed", f"at the destination: {why}")
+        elif r.outcome in _AGAIN and self._left(op.spent[0].rel, -1, r.outcome):
+            self.queues.meta.append(op)
+        else:
+            for f in op.spent:
+                self.ledger.record(f.rel, "failed", f"at the destination: {r.detail}")
 
     def summary(self) -> dict[str, Any]:
         return {"open_uploads": len(self.queues.open), "waiting": len(self.waiting)}

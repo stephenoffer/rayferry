@@ -24,7 +24,7 @@ import sys
 import tempfile
 import time
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import Any
 from unittest import mock
@@ -67,6 +67,7 @@ class Store:
     write_latency: float = 0.040
     copy_latency: float = 0.100
     meta_latency: float = 0.030
+    delete_key: float = 0.0005  # seconds more a delete takes for each key
     stream: float = 90e6  # bytes/s one connection carries
     copy_stream: float = 50e6
     bandwidth: float = math.inf  # bytes/s in all, each way
@@ -81,7 +82,7 @@ def nvme() -> Store:
 @dataclass(frozen=True, slots=True)
 class Req:
     ep: str
-    side: str  # r, w, c or m: as the worker times it; p: a read piped into its write
+    side: str  # r, w, c, m, u or d, as the worker times it; p: a read piped into its write
     cls: str  # r or w: the store limit it counts against
     tkey: str
     size: int
@@ -98,18 +99,24 @@ def requests(op: Op, src: str, dst: str, piped: bool = False) -> list[Req]:
     if k in (OpKind.FILE, OpKind.PART):
         return [Req(src, "r", "r", tkey, size), Req(dst, "w", "w", tkey, size)]
     if k is OpKind.STREAM:
-        out = [Req(dst, "m", "w", "", 0)]
+        out = [Req(dst, "u", "w", "open", 0)]
         for at in range(0, size, STREAM_CHUNK):
             n = min(STREAM_CHUNK, size - at)
             out += [Req(src, "r", "r", tkey, n), Req(dst, "w", "w", tkey, n)]
-        return [*out, Req(dst, "m", "w", "", 0)]
-    if k in (OpKind.COPY, OpKind.COPY_PART):
+        return [*out, Req(dst, "u", "w", "commit", 0)]
+    if k in (OpKind.COPY, OpKind.COPY_PART, OpKind.RENAME):
         return [Req(dst, "c", "w", tkey, size)]
     if k is OpKind.START:
-        return [Req(src, "m", "r", "", 0), Req(dst, "m", "w", "", 0)]
+        return [Req(src, "m", "r", "head", 0), Req(dst, "u", "w", "start", 0)]
     if k is OpKind.DELETE:
-        return [Req(src, "m", "w", "", 0, keys=len(op.spent))]
-    return [Req(dst, "m", "w", "", 0)]  # finalize, abort, rename
+        n = len(op.spent)
+        at, looked = (dst, src) if op.mirror else (src, dst)
+        first = [Req(looked, "m", "r", "lookup", n)] if op.mirror else (
+            [Req(looked, "m", "r", "head", 0)] * n if op.check else [])
+        return [*first, Req(at, "d", "w", "", n, keys=n)]
+    if k is OpKind.FINALIZE:
+        return [Req(dst, "u", "w", "finalize", len(op.parts))]
+    return [Req(dst, "u", "w", "abort", 0)]
 
 
 def answer(i: int, op: Op) -> OpResult:
@@ -315,7 +322,8 @@ class World:
     def _latency(self, req: Req, load: float, limit: float) -> float:
         store = self.stores[req.ep]
         base = {"r": store.first_byte, "w": store.write_latency, "c": store.copy_latency,
-                "m": store.meta_latency}[req.side]
+                "m": store.meta_latency, "u": store.meta_latency,
+                "d": store.meta_latency + req.size * store.delete_key}[req.side]
         rho = min(load / limit, 2.0) if math.isfinite(limit) else 0.0
         # A store slows a little as it nears its limit, and no two requests take the same time.
         return base * (1 + 0.5 * rho**4) * self.rng.lognormvariate(0.0, 0.4)
@@ -329,7 +337,7 @@ class World:
         for one in sent:  # a piped read's write starts after its first byte
             store, key = self.stores[one.ep], (one.ep, one.cls)
             self.issued[key] = self.issued.get(key, 0.0) + one.keys
-            r.requests[(one.ep, one.side)] = r.requests.get((one.ep, one.side), 0) + 1
+            r.requests[(one.ep, one.side)] = r.requests.get((one.ep, one.side), 0) + one.keys
             limit = store.reads if one.cls == "r" else store.writes
             load = self.load.get(key, 0.0)
             latency += self._latency(one, load, limit)
@@ -490,7 +498,9 @@ class Traced(Dispatcher):
 
     def _tick(self, now: float) -> None:
         super()._tick(now)
-        row: dict[str, Any] = {"t": now - self.started, "done": self.ledger.done_bytes}
+        row: dict[str, Any] = {"t": now - self.started, "done": self.ledger.done_bytes,
+                               "files": self.ledger.done_files,
+                               "deleted": self.ledger.counts["deleted"]}
         for name, node in self.nodes.items():
             for dim in ("rx", "tx", "disk_r", "disk_w", "cpu", "proc"):
                 row[f"{name}.{dim}"] = node.res[dim].cap
@@ -514,6 +524,7 @@ class Scenario:
     files: list[FileMeta]
     copy: bool = False  # the stores copy the bytes, not the nodes
     limit: float = 900.0
+    move: bool = False  # each source is deleted once copied
 
 
 @dataclass
@@ -576,7 +587,7 @@ def run(sc: Scenario, state_dir: str, dt: float = 0.02, piped: bool = True) -> R
     try:
         with simulated(world):
             state = State(Spec(state_dir), sc.src, sc.dst, {})
-            disp = Traced(src, dst, route, cfg, state, Model(), verify=False, move=False,
+            disp = Traced(src, dst, route, cfg, state, Model(), verify=False, move=sc.move,
                           max_bps=None)
             disp.trace = []
             found = {}
@@ -657,7 +668,14 @@ def coarse(total: float = 60e9) -> Scenario:
                     {"s3://src": Store(), "s3://dst": Store()}, "s3://src", "s3://dst", files)
 
 
-SCENARIOS = {f.__name__: f for f in (s3_to_disk, streamed, small_copies, far_store, coarse)}
+def small_moves(count: int = 100_000) -> Scenario:
+    """The small copies, moved: each source is deleted once copied, a thousand keys a request.
+    S3 counts every key against the source's 3,500 writes a second."""
+    return replace(small_copies(count), name="small-moves", move=True)
+
+
+SCENARIOS = {f.__name__: f for f in (s3_to_disk, streamed, small_copies, far_store, coarse,
+                                     small_moves)}
 
 
 def show(sc: Scenario, out: Record, every: int = 2) -> None:

@@ -11,7 +11,18 @@ import pytest
 
 from rayferry.backends.base import GiB, MiB
 from rayferry.ledger import Ledger
-from rayferry.meta import Classified, FileMeta, Kind, Op, OpKind, OpResult, Outcome, Scope, Spec
+from rayferry.meta import (
+    STILL_THERE,
+    Classified,
+    FileMeta,
+    Kind,
+    Op,
+    OpKind,
+    OpResult,
+    Outcome,
+    Scope,
+    Spec,
+)
 from rayferry.pack import Route
 from rayferry.plan import MAX_LOSSES, MAX_TRIES, Plan
 from rayferry.scan import FILTERED
@@ -486,3 +497,17 @@ def test_deletes_go_out_in_batches(setup: Setup) -> None:
     assert [len(op.spent) for op in plan.queues.meta] == [1000, 1000]
     plan.flush_deletes(1000, final=True)
     assert [len(op.spent) for op in plan.queues.meta] == [1000, 1000, 500]
+
+
+def test_a_mirrors_deletes_count_as_removed_and_what_stayed_says_why(setup: Setup) -> None:
+    """Unlike a move's, which delete the sources it copied."""
+    plan, ledger, _, _ = setup
+    op = Op(OpKind.DELETE, spent=tuple(FileMeta(rel, 1, version="v") for rel in "abcd"),
+            mirror=True)
+    plan.outcome(op, OpResult(0, Outcome.DONE, kept=(("b", STILL_THERE), ("c", "changed"))))
+    assert ledger.counts["removed"] == 2 and ledger.counts["deleted"] == 0
+    assert [r["rel"] for r in ledger.removed.first] == ["a", "d"]
+    assert [(f["rel"], f["detail"]) for f in ledger.failures.first] == [
+        ("c", "at the destination: changed")]
+    plan.outcome(op, OpResult(0, Outcome.RETRY, "slow down"))
+    assert plan.queues.meta.popleft() is op

@@ -95,6 +95,20 @@ The time a request takes is modeled as a fixed cost plus a cost per byte, for ea
 file. Every finished batch updates the model, and data from 30 seconds ago counts half as much as
 new data.
 
+Requests that move no bytes are modeled by kind: looking at a file, starting, finishing or abandoning
+a multipart upload, and deleting. Finishing an upload costs more for each part, and a delete for
+each name in it. A store counts each name in a delete as a request in its class of writes, as S3
+does against its 3,500 a second, so Rayferry does too. A move's deletes at its source have an
+estimate of their own, and `sync` deletes through the same batches as copies. Until December 2026
+they shared one cost, and a delete of 1,000 names was counted as a single read.
+
+A task of deletes takes the names a quarter of its store's estimate deletes in about a second, and
+splits a batch to do so: one thread deleting 1,000 names at a time asks S3 for some 1,800 a second.
+Sized by threads alone, one task took every name waiting and ran for ten seconds while the others
+found none to take. A move still deletes a source only once the task that copied it reports, so
+what the last tasks copied is deleted after them: in a simulated move of 100,000 small files, about
+5 seconds after the copies ended.
+
 Capacity is adjusted once a second. An estimate that is holding work back
 goes up while requests keep their speed, and a store's only while it finishes about as many requests
 as it is sent. It comes down when requests slow, when a store throttles, or when the network starts

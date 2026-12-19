@@ -94,6 +94,30 @@ def test_requests_settle_at_what_the_store_serves() -> None:
     within(out, len(sc.files) / limit)
 
 
+def test_a_move_deletes_its_sources_as_fast_as_their_store_takes_them() -> None:
+    """S3 counts each key of a delete against the 3,500 writes a second it takes. Until December
+    2026 a batch of 1,000 keys counted as one request, against the source's reads, and every
+    metadata request shared one cost: a delete of 1,000 was predicted to take as long as a look.
+
+    A source is deleted once the copy unit that copied it reports, when it ends: what the last
+    copy units copied, some 16,000 files here, is deleted after them. Units of deletes sized by
+    their threads alone took every key waiting and left the others nothing: a third of the
+    sources were still there when the copies ended."""
+    sc, out = ran("small_moves")
+    limit, n = sc.stores[sc.src].writes, len(sc.files)
+    assert out.summary["deleted"] == n and out.summary["failed"] == 0
+    deleting = [row["s3://src|w|ops"] for row in out.trace if row["t"] > 10]
+    assert max(deleting) <= 1.6 * limit
+    assert out.throttles <= 0.1 * n
+    meta = out.summary["units"]["meta"]
+    assert 0.7 <= meta["predicted_s"] / meta["task_s"] <= 1.3, meta
+    copied = next(row for row in out.trace if row["files"] >= n)
+    assert copied["t"] <= 1.05 * ran("small_copies")[1].seconds + 1.0  # deletes slow no copy
+    waiting = n - copied["deleted"]
+    assert waiting <= n / 4  # deletes kept up with the copies as they were reported
+    assert out.seconds <= copied["t"] + 1.15 * waiting / limit + 1.0, (copied["t"], waiting)
+
+
 def test_a_store_slower_than_the_cards_is_used_to_its_limit() -> None:
     """A source in another region gives the cluster less than its cards take."""
     sc, out = ran("far_store")

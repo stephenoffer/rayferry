@@ -13,7 +13,7 @@ import math
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from itertools import islice
+from itertools import islice, takewhile
 
 from rayferry.backends.base import POOL, Caps, MiB
 from rayferry.meta import FileMeta, Op, OpKind
@@ -31,6 +31,8 @@ MAX_THREADS = 32
 COPY_THREADS = 128  # an op that moves no bytes here only waits on the store's reply
 MAX_FILES = 5000
 MAX_META = 16  # one thread each: a slow request holds up no more than 15 others
+DELETE_SHARE = 4  # units of deletes that fill a store's estimate between them
+DELETE_UNIT = 1.0  # seconds a unit of deletes runs, its threads each deleting batch after batch
 OVERHEAD = 160 * MiB  # a worker process before any data: 130-150 MiB measured
 CONNECTION = 1.4 * MiB  # a thread and its connection, where no data passes through it, for
 CONNECTIONS = 220  # so many: threads past that share what the others have allocated
@@ -113,13 +115,18 @@ def pipes(op: Op, size: int, piped: bool) -> bool:
         op.kind is OpKind.FILE and op.file is not None and bool(op.file.version)))
 
 
-def op_cost(op: Op, route: Route, model: Model) -> tuple[float, float, int, int, int, int]:
-    """(seconds, CPU seconds, bytes through the node, bytes held in memory, source requests,
-    destination requests)."""
+Requests = tuple[tuple[str, float], ...]  # ("endpoint|r" or "endpoint|w", requests)
+OpCost = tuple[float, float, int, int, Requests]
+
+
+def op_cost(op: Op, route: Route, model: Model) -> OpCost:
+    """(seconds, CPU seconds, bytes through the node, bytes held in memory, requests to each
+    store's class of reads or writes)."""
     meta = op.file
     tkey = meta.type_key if meta else ""
     size = op.end - op.start if op.kind in (OpKind.PART, OpKind.COPY_PART) else (
         meta.size if meta else 0)
+    src_r, dst_w = f"{route.src_ep}|r", f"{route.dst_ep}|w"
     if op.kind in _STREAMED:
         chunk = min(size, STREAM_CHUNK) if op.kind is OpKind.STREAM else size
         chunks = size / chunk if chunk else 1.0
@@ -127,25 +134,47 @@ def op_cost(op: Op, route: Route, model: Model) -> tuple[float, float, int, int,
         tw, cw = model.predict(route.dst_ep, "w", tkey, chunk)
         if pipes(op, size, route.piped):  # the write starts with the read's first bytes
             first, _ = model.predict(route.src_ep, "r", tkey, 0)
-            return max(tr, first + tw), cr + cw, size, min(size, HELD), 1, 1
+            return max(tr, first + tw), cr + cw, size, min(size, HELD), ((src_r, 1), (dst_w, 1))
         n = math.ceil(chunks)
-        return (tr + tw) * chunks, (cr + cw) * chunks, size, chunk, n if size else 0, n
+        return ((tr + tw) * chunks, (cr + cw) * chunks, size, chunk,
+                ((src_r, n if size else 0), (dst_w, n)))
     if op.kind in _SERVER:
         t, c = model.predict(route.dst_ep, "c", tkey, size)
         moved = size if route.copy_bytes and op.kind is not OpKind.RENAME else 0
-        return t, c, moved, 0, 1, 1
+        return t, c, moved, 0, ((src_r, 1), (dst_w, 1))
     if op.kind is OpKind.DELETE:
-        t, c = model.predict(route.src_ep, "m", "", 0)
-        return t, c, 0, 0, 1, 0
-    t, c = model.predict(route.dst_ep, "m", "", 0)
-    return t, c, 0, 0, 0, 1
+        return delete_cost(op, route, model)
+    if op.kind is OpKind.START:  # the source is looked at again first
+        th, ch = model.predict(route.src_ep, "m", "head", 0)
+        t, c = model.predict(route.dst_ep, "u", "start", 0)
+        return th + t, ch + c, 0, 0, ((src_r, 1), (dst_w, 1))
+    name, n = ("finalize", len(op.parts)) if op.kind is OpKind.FINALIZE else ("abort", 0)
+    t, c = model.predict(route.dst_ep, "u", name, n)
+    return t, c, 0, 0, ((dst_w, 1),)
 
 
-def threads_for(cost: tuple[float, float, int, int, int, int], n_ops: int, mem_budget: float,
-                proc_cap: float, most: int = COPY_THREADS) -> int:
+def delete_cost(op: Op, route: Route, model: Model) -> OpCost:
+    """A store counts each key of a delete as a request that changes it. A move's deletes are
+    at its source, after looking at the copies if an earlier attempt sent them; a mirror's at
+    its destination, after looking at the source."""
+    keys = len(op.spent)
+    at, looked = (route.dst_ep, route.src_ep) if op.mirror else (route.src_ep, route.dst_ep)
+    t, c = model.predict(at, "d", "", keys)
+    reqs: Requests = ((f"{at}|w", keys),)
+    if op.mirror:
+        tl, cl = model.predict(looked, "m", "lookup", keys)
+        t, c, reqs = t + tl, c + cl, (*reqs, (f"{looked}|r", 1))
+    elif op.check:  # 16 at a time
+        th, ch = model.predict(looked, "m", "head", 0)
+        t, c, reqs = t + th * keys / 16, c + ch * keys, (*reqs, (f"{looked}|r", keys))
+    return t, c, 0, 0, reqs
+
+
+def threads_for(cost: OpCost, n_ops: int, mem_budget: float, proc_cap: float,
+                most: int = COPY_THREADS) -> int:
     """Threads that keep ~0.7 of a core busy on ops of this cost, within the memory and
     per-process ceilings, and `most`."""
-    seconds, cpu, nbytes, held, _, _ = cost
+    seconds, cpu, nbytes, held, _ = cost
     k = min(0.7 * seconds / max(cpu, 1e-6), threads_in(mem_budget, held))
     if nbytes:
         k = min(k, proc_cap * seconds / nbytes)
@@ -162,19 +191,18 @@ class Cost:
     cpu: float = 0.0
     moved: int = 0
     held: int = 0  # the most one op holds in memory
-    src_reqs: int = 0
-    dst_reqs: int = 0
+    reqs: dict[str, float] = field(default_factory=dict)  # by "endpoint|r" or "endpoint|w"
 
-    def add(self, cost: tuple[float, float, int, int, int, int], times: int = 1) -> None:
-        t, c, b, held, rs, rd = cost
+    def add(self, cost: OpCost, times: int = 1) -> None:
+        t, c, b, held, reqs = cost
         self.n += times
         self.total += t * times
         self.longest = max(self.longest, t)
         self.cpu += c * times
         self.moved += b * times
         self.held = max(self.held, held)
-        self.src_reqs += rs * times
-        self.dst_reqs += rd * times
+        for key, n in reqs:
+            self.reqs[key] = self.reqs.get(key, 0.0) + n * times
 
 
 def cost_of(ops: Iterable[Op], route: Route, model: Model) -> Cost:
@@ -214,10 +242,9 @@ def candidate(queue: int, cost: Cost, threads: int, route: Route, model: Model) 
             demand[dim] = rate
         demand[f"{route.src_ep}|r|bytes"] = rate
         demand[f"{route.dst_ep}|w|bytes"] = rate
-    if cost.src_reqs:
-        demand[f"{route.src_ep}|r|ops"] = cost.src_reqs / seconds
-    if cost.dst_reqs:
-        demand[f"{route.dst_ep}|w|ops"] = cost.dst_reqs / seconds
+    for key, n in cost.reqs.items():
+        if n:
+            demand[f"{key}|ops"] = n / seconds
     return Candidate(queue, cost.n, threads, seconds, demand, memory_for(threads, cost.held))
 
 
@@ -380,10 +407,49 @@ def take_files(queues: Queues, cand: Candidate, route: Route, model: Model,
     return real
 
 
-def meta_candidate(queues: Queues, route: Route, model: Model,
-                   most: int = COPY_THREADS) -> Candidate:
-    ops = list(islice(queues.meta, MAX_META))
-    cand = candidate(META, cost_of(ops, route, model), min(MAX_META, most), route, model)
+def meta_candidate(queues: Queues, route: Route, model: Model, most: int = COPY_THREADS,
+                   caps: dict[str, float] | None = None) -> Candidate:
+    """The next metadata ops, one a thread: deletes, or the others, never both, as uploads wait
+    for their starts."""
+    if queues.meta[0].kind is OpKind.DELETE:
+        return deletes_candidate(queues, route, model, most, caps or {})
+    ops = list(islice(takewhile(lambda op: op.kind is not OpKind.DELETE, queues.meta),
+                      min(MAX_META, most)))
+    cand = candidate(META, cost_of(ops, route, model), len(ops), route, model)
+    cand.ops = ops
+    return cand
+
+
+def deletes_candidate(queues: Queues, route: Route, model: Model, most: int,
+                      caps: dict[str, float]) -> Candidate:
+    """Deletes for a unit that asks their store for a DELETE_SHARE of what it is estimated to
+    take, at most, and runs about DELETE_UNIT seconds: no more keys than that share takes in that
+    time. A thread deleting 1,000 keys at a time asks S3 for some 1,800 a second, of the 3,500 it
+    takes: 16 such asked for 29,000, and one alone left the estimate half used, which it could
+    then never grow past. A batch is split where one alone would ask for more. Units sized by
+    their threads alone took every key waiting, 30,000, and ran for ten seconds while the
+    others found nothing to take: a move deleted 2,300 keys a second where S3 takes 3,500."""
+    head = queues.meta[0]
+    at = route.dst_ep if head.mirror else route.src_ep
+    room = caps.get(f"{at}|w|ops", math.inf) / DELETE_SHARE
+    p = model.params(at, "d", "")
+    if p.beta * room < 1:  # k keys at a time, as k / (a + beta k) keys a second, within room
+        k = max(1, int(room * p.a / (1 - p.beta * room)))
+        if k < len(head.spent):
+            queues.meta.popleft()
+            queues.meta.extendleft(reversed([replace(head, spent=head.spent[i:i + k])
+                                             for i in range(0, len(head.spent), k)]))
+    most = min(most, MAX_META)
+    ops: list[Op] = []
+    keys, seconds = 0, 0.0
+    for op in takewhile(lambda op: op.kind is OpKind.DELETE, queues.meta):
+        t = op_cost(op, route, model)[0]
+        if ops and (keys + len(op.spent) > room * DELETE_UNIT or seconds + t > most * DELETE_UNIT):
+            break
+        ops.append(op)
+        keys, seconds = keys + len(op.spent), seconds + t
+    threads = max(1, min(most, len(ops), int(seconds / DELETE_UNIT)))
+    cand = candidate(META, cost_of(ops, route, model), threads, route, model)
     cand.ops = ops
     return cand
 

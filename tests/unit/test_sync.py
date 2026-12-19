@@ -1,5 +1,6 @@
 """What a sync may delete: names that were looked for at the source and not found there."""
 
+import math
 import os
 import unicodedata
 from dataclasses import replace
@@ -12,15 +13,17 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from ray.exceptions import NodeDiedError, RayTaskError
 
-from rayferry import sync
-from rayferry.backends.base import CHANGED
+from rayferry import sync, worker
+from rayferry.backends import open_backend
+from rayferry.backends.base import CHANGED, UNVERSIONED
 from rayferry.cluster import Markers
 from rayferry.ledger import Ledger
-from rayferry.meta import FileMeta, Spec
+from rayferry.meta import STILL_THERE, FileMeta, Op, OpKind, Outcome, Spec
 from rayferry.roots import RootLost
-from rayferry.scan import ScanConfig, Work, parent
+from rayferry.scan import ScanConfig, Work, from_table, parent
 from rayferry.state import State
 from rayferry.sync import lacking
+from rayferry.worker import Ctx, Meter, Pace, TokenBucket
 
 CFG = ScanConfig("if-different", 0)
 FOLD = replace(CFG, case_insensitive=True)
@@ -50,7 +53,7 @@ class Keys:
 
 
 def gone(src: Any, *rels: str, cfg: ScanConfig = CFG) -> list[str]:
-    return sorted(lacking(cast(Any, src), sorted(rels), cfg)[0])
+    return sorted(lacking(cast(Any, src), sorted(rels), cfg.case_insensitive)[0])
 
 
 names = st.lists(st.text("ab/", min_size=1, max_size=5), max_size=30, unique=True)
@@ -89,7 +92,7 @@ def test_names_that_differ_in_case_are_one_file_on_some_disks() -> None:
 def posix(root: Path, cfg: ScanConfig, *rels: str) -> tuple[list[str], dict[str, str]]:
     from rayferry.backends import open_backend
 
-    found, unsure = lacking(open_backend(Spec(str(root))), sorted(rels), cfg)
+    found, unsure = lacking(open_backend(Spec(str(root))), sorted(rels), cfg.case_insensitive)
     return sorted(found), unsure
 
 
@@ -163,8 +166,18 @@ def test_a_destination_folder_listed_in_parts_gives_the_same_files_to_delete(
         ["old", "d/old", "gone/x", *(f"f{i:02d}" for i in range(0, 40, 3))])
 
 
-def delete(args: tuple[Spec, Spec, ScanConfig], table: Any) -> Any:
-    return cast(Any, sync._delete)._function(*args, table)
+def delete(args: tuple[Spec, Spec, ScanConfig], table: Any) -> tuple[list[str], dict[str, str]]:
+    """What a unit does with a mirror's delete of these files: those that went, sorted, and
+    why the others stayed, unless the source has them."""
+    src, dst, cfg = args
+    files = from_table(table)
+    x = Ctx(cast(Any, SimpleNamespace(fold=cfg.case_insensitive)), open_backend(src),
+            open_backend(dst), Meter(), Pace(math.inf))
+    r = worker._execute(0, Op(OpKind.DELETE, spent=tuple(files), mirror=True), x,
+                        TokenBucket(100.0, 1))
+    kept = dict(r.kept)
+    return (sorted(f.rel for f in files if f.rel not in kept),
+            {rel: why for rel, why in kept.items() if why != STILL_THERE})
 
 
 def test_each_name_is_looked_up_again_before_it_is_deleted(roots: Any) -> None:
@@ -172,7 +185,7 @@ def test_each_name_is_looked_up_again_before_it_is_deleted(roots: Any) -> None:
     table, found = compare(args)
     assert sorted(table["rel"].to_pylist()) == ["d/old", "gone/x", "old"] and found.count == 3
     (src / "old").write_text("it came back")
-    assert delete(args, table) == (["gone/x", "d/old"], {})
+    assert delete(args, table) == (["d/old", "gone/x"], {})
     assert (dst / "old").exists() and not (dst / "d" / "old").exists()
 
 
@@ -181,7 +194,7 @@ def test_a_file_changed_at_the_destination_since_it_was_listed_stays(roots: Any)
     table, _ = compare(args)
     (dst / "old").write_text("someone's new work")
     gone, kept = delete(args, table)
-    assert gone == ["gone/x", "d/old"] and list(kept) == ["old"] and CHANGED in kept["old"]
+    assert gone == ["d/old", "gone/x"] and list(kept) == ["old"] and CHANGED in kept["old"]
     assert (dst / "old").read_text() == "someone's new work"
 
 
@@ -197,6 +210,13 @@ def test_nothing_is_deleted_once_the_source_is_gone(roots: Any, tmp_path: Path, 
     for step in (lambda: compare(args), lambda: delete(args, table)):
         with pytest.raises(RootLost):
             step()
+    s, d, _ = args
+    unit = cast(Any, SimpleNamespace(fold=False, no_clobber=False))
+    stop = worker.threading.Event()
+    r = worker._run_op(0, Op(OpKind.DELETE, spent=tuple(from_table(table)), mirror=True),
+                       Ctx(unit, open_backend(s), open_backend(d), Meter(), Pace(math.inf)),
+                       TokenBucket(100.0, 1), stop)
+    assert r.outcome is Outcome.RETRY and stop.is_set()  # the unit's other ops stop too
     assert (dst / "old").exists() and (dst / "a").exists()
 
 
@@ -299,3 +319,46 @@ def test_half_a_cpu_is_not_enough_for_another_scan(monkeypatch: pytest.MonkeyPat
 
 def test_parent() -> None:
     assert (parent("a/b/c"), parent("a")) == ("a/b", "")
+
+
+def test_a_mirror_sends_its_deletes_through_the_dispatcher(monkeypatch: pytest.MonkeyPatch,
+                                                         tmp_path: Path) -> None:
+    """In batches of what the store deletes at once, each kept to the version listed: the
+    plan counts what went. What has no version is not deleted, and says why."""
+    files = [FileMeta(f"f{i}", 1, version="v") for i in range(5)] + [FileMeta("loose", 1)]
+    monkeypatch.setattr(sync, "ray", SimpleNamespace(get=lambda ref: ref))
+    monkeypatch.setattr(sync, "from_table", lambda table: table)
+    ledger = Ledger(State(Spec(str(tmp_path / "state")), "a", "b", {}))
+    meta: list[Op] = []
+    runs: list[int] = []
+    disp = SimpleNamespace(
+        ledger=ledger, dst=SimpleNamespace(caps=SimpleNamespace(delete_batch=2)),
+        listing=SimpleNamespace(unseen={"f1", "other"}), stopping="",
+        plan=SimpleNamespace(queues=SimpleNamespace(meta=meta)),
+        run=lambda work: runs.append(len(meta)))
+    sync._delete(disp, [files[:3], files[3:]])
+    assert runs == [3] and all(op.mirror and op.kind is OpKind.DELETE for op in meta)
+    assert [[f.rel for f in op.spent] for op in meta] == [["f0", "f1"], ["f2", "f3"], ["f4"]]
+    assert disp.listing.unseen == {"other"}
+    assert [(f["rel"], f["detail"]) for f in ledger.failures.first] == [
+        ("loose", f"at the destination: {UNVERSIONED}")]
+
+
+def test_a_mirror_that_stops_says_how_far_it_got(monkeypatch: pytest.MonkeyPatch,
+                                                tmp_path: Path) -> None:
+    monkeypatch.setattr(sync, "ray", SimpleNamespace(get=lambda ref: ref))
+    monkeypatch.setattr(sync, "from_table", lambda table: table)
+    monkeypatch.setattr(sync, "HELD", 1)
+    ledger = Ledger(State(Spec(str(tmp_path / "state")), "a", "b", {}))
+    disp = SimpleNamespace(ledger=ledger, dst=SimpleNamespace(caps=SimpleNamespace(
+        delete_batch=10)), listing=SimpleNamespace(unseen=set()), stopping="",
+        plan=SimpleNamespace(queues=SimpleNamespace(meta=[])))
+
+    def run(work: list[Any]) -> None:
+        ledger.counts["removed"] += 1
+        disp.stopping = "no usable nodes: the last one finds nothing at /src any more"
+
+    disp.run = run
+    sync._delete(disp, [[FileMeta("a", 1, version="v")], [FileMeta("b", 1, version="v")]])
+    assert len(disp.plan.queues.meta) == 1  # the second batch was never sent
+    assert "stopped after deleting 1 files: no usable nodes" in ledger.failures.first[0]["detail"]

@@ -32,7 +32,7 @@ from rayferry.backends.base import POOL, Backend, hush
 from rayferry.control import SHORT, Resource, Signal, step
 from rayferry.ledger import Ledger
 from rayferry.listing import Listing
-from rayferry.meta import FileMeta, OpKind, Outcome, StatKey, Unit, UnitResult
+from rayferry.meta import WRITES, FileMeta, OpKind, Outcome, StatKey, Unit, UnitResult
 from rayferry.model import Model
 from rayferry.pack import (
     COPY_THREADS,
@@ -133,7 +133,9 @@ class Dispatcher:
         self.claimed = False
         self.stopping = ""
         self.lost_since = 0.0
+        # A move's deletes change its source, in the store's class of writes.
         for ep, side, net in ((route.src_ep, "r", route.src_net),
+                              *([(route.src_ep, "w", route.src_net)] if move else []),
                               (route.dst_ep, "w", route.dst_net)):
             self.ep_sig[(ep, side)] = Signal()
             if not net:  # a node's own disk: its estimates are the node's disk_r and disk_w
@@ -208,7 +210,8 @@ class Dispatcher:
     def _candidates(self, node: cluster.Node) -> list[Candidate]:
         q, plan, route, model = self.plan.queues, self.plan, self.route, self.model
         most = min(self._most_threads(), node.threads)
-        out = [meta_candidate(q, route, model, most)] if q.meta else []
+        caps = {k: r.cap for k, r in self.ep_res.items()}
+        out = [meta_candidate(q, route, model, most, caps)] if q.meta else []
         budget, proc, target = node.mem_budget(), node.unit_cap(byte_dims(route)), self._target()
         if self.capped:
             proc = min(proc, self.ep_res[self.capped].cap)
@@ -345,7 +348,7 @@ class Dispatcher:
         unit = Unit(self.uid, cand.queue, cand.ops, cand.threads, self.src.spec, self.dst.spec,
                     self.verify, self.cfg.overwrite == "never", 2 * rate or math.inf,
                     cand.seconds, nc, memory, node.id, cand.demand.get(self.capped, math.inf),
-                    self.plan.move)
+                    self.plan.move, self.cfg.case_insensitive)
         self._launch(Flight(unit, cand, now, self.model.unit_scale(cand.queue)), node)
         self.explore_until = self.explore_until or now + 2 * TARGET
 
@@ -544,8 +547,9 @@ class Dispatcher:
         for key, st in result.stats.items():
             predicted = self.model.expected(key, st)
             sig = self.ep_sig.get(self._side(key))
+            served = st.s if key[1] == "d" else st.n  # a store counts each key deleted
             if sig is not None:
-                sig.add(st.t, predicted, st.n)
+                sig.add(st.t, predicted, served)
             node.sig.add(st.t, predicted, st.n)
         if "adapt" not in ABLATE:
             self.model.update(result.stats, time.monotonic())
@@ -558,12 +562,12 @@ class Dispatcher:
             if time.monotonic() - ago > self.cut_at.get(f"{ep}|{side}|ops", -math.inf):
                 self.throttled.add((ep, side))
 
-    def _side(self, key: StatKey) -> tuple[str, str]:
-        """The endpoint limit an op counts against: reads at the source, writes at the dest."""
-        ep, side, _ = key
-        if side in ("w", "c") or (side == "m" and ep == self.route.dst_ep):
-            return ep, "w"
-        return ep, "r"
+    @staticmethod
+    def _side(key: StatKey) -> tuple[str, str]:
+        """The endpoint limit a request counts against: the store's class of requests that
+        change it, or of those that read. Until December 2026 a look at the destination counted
+        as a write, and a delete at the source as a read."""
+        return key[0], "w" if key[1] in WRITES else "r"
 
     # -- control -----------------------------------------------------------------------------
 
@@ -696,9 +700,11 @@ class Dispatcher:
 
     def _served(self, ep: str, side: str) -> float:
         """Requests a second the endpoint has finished, over ~5 s. A copy inside the store is a
-        request to both ends, but only the destination's is timed."""
-        return SHORT * self.ep_sig[(self.route.dst_ep, "w") if self.route.copy else (
-            ep, side)].recent
+        request to both ends, but only the destination's is timed: the source's reads are served
+        as the copies are. Nothing else is: a move's deletes at its source were judged by its
+        copies, and their estimate grew to twice what the store took."""
+        copied = self.route.copy and (ep, side) == (self.route.src_ep, "r")
+        return SHORT * self.ep_sig[(self.route.dst_ep, "w") if copied else (ep, side)].recent
 
     def _read_counters(self) -> None:
         refs = {n.pending: n for n in self.nodes.values() if n.pending is not None}

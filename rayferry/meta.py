@@ -142,8 +142,9 @@ class Op:
     parts: tuple[tuple[int, str, int, int | None], ...] = ()  # (number, etag, size, crc32c)
     crc32c: int | None = None  # whole-object CRC32C for FINALIZE
     attrs: tuple[tuple[str, str], ...] = ()
-    spent: tuple[FileMeta, ...] = ()  # DELETE: the sources as they were copied
+    spent: tuple[FileMeta, ...] = ()  # DELETE: the files, as they were listed
     check: bool = False  # DELETE: by an earlier attempt, so look at the copies first
+    mirror: bool = False  # DELETE: at the destination, what the source lacks: look there first
 
 
 @dataclass(slots=True)
@@ -165,6 +166,7 @@ class Unit:
     node: str = ""
     bytes_rate: float = math.inf  # bytes per second it may write, for --max-gbps
     move: bool = False  # a copy goes in place only while its source is the version it read
+    fold: bool = False  # names that differ only in case are one file (a mirror's lookups)
 
 
 @dataclass(slots=True)
@@ -201,7 +203,12 @@ class Stats:
         self.merge(self, factor - 1.0)
 
 
-StatKey = tuple[str, str, str]  # (endpoint, side, type_key); side is r, w, c (copy) or m (meta)
+# (endpoint, side, type key). Sides: r, w and c (copy) move bytes, under the file's type; m
+# looks (head, lookup), u changes metadata (start, finalize, abort, open, commit), d deletes.
+# Their type keys name the request; finalize's size is its parts, a lookup's or delete's keys.
+StatKey = tuple[str, str, str]
+WRITES = ("w", "c", "u", "d")  # sides in the store's class of requests that change it
+STILL_THERE = "the source has it, or may"  # a mirror's delete, not done: not a failure
 
 
 @dataclass(slots=True)

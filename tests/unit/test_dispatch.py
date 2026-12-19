@@ -135,11 +135,13 @@ def test_requests_served_are_counted_where_they_are_timed() -> None:
         d.ep_sig[("s3://dst", "w")].add(1.0, 1.0, 100)
         for sig in d.ep_sig.values():
             sig.tick()
-    d.route = SimpleNamespace(dst_ep="s3://dst", copy=False)
+    d.ep_sig[("s3://src", "w")] = Signal()
+    d.route = SimpleNamespace(src_ep="s3://src", dst_ep="s3://dst", copy=False)
     assert d._served("s3://dst", "w") == pytest.approx(100, rel=0.01)
     assert d._served("s3://src", "r") == 0.0
     d.route.copy = True
     assert d._served("s3://src", "r") == pytest.approx(100, rel=0.01)
+    assert d._served("s3://src", "w") == 0.0  # a move's deletes there are timed there
 
 
 def slowed(ep: str, side: str, used: dict[str, float], moved: float = 0.0) -> Any:
@@ -575,3 +577,24 @@ def test_a_unit_far_past_its_time_is_reported_once(monkeypatch: pytest.MonkeyPat
     d._overdue(501.0)
     [record] = caplog.records
     assert "stuck" in record.getMessage() and "500 s" in record.getMessage()
+
+
+@pytest.mark.parametrize(("side", "cls"), [("r", "r"), ("m", "r"), ("w", "w"), ("c", "w"),
+                                           ("u", "w"), ("d", "w")])
+def test_a_request_counts_against_its_stores_class_of_reads_or_writes(side: str,
+                                                                      cls: str) -> None:
+    """Looking at a copy at the destination reads it; until December 2026 it counted as a
+    write, as everything there did."""
+    assert Dispatcher._side(("s3://dst", side, "head")) == ("s3://dst", cls)
+
+
+def test_a_delete_is_served_as_the_keys_it_deleted() -> None:
+    """A throttle's cut stops at what the store served: counted as one, a batch of 1,000 keys
+    would have taken the estimate down to a thousandth."""
+    d, node = learner()
+    sig = d.ep_sig[("s3://src", "w")] = Signal()
+    st = Stats()
+    st.add(1000, 0.5, 0.01)
+    d._learn(result({("s3://src", "d", ""): st}), node, 0.0)
+    sig.tick()
+    assert sig.recent == pytest.approx(1000)

@@ -2,7 +2,8 @@
 
 The source lacks a name only when looking for that name finds nothing. A FIFO, an archived
 object or a link is there, though it was not copied; a name behind a directory that cannot be
-read is unknown. Both stay. Each name is looked up again just before it is deleted.
+read is unknown. Both stay. Each name is looked up again just before it is deleted, by the
+dispatcher's units (worker._found), which hold deletes to what the store takes as they do copies.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from rayferry.backends import open_backend
 from rayferry.backends.base import UNVERSIONED, Backend, join, redact, shown, unsafe
 from rayferry.listing import RELIST
-from rayferry.meta import FileMeta, Spec
+from rayferry.meta import FileMeta, Op, OpKind, Spec
 from rayferry.roots import RootLost, confirm, local_root, sample
 from rayferry.scan import (
     BUDGET,
@@ -43,6 +44,7 @@ from rayferry.worker import patiently
 
 log = logging.getLogger("rayferry")
 LOOKUPS = 16  # names looked up at a time
+HELD = 100_000  # files to delete the driver holds at once
 UNREADABLE = "a directory that cannot be read"
 Unsure = dict[str, str]  # a path at the source -> why what is under it is not known
 
@@ -82,12 +84,7 @@ def mirror(disp: Any, max_delete: int | None) -> None:
         elif disp.cfg.dry_run:
             ledger.counts["removed"] = count
         else:
-            for _, (gone, kept) in _everywhere(disp, _delete, tables, args):
-                ledger.counts["removed"] += len(gone)
-                disp.listing.unseen -= {*gone, *kept}  # in --files-from to be deleted
-                ledger.removed.add(*({"rel": rel} for rel in gone))
-                for rel, why in kept.items():
-                    ledger.record(rel, "failed", f"at the destination: {why}")
+            _delete(disp, tables)
             return
         for ref in tables:  # not deleted, but said
             table: Any = ray.get(ref)
@@ -164,7 +161,7 @@ def _compare(src: Spec, dst: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Tabl
         have = {f.rel: f for f in page.files if not f.special and not f.rel.endswith("/")
                 and wanted(f.rel, here) and fits(f, cfg)}  # folder markers stay
         odd = {rel: "not-utf8" for rel in have if shown(rel) != rel}
-        gone, unsure = lacking(s, sorted(have.keys() - odd.keys()), cfg)
+        gone, unsure = lacking(s, sorted(have.keys() - odd.keys()), cfg.case_insensitive)
         extra += [have[rel] for rel in gone]
         found.unsure |= unsure | odd
     still_there(s, d)
@@ -172,27 +169,31 @@ def _compare(src: Spec, dst: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Tabl
     return to_table(extra), found
 
 
-@ray.remote
-def _delete(src: Spec, dst: Spec, cfg: ScanConfig, table: pa.Table,
-            ) -> tuple[list[str], dict[str, str]]:
-    """Delete these files, batch by batch, after looking once more for each at the source, and
-    unless they have changed; return the ones that went, and why the others did not."""
-    s, d = open_backend(src), open_backend(dst)
-    files, size = from_table(table), d.caps.delete_batch
-    gone, kept = list[str](), {f.rel: UNVERSIONED for f in files if f.version is None}
-    versions = {f.rel: f.version for f in files if f.version is not None}
-    names = list(versions)
-    for i in range(0, len(names), size):
-        rels, _ = lacking(s, names[i:i + size], cfg)
-        still_there(s, d)
-        stayed = patiently(d, d.delete, {rel: versions[rel] for rel in rels}) if rels else {}
-        gone += [rel for rel in rels if rel not in stayed]
-        kept |= stayed
-    try:
-        patiently(d, d.flush)
-    except Exception as exc:  # they are gone all the same
-        log.warning("could not make deletes under %s durable: %s", d.endpoint, exc)
-    return gone, kept
+def _delete(disp: Any, tables: list[Any]) -> None:
+    """Delete what the listing found, unless it has changed since, as ops of the dispatcher's:
+    the plan counts what went (Plan._unmirrored). Before December 2026 two tasks a node deleted
+    batch after batch, with no estimate of what the store takes and deaf to its throttles."""
+    if not tables:
+        return
+    batch, held, ledger = disp.dst.caps.delete_batch, list[FileMeta](), disp.ledger
+    for i, ref in enumerate(tables):
+        files = from_table(ray.get(ref))
+        disp.listing.unseen.difference_update(f.rel for f in files)  # in --files-from
+        for f in files:
+            if f.version is None:
+                ledger.record(f.rel, "failed", f"at the destination: {UNVERSIONED}")
+            else:
+                held.append(f)
+        if len(held) >= HELD or i == len(tables) - 1:
+            for at in range(0, len(held), batch):
+                disp.plan.queues.meta.append(
+                    Op(OpKind.DELETE, spent=tuple(held[at:at + batch]), mirror=True))
+            held = []
+            disp.run([])
+            if disp.stopping:
+                ledger.record("(mirror)", "failed", f"stopped after deleting "
+                              f"{ledger.counts['removed']:,} files: {disp.stopping}")
+                return
 
 
 def still_there(src: Backend, dst: Backend) -> None:
@@ -210,8 +211,9 @@ def still_there(src: Backend, dst: Backend) -> None:
         raise RootLost(f"finds nothing at {redact(src.spec.uri)} any more")
 
 
-def lacking(src: Backend, rels: list[str], cfg: ScanConfig) -> tuple[list[str], Unsure]:
-    """Which of these names, sorted, the source certainly has no file at."""
+def lacking(src: Backend, rels: list[str], fold: bool) -> tuple[list[str], Unsure]:
+    """Which of these names, sorted, the source certainly has no file at; with fold, under any
+    case either."""
     unsure: Unsure = {}
     root = local_root(src.spec)
     if not rels:
@@ -225,7 +227,7 @@ def lacking(src: Backend, rels: list[str], cfg: ScanConfig) -> tuple[list[str], 
         for rel_dir in {parent(rel) for rel in rels}:
             there.update(f.rel for f in patiently(src, src.list_dir, rel_dir)[0])
         gone = [rel for rel in rels if rel not in there]
-    if gone and cfg.case_insensitive:
+    if gone and fold:
         folded = _Folded(src)
         gone = [rel for rel in gone if not folded.has(rel)]
     return gone, unsure
