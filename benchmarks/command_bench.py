@@ -17,6 +17,9 @@ check: rayferry copies what --include selects to a folder, and that folder to an
 (untimed). Each run then reads both folders whole and compares every file's bytes: rayferry
 check --checksum against rclone check --download. Both should find them alike (exit 0).
 
+hash: one such copy, read whole by each run for the SHA-256 of every file: rayferry hash --algo
+sha256 against rclone hashsum sha256 --download.
+
 rewrite: a fresh copy before each run, as for delete. The method moves every object of that
 folder to the STANDARD_IA storage class with a copy onto itself: rayferry rewrite --set
 storage_class=STANDARD_IA against rclone settier. The run counts the objects still in another
@@ -93,6 +96,16 @@ def rclone_check(a: str, b: str) -> list[str]:
             baselines._rclone_target(b), "--download", *baselines.RCLONE]
 
 
+def rayferry_hash(uri: str) -> list[str]:
+    return [sys.executable, "-m", "rayferry.cli", "hash", uri, "--algo", "sha256", "-q",
+            "--state-dir", f"/tmp/rayferry-hash-{uuid.uuid4().hex}", *EXTRA]
+
+
+def rclone_hashsum(uri: str) -> list[str]:
+    return [baselines.tool("rclone"), "hashsum", "sha256", baselines._rclone_target(uri),
+            "--download", *baselines.RCLONE]
+
+
 CLASS = "STANDARD_IA"
 
 
@@ -165,6 +178,7 @@ def rows_in(uri: str) -> int:
 
 METHODS = {"delete": {"rayferry": rayferry, "s5cmd": s5cmd, "rclone": rclone},
            "check": {"rayferry": rayferry_check, "rclone": rclone_check},
+           "hash": {"rayferry": rayferry_hash, "rclone": rclone_hashsum},
            "rewrite": {"rayferry": rayferry_rewrite, "rclone": rclone_settier},
            "map": {"rayferry": rayferry_map, "raydata": raydata_map},
            "convert": {"rayferry": rayferry_convert, "raydata": raydata_convert},
@@ -259,9 +273,9 @@ def main() -> None:
     baselines.TIMEOUT = args.timeout
     baselines.install(methods)
     pair, made, size = None, 0, 0
-    if args.command == "check":
+    if args.command in ("check", "hash"):
         first = copy(args.src, args.dst, "--include", args.include)
-        pair = (first, copy(first, args.dst))
+        pair = (first, copy(first, args.dst)) if args.command == "check" else (first,)
         made = count(first)
     elif args.command in ("map", "convert", "pack", "compact"):
         sizes = objects(args.src, args.include)
