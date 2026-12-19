@@ -490,7 +490,8 @@ class Nodes:
         self.cancelled: list[Any] = []
         self.asked: list[tuple[Any, ...]] = []
         info = {n: cluster.NodeInfo(n, 8, 1e10, f"ip-{n}") for n in answers}
-        monkeypatch.setattr(cluster, "alive_nodes", lambda: info)
+        monkeypatch.setattr(cluster, "alive_nodes", lambda only="": {
+            n: i for n, i in info.items() if only in ("", n)})
         monkeypatch.setattr(cluster, "start_probe", self.probe)
         for name in ("get", "wait", "kill", "cancel"):
             monkeypatch.setattr(dispatch.ray, name, getattr(self, name))
@@ -551,6 +552,19 @@ def test_a_node_that_joins_and_never_answers_is_given_up(monkeypatch: pytest.Mon
     d._discover()
     assert set(d.nodes) == {"good", "hung"}
     assert all(args[-1] for args in nodes.asked)  # a sync looks for an overlap from each of them
+
+
+def test_a_run_on_one_node_checks_and_uses_no_other(monkeypatch: pytest.MonkeyPatch) -> None:
+    """rayferry stage: each node's copy is of its own disk, which no other node has."""
+    nodes = Nodes(monkeypatch, {"a": OK, "b": OK, "c": OK})
+    assert list(_preflight(None, None, True, only="b")) == ["b"]
+    d, _ = learner()
+    d.src = d.dst = SimpleNamespace(spec=None)
+    d.cfg = cast(Any, SimpleNamespace(dry_run=False, move=False, mirror=False, purge=False,
+                                      check=False))
+    d.joining, d.rejected, d.samples, d.only = {}, {}, (), "b"
+    d._discover()
+    assert list(d.nodes) == ["b"] and len(nodes.asked) == 2  # b's preflight, then b's again
 
 
 def test_everything_stops_however_the_run_ends(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -52,12 +52,13 @@ class NodeInfo:
     ip: str
 
 
-def alive_nodes() -> dict[str, NodeInfo]:
-    """Nodes that can run tasks; nodes without CPUs (such as a dedicated head) are left out."""
+def alive_nodes(only: str = "") -> dict[str, NodeInfo]:
+    """Nodes that can run tasks; nodes without CPUs (such as a dedicated head) are left out.
+    With only, that node alone, if it can: rayferry stage runs a copy on each node by itself."""
     out = {}
     for n in ray.nodes():
         res: dict[str, Any] = n.get("Resources", {})
-        if n.get("Alive") and res.get("CPU", 0) > 0:
+        if n.get("Alive") and res.get("CPU", 0) > 0 and only in ("", n["NodeID"]):
             out[n["NodeID"]] = NodeInfo(n["NodeID"], float(res["CPU"]), float(res.get("memory", 0)),
                                         n.get("NodeManagerAddress", ""))
     return out

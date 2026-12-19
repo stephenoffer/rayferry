@@ -353,8 +353,10 @@ def _gather(i: int, op: Op, out: FileMeta, x: Ctx, job: MapJob) -> OpResult:
     shard, at the size it would be): SKIPPED. out's time is the newest of theirs."""
     if job.overwrite != "always":
         there = x.meter.timed(x.dst, "m", "head", 0, x.dst.head, out.rel)
+        # On a disk an output takes its newest file's time, which can come back a nanosecond
+        # earlier: as for a map's output, older means older by more than a second.
         if there is not None and (job.overwrite == "never" or (
-                there.mtime >= out.mtime and (job.gather != "pack" or there.size == (
+                there.mtime + 1.0 >= out.mtime and (job.gather != "pack" or there.size == (
                     shards.tar_size(op.members))))):
             return OpResult(i, Outcome.SKIPPED)
     with ThreadPoolExecutor(min(READERS, len(op.members))) as pool:

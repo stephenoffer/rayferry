@@ -104,8 +104,8 @@ class Flight:
 
 class Dispatcher:
     # For the preflight of nodes that join: rayferry undelete's source may be all deleted, and
-    # map's --fn must import there.
-    gone, imports = False, ""
+    # map's --fn must import there. only: the one node to use, for rayferry stage.
+    gone, imports, only = False, "", ""
 
     def __init__(self, src: Backend, dst: Backend, route: Route, cfg: ScanConfig, state: State,
                  model: Model, verify: bool, move: bool, max_bps: float | None,
@@ -741,7 +741,7 @@ class Dispatcher:
 
     def _discover(self) -> None:
         """Notice nodes that died or joined; check new ones before giving them work."""
-        alive = cluster.alive_nodes()
+        alive = cluster.alive_nodes(self.only)
         for node in self.nodes.values():
             node.alive &= node.id in alive  # Ray never brings a dead node back under its id
         known = set(self.nodes) | {info.id for info, _, _ in self.joining.values()}

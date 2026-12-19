@@ -4,6 +4,7 @@
 rayferry copy SRC DST [options]     copy what DST lacks or has differently
 rayferry move SRC DST [options]     copy, then delete each source file once its copy is safe
 rayferry sync SRC DST [options]     copy, then delete what DST has and SRC lacks
+rayferry stage SRC DIR [options]    copy everything under SRC to DIR on every node's own disk
 rayferry scan SRC [options]         list SRC and report what a copy would move
 rayferry check SRC DST [options]    compare SRC with DST: what is missing, different or extra
 rayferry hash URI [options]         digest every file under URI into hashes.parquet
@@ -25,6 +26,13 @@ Copy across clouds and check every byte with CRC32C:
 
 ```bash
 rayferry copy s3://data/train gs://backup/train --verify checksum
+```
+
+Put a model's weights on every node's local NVMe before training starts. A rerun copies only
+what a node lacks, such as a node that joined since:
+
+```bash
+rayferry stage s3://models/llama-70b /mnt/local_storage/llama-70b
 ```
 
 Make a bucket match a folder. Look first, and refuse to delete more than 1,000 files:
@@ -174,6 +182,29 @@ the write itself is conditional, so a file that someone else creates during the 
 either. fsspec stores only get a check just before the write, and so do S3-compatible stores with
 `conditional=false`, and files of 256 MiB or more on Google Cloud Storage, which has no conditional
 way to complete an upload.
+
+## Staging onto every node
+
+`rayferry stage SRC DIR` copies everything under SRC to the directory DIR on every node of the
+cluster that has CPUs, each node onto its own disk. Each node runs a copy of its own, as
+`rayferry copy` would on a cluster of that node alone: it reads all of SRC itself, lists its
+own DIR so that a rerun copies only what that node lacks, and sizes its work to its own network
+and disk. They all run at once.
+
+So each byte is read from SRC once for each node. Within a region, S3 and Google Cloud Storage
+charge nothing for that, but across regions or clouds each read is billed as data out.
+
+DIR must be a local path. A directory that the nodes share, such as an NFS mount, is refused
+before anything is copied, since it would be written once for each node: copy to it once with
+`rayferry copy`. Rayferry finds out by writing a file named `.rayferry-stage-*` there on each
+node, looking for the others' files, then removing its own.
+
+It takes `--overwrite`, `--verify`, `--dry-run` and the filters, as `copy` does.
+`--max-cpus` and `--max-connections` are each node's. With `--state-dir`, each node keeps its
+state in a folder of it named for the node's IP address; without it, in `~/.rayferry` on the
+node. The summary has each node's run summary under `nodes`, by IP address, and their totals.
+The run is complete if every node's is. It stages to the nodes there when it starts: run it
+again for nodes that join later.
 
 ## What `sync` deletes
 
@@ -339,7 +370,8 @@ files of one sample, those whose paths match up to the first dot of the name (`a
 `a/x.json`, `a/x.seg.png`), always go in the same shard, which can take a shard past
 `--target-size`. `DST/index.parquet` has a row for each file: `rel`, `shard`, and the
 `offset` and `size` of its bytes there, so any file can be read with a ranged read. A rerun
-writes only the shards that are missing, older than one of their files, or of another size. A
+writes only the shards that are missing, older than one of their files by more than a second, or
+of another size. A
 file added in the middle changes the shards after it.
 
 `rayferry unpack SRC DST` writes every file in every archive under SRC: tar, compressed with any
@@ -361,7 +393,7 @@ in the same folder of DST, named `part-00000` and on with their extensions:
 
 Other files are left out: copy them with `rayferry copy`. `--max-size 64M` picks out the
 small files, the ones worth joining. A rerun writes only outputs that are missing or older than
-one of their files. A file added with a time older than its group's output, as `cp -p` and
+one of their files by more than a second. A file added with a time older than its group's output, as `cp -p` and
 `rsync -t` keep, is not noticed: run with `--overwrite always` after such a copy.
 
 With `--replace`, each file is deleted once its output is written, and outputs are named for

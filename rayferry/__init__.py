@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
@@ -15,7 +16,7 @@ from typing import Any
 
 __version__ = "0.1.0"
 __all__ = ["TransferError", "TryAgain", "check", "compact", "convert", "delete", "hashes", "map",
-           "pack", "restore", "rewrite", "transfer", "undelete", "unpack"]
+           "pack", "restore", "rewrite", "stage", "transfer", "undelete", "unpack"]
 
 from rayferry.meta import TryAgain
 
@@ -664,6 +665,135 @@ def _grouped(target_size: int, name: str, overwrite: str) -> None:
         raise ValueError(f"overwrite must be if-different, never or always, not {overwrite!r}")
 
 
+def stage(
+    src: str,
+    dst: str,
+    *,
+    overwrite: str = "if-different",
+    verify: str = "size",
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    symlinks: str = "follow",
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+) -> dict[str, Any]:
+    """Copy everything under src that the filters select to the directory dst on every node of
+    the cluster, each onto its own disk, and return a summary: each node's run summary under
+    "nodes", by its IP address, and their totals. Each node reads all of it from src, in a copy
+    of its own that uses that node alone: it lists its own disk, so a rerun copies only what a
+    node lacks, and adapts to that node's network and disk. max_cpus and max_connections are a
+    node's. A directory the nodes share, such as NFS, is refused: copy to it once, with
+    transfer(). With state_dir, each node keeps its state in a folder of it named for its IP
+    address; else in ~/.rayferry on the node.
+    """
+    import ray
+
+    from rayferry import cluster
+    from rayferry.meta import Spec
+    from rayferry.roots import local_root
+
+    root = local_root(Spec(_normalize(dst)))
+    if root is None:
+        raise ValueError(f"stage copies onto each node's own disk: {dst} is not a local directory")
+    _check(False, False, {"overwrite": overwrite, "verify": verify, "symlinks": symlinks},
+           {"max_cpus": max_cpus, "max_connections": max_connections, "min_size": min_size,
+            "max_size": max_size, "min_age": min_age, "max_age": max_age, "max_delete": None})
+    begun = time.monotonic()
+    mode = cluster.connect()
+    nodes = cluster.alive_nodes()
+    names = {i: n.ip for i, n in nodes.items()}
+    if len(set(names.values())) < len(names):  # nodes of one machine, as in a test
+        names = {i: f"{n.ip} {i[:8]}" for i, n in nodes.items()}
+    if not dry_run:
+        _not_shared(nodes, names, root)
+    options = {"overwrite": overwrite, "verify": verify, "include": include, "exclude": exclude,
+               "min_size": min_size, "max_size": max_size, "min_age": min_age,
+               "max_age": max_age, "files_from": None if files_from is None else list(files_from),
+               "symlinks": symlinks, "dry_run": dry_run, "src_options": src_options,
+               "max_cpus": max_cpus, "max_connections": max_connections}
+    refs = {i: _on(i, _stage_on, src, dst, i, options,
+                   state_dir and f"{state_dir.rstrip('/')}/{names[i].replace(' ', '-')}")
+            for i in nodes}
+    runs: dict[str, dict[str, Any]] = {}
+    for i, ref in refs.items():
+        try:
+            runs[names[i]] = ray.get(ref)
+        except Exception as exc:  # the node died, or its run could not start
+            runs[names[i]] = {"status": "failed", "error": str(exc).strip().splitlines()[-1]}
+    total = {k: sum(r.get(k, 0) for r in runs.values())
+             for k in ("files", "bytes", "same", "failed", "files_planned", "bytes_planned")}
+    done = runs and all(r["status"] == "complete" for r in runs.values())
+    return {"status": "complete" if done else "partial", "seconds": round(
+        time.monotonic() - begun, 2), "ray": mode, "dry_run": dry_run, **total, "nodes": runs}
+
+
+def _on(node_id: str, fn: Callable[..., Any], *args: Any) -> Any:
+    """fn on that node, holding none of its CPUs: a node's copy leaves them to its units."""
+    import ray
+    from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+    return ray.remote(num_cpus=0, max_retries=0)(fn).options(
+        scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False)).remote(*args)
+
+
+def _not_shared(nodes: dict[str, Any], names: dict[str, str], root: str) -> None:
+    """Raise unless each node has a directory of its own at root: each writes a file there, then
+    looks for the others'."""
+    import ray
+
+    token = os.urandom(6).hex()
+    marks = {i: f".rayferry-stage-{token}-{n}" for n, i in enumerate(nodes)}
+    try:
+        made = dict(zip(nodes, ray.get([_on(i, _mark, root, marks[i]) for i in nodes]),
+                        strict=True))
+        if cannot := [f"{names[i]}: {why}" for i, why in made.items() if why]:
+            raise ValueError(f"cannot write to {root} on every node: {'; '.join(cannot)}")
+        seen = ray.get([_on(i, _seen, root, sorted(marks.values())) for i in nodes])
+    finally:
+        ray.get([_on(i, _mark, root, marks[i], False) for i in nodes])
+    shared = sorted(names[i] for i, s in zip(nodes, seen, strict=True) if len(s) > 1)
+    if shared:
+        raise ValueError(f"{root} is one directory that nodes share ({', '.join(shared)} each "
+                         "see another's files there): copy to it once with rayferry copy")
+
+
+def _mark(root: str, name: str, make: bool = True) -> str:
+    """Make, or remove, a file of this name in root: what went wrong, or ""."""
+    path = os.path.join(root, name)
+    try:
+        if make:
+            os.makedirs(root, exist_ok=True)
+            with open(path, "x"):
+                pass
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
+    except OSError as exc:
+        return str(exc)
+    return ""
+
+
+def _seen(root: str, names: list[str]) -> list[str]:
+    return [n for n in names if os.path.exists(os.path.join(root, n))]
+
+
+def _stage_on(src: str, dst: str, node_id: str, options: dict[str, Any],
+              state_dir: str | None) -> dict[str, Any]:
+    """One node's copy onto its own disk, by that node alone."""
+    try:
+        return _run(src, dst, only=node_id, state_dir=state_dir, **options)
+    except TransferError as exc:
+        return {**(exc.summary or {}), "status": "stopped", "error": str(exc)}
+
+
 def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
          algos: tuple[str, ...] = (), restore_as: tuple[int, str] = (0, ""), move: bool = False,
          overwrite: str = "if-different",
@@ -677,7 +807,8 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
          max_age: float | None = None, files_from: Iterable[str] | None = None,
          max_cpus: float | None = None, mirror: bool = False, max_delete: int | None = None,
          max_connections: int | None = None, manifest: bool = False,
-         map_job: Any = None, formats: tuple[str, ...] | None = None) -> dict[str, Any]:
+         map_job: Any = None, formats: tuple[str, ...] | None = None,
+         only: str = "") -> dict[str, Any]:
     """transfer(), or another command: delete() lists src against an empty dst, then deletes
     it; check() and hash() write nothing but the run's state, which check keeps apart from
     copies'. hash() lists against an empty dst too."""
@@ -800,7 +931,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         imports = map_job.fn if mapping and isinstance(map_job.fn, str) and (
             not map_job.remote) else ""
         found = _preflight(src_spec, dst_spec, not (dry_run or purge or undoing or reads),
-                           samples, move or mirror, gone=undoing, imports=imports)
+                           samples, move or mirror, gone=undoing, imports=imports, only=only)
         if dst_posix:
             cfg = replace(cfg, case_insensitive=any(
                 pf.case_insensitive for _, _, pf in found.values()))
@@ -811,7 +942,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
                           max_gbps * 1.25e8 if max_gbps else None, progress, max_cpus,
                           max_connections, samples, manifest)
         disp.phases["start"] = disp.started - begun
-        disp.gone, disp.imports = undoing, imports  # for nodes that join later
+        disp.gone, disp.imports, disp.only = undoing, imports, only  # for nodes that join later
         if early:
             disp.listing.adopt(zip(work, early, strict=True))
         try:
@@ -930,13 +1061,14 @@ def _samples(source: Any, cfg: Any) -> tuple[Any, ...]:
 
 
 def _preflight(src: Any, dst: Any, write: bool, samples: tuple[Any, ...] = (),
-               deletes: bool = False, gone: bool = False, imports: str = "") -> dict[str, Any]:
+               deletes: bool = False, gone: bool = False, imports: str = "",
+               only: str = "") -> dict[str, Any]:
     """Check every node in parallel; nodes that do not answer in time are left out."""
     import ray
 
     from rayferry import cluster
 
-    nodes = cluster.alive_nodes()
+    nodes = cluster.alive_nodes(only)
     probes = {i: cluster.start_probe(i) for i in nodes}
     refs = {i: p.preflight.remote(src, dst, write, samples, deletes, gone, imports)
             for i, p in probes.items()}

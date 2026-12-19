@@ -234,6 +234,8 @@ def test_a_shard_is_written_unless_one_as_new_and_as_big_is_there() -> None:
     assert run(PACK, [op], src, dst)[0].outcome is Outcome.SKIPPED and src.reads == 40
     dst.data[g.rel] = dst.data[g.rel][:-1]  # cut short
     assert run(PACK, [op], src, dst)[0].outcome is Outcome.DONE and src.reads == 80
+    dst.times[g.rel] = 1000.0 - 1e-7  # its newest file's time, as a disk gave it back
+    assert run(PACK, [op], src, dst)[0].outcome is Outcome.SKIPPED
     dst.times[g.rel] = 500.0  # older than one of its files
     assert run(PACK, [op], src, dst)[0].outcome is Outcome.DONE
     dst.times[g.rel] = 2000.0

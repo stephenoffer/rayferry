@@ -233,8 +233,8 @@ class World:
     def held(self) -> float:
         return sum(r.unit.num_cpus for r in self.units)
 
-    def alive(self) -> dict[str, cluster.NodeInfo]:
-        return {n: info(n, m) for n, m in self.machines.items()}
+    def alive(self, only: str = "") -> dict[str, cluster.NodeInfo]:
+        return {n: info(n, m) for n, m in self.machines.items() if only in ("", n)}
 
     # -- time --------------------------------------------------------------------------------
 

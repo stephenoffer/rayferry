@@ -25,6 +25,7 @@ from rayferry import (
     pack,
     restore,
     rewrite,
+    stage,
     transfer,
     undelete,
     unpack,
@@ -194,6 +195,18 @@ def _parser() -> argparse.ArgumentParser:
     un.add_argument("--dst-opt", type=pair, action="append", default=[], metavar="KEY=VALUE",
                     help="an option for the destination store")
     un.add_argument("--dry-run", action="store_true", help="list and count, write nothing")
+    st = sub.add_parser("stage", help="copy everything under SRC to the directory DST on every "
+                        "node, each onto its own disk")
+    st.add_argument("src")
+    st.add_argument("dst")
+    st.add_argument("--overwrite", choices=("never", "if-different", "always"),
+                    default="if-different")
+    st.add_argument("--verify", choices=("size", "checksum"), default="size")
+    st.add_argument("--dry-run", action="store_true", help="list and count, copy nothing")
+    st.add_argument("--state-dir", help="where each node's state goes, in a folder named for it")
+    st.add_argument("--max-cpus", type=float, help="most Ray CPUs to hold on each node")
+    st.add_argument("--max-connections", type=int, metavar="N",
+                    help="most connections to copy with from each node")
     d = sub.add_parser("delete", help="delete everything under URI that the filters select")
     d.add_argument("uri")
     d.add_argument("--max-delete", type=int, metavar="N",
@@ -352,6 +365,12 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
                              dst_options=dict(args.dst_opt), state_dir=args.state_dir,
                              max_cpus=args.max_cpus, max_connections=args.max_connections,
                              **common)
+        elif args.command == "stage":  # each node's copy reports to that node
+            summary = stage(args.src, args.dst, overwrite=args.overwrite, verify=args.verify,
+                            symlinks=args.symlinks, dry_run=args.dry_run,
+                            state_dir=args.state_dir, max_cpus=args.max_cpus,
+                            max_connections=args.max_connections,
+                            **{k: v for k, v in common.items() if k != "progress"})
         elif args.command == "delete":
             summary = delete(args.uri, max_delete=args.max_delete, dry_run=args.dry_run,
                              state_dir=args.state_dir, max_cpus=args.max_cpus,
@@ -386,6 +405,22 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
     return 0 if summary["status"] == "complete" else 1
 
 
+def _staged(s: dict[str, Any]) -> str:
+    n = len(s["nodes"])
+    nodes = f"{n} node{'' if n == 1 else 's'}"
+    if s.get("dry_run"):
+        return (f"rayferry: would copy {s['files_planned']:,} files ({s['bytes_planned'] / GB:,.1f}"
+                f" GB) in all onto {nodes}")
+    line = (f"rayferry: copied {s['files']:,} files ({s['bytes'] / GB:,.1f} GB) in all onto "
+            f"{nodes} in {s['seconds']:,.0f} s")
+    if s.get("same"):
+        line += f"; {s['same']:,} were there already"
+    behind = [f"{ip}: {r['status']}" + (f" ({r['error']})" if r.get("error") else (
+        f", {r.get('failed', 0):,} failed: see {r.get('state_dir')}/failures.parquet"))
+        for ip, r in s["nodes"].items() if r["status"] != "complete"]
+    return line + ("; not complete on " + "; ".join(behind) if behind else "")
+
+
 def describe(s: dict[str, Any], command: str = "copy") -> str:
     """The summary in one line, for people; the JSON on stdout is for programs."""
     if command == "delete":
@@ -394,6 +429,8 @@ def describe(s: dict[str, Any], command: str = "copy") -> str:
         return _checked(s)
     if command == "restore":
         return _restoring(s)
+    if command == "stage":
+        return _staged(s)
     if command == "undelete":
         line = (f"rayferry: would bring back {s['undeleted']:,} files" if s.get("dry_run") else
                 f"rayferry: brought back {s['undeleted']:,} files in {s['seconds']:,.0f} s")

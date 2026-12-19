@@ -28,6 +28,9 @@ the files done as `mapped`. A function raises `rayferry.TryAgain` to have a file
 `convert(src, dst, to=..., compression="", level=None, row_group_size=None, max_side=None,
 split_size=256 MiB, **options)` does what `rayferry convert` does, and takes the same options as
 `map` with a destination.
+`stage(src, dst, overwrite="if-different", verify="size", **options)` copies src to the
+directory dst on every node's own disk, as `rayferry stage` does, and returns each node's run
+summary under `nodes`, by IP address, with their totals.
 `pack(src, dst, target_size=1 GiB, name="shard", overwrite="if-different", **options)`,
 `compact(src, dst, target_size=1 GiB, name="part", compression="", level=None, replace=False,
 overwrite="if-different", **options)` and `unpack(src, dst, **options)` do what `rayferry

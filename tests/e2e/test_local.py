@@ -492,6 +492,19 @@ def test_convert_recompresses_byte_for_byte(tmp_path: Path) -> None:
         assert pa.CompressedInputStream(pa.BufferReader(packed), "zstd").read() == raw
 
 
+def test_stage_copies_onto_the_node_and_a_rerun_copies_nothing(source: Path,
+                                                                tmp_path: Path) -> None:
+    """Each node's copy runs in a Ray task of its own, on that node alone: here, one."""
+    staged, state = tmp_path / "staged", str(tmp_path / "state")
+    s = rayferry.stage(str(source), str(staged), state_dir=state)
+    [(_, run)] = s["nodes"].items()
+    assert (s["status"], run["status"]) == ("complete", "complete")
+    assert s["files"] == run["files"] > 1500 and s["bytes"] == run["bytes"]
+    assert digest(staged) == digest(source)  # and no marker of the check for a shared folder
+    again = rayferry.stage(str(source), str(staged), state_dir=state)
+    assert (again["status"], again["files"], again["same"]) == ("complete", 0, s["files"])
+
+
 def test_pack_then_unpack_gives_back_every_file(tmp_path: Path) -> None:
     """Shards of about 1 MiB, each sample's files in one, and index.parquet right about where
     every file is; a rerun writes none; and unpacked, they are the files again."""
