@@ -46,7 +46,8 @@ def raydata_pack(src: str, out: str, pattern: str) -> None:
 
     ds = ray.data.read_binary_files([f"{src.rstrip('/')}/{rel}" for rel in found],
                                     include_paths=True)
-    ds.map(sample).write_webdataset(out, min_rows_per_file=rows)
+    # encoder=None: the bytes are already JPEG; the default would decode and encode them again.
+    ds.map(sample).write_webdataset(out, min_rows_per_file=rows, encoder=None)
 
 
 def raydata_compact(src: str, out: str, pattern: str) -> None:

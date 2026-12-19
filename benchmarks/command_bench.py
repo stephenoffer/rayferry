@@ -157,7 +157,10 @@ def bytes_in(uri: str) -> int:
 def rows_in(uri: str) -> int:
     """The rows of every Parquet file under uri, from their footers."""
     fs, root = pafs.FileSystem.from_uri(uri)
-    return pads.dataset(root, filesystem=fs, format="parquet").count_rows()
+    try:
+        return pads.dataset(root, filesystem=fs, format="parquet").count_rows()
+    except FileNotFoundError:  # a run that failed before writing any
+        return 0
 
 
 METHODS = {"delete": {"rayferry": rayferry, "s5cmd": s5cmd, "rclone": rclone},

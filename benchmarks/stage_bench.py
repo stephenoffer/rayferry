@@ -22,10 +22,12 @@ import time
 import uuid
 from typing import Any
 
+import baselines
 import pyarrow.fs as pafs
 import ray
 from baselines import _on, _s5cmd_commands
 from map_bench import objects
+from ray import cloudpickle
 
 from rayferry.cluster import alive_nodes
 
@@ -79,6 +81,7 @@ def main() -> None:
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
     ray.init(address="auto", logging_level=logging.ERROR, log_to_driver=False)
+    cloudpickle.register_pickle_by_value(baselines)  # workers cannot import this folder
     found = objects(args.src, args.include)
     want = (len(found), sum(found.values()))
     nodes = len(alive_nodes())

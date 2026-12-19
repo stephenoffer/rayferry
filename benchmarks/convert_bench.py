@@ -46,7 +46,9 @@ def raydata_webp(src: str, out: str, pattern: str) -> int:
     region = os.environ.get("AWS_REGION", "us-west-2")
 
     def write(batch: dict[str, Any]) -> dict[str, Any]:
-        fs = pafs.S3FileSystem(region=region)
+        # Retried with backoff, as rayferry retries a throttle: S3 slows down 100,000 new keys.
+        fs = pafs.S3FileSystem(region=region, retry_strategy=pafs.AwsStandardS3RetryStrategy(
+            max_attempts=10))
         for path, data in zip(batch["path"], batch["bytes"], strict=True):
             rel = path.removeprefix(root)
             with fs.open_output_stream(f"{target}/{out_name(rel, '.webp', 'ext')}") as f:

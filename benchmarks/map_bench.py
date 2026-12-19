@@ -17,11 +17,13 @@ import argparse
 import fnmatch
 import gzip
 import os
+import re
 from typing import Any
 
 import boto3
 import pyarrow.fs as pafs
 import ray
+from baselines import stored_bytes
 
 import rayferry
 
@@ -35,7 +37,7 @@ def objects(src: str, pattern: str) -> dict[str, int]:
     size."""
     bucket, _, prefix = src.removeprefix("s3://").partition("/")
     prefix = prefix.rstrip("/") + "/"
-    fixed = pattern.split("*", 1)[0]  # the start of every match: list only that
+    fixed = re.split(r"[*?\[]", pattern, maxsplit=1)[0]  # the start of every match: list that
     pages = boto3.client("s3").get_paginator("list_objects_v2").paginate(
         Bucket=bucket, Prefix=prefix + fixed)
     found = (o for page in pages for o in page.get("Contents", []))
@@ -54,14 +56,19 @@ def raydata(src: str, out: str, pattern: str) -> int:
     region = os.environ.get("AWS_REGION", "us-west-2")
 
     def write(batch: dict[str, Any]) -> dict[str, Any]:
-        fs = pafs.S3FileSystem(region=region)
+        # Retried with backoff, as rayferry retries a throttle; and written as given, not
+        # gzipped again for its name.
+        fs = pafs.S3FileSystem(region=region, retry_strategy=pafs.AwsStandardS3RetryStrategy(
+            max_attempts=10))
         for path, data in zip(batch["path"], batch["bytes"], strict=True):
-            with fs.open_output_stream(f"{target}/{path.removeprefix(root)}.gz") as f:
+            with fs.open_output_stream(f"{target}/{path.removeprefix(root)}.gz",
+                                       compression=None) as f:
                 f.write(gzip_it(data, None))
         return {"n": [len(batch["path"])]}
 
-    ds = ray.data.read_binary_files([f"{src.rstrip('/')}/{rel}" for rel in rels],
-                                    include_paths=True)
+    # The bytes as stored: read_binary_files would gunzip the files named .gz.
+    ds = ray.data.read_datasource(stored_bytes(
+        [f"{src.rstrip('/')}/{rel}" for rel in rels], include_paths=True))
     return sum(int(n) for n in ds.map_batches(write, batch_size=16).to_pandas()["n"])
 
 
