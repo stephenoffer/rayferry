@@ -176,6 +176,14 @@ class GivenUp(Exception):
     still brings must not be written."""
 
 
+@dataclass(eq=False)
+class Watch:
+    """A read under way, by an op's thread. Its own object, not its thread: a piped read can
+    outlast its op's attempt, and must not end the watch on the next attempt's read."""
+
+    deadline: float
+
+
 def _crc(data: bytes, verify: bool) -> int | None:
     return google_crc32c.value(data) if verify else None
 
@@ -187,7 +195,25 @@ class Ctx:
     dst: Backend
     meter: Meter
     pace: Pace
-    due: dict[int, float] = field(default_factory=dict)  # by thread, when its read is too late
+    due: dict[int, Watch] = field(default_factory=dict)  # by op thread, its read under way
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+def _watch(x: Ctx, size: int) -> tuple[int, Watch]:
+    """Start the clock on a read by this thread's op: _results gives the op up past it."""
+    me, w = threading.get_ident(), Watch(time.monotonic() + PATIENCE + size / CRAWL)
+    x.due[me] = w
+    return me, w
+
+
+def _take(x: Ctx, me: int, w: Watch) -> bool:
+    """End the watch on a read, if it is still on: the read when it ends, or _results when it
+    gives up on it. Only the first of the two gets it."""
+    with x.lock:
+        if x.due.get(me) is not w:
+            return False
+        del x.due[me]
+        return True
 
 
 def _read(x: Ctx, f: FileMeta, start: int = 0, end: int | None = None,
@@ -196,13 +222,12 @@ def _read(x: Ctx, f: FileMeta, start: int = 0, end: int | None = None,
     store = at or x.src
     size = (f.size if end is None else end) - start
     x.pace.pay(size)
-    me = threading.get_ident()
-    x.due[me] = time.monotonic() + PATIENCE + size / CRAWL
+    me, w = _watch(x, size)
     try:
         data, attrs = x.meter.timed(store, "r", f.type_key, size, store.read, f.rel, start, end,
                                     f.version if store is x.src else None)
     finally:
-        if x.due.pop(me, None) is None:  # taken by _results: only one of the two can get it
+        if not _take(x, me, w):  # taken by _results
             raise GivenUp
     if len(data) != size and (end is not None or f.version):  # without one, size is a guess
         raise PhaseError("r", store.endpoint, Classified(Kind.PRECONDITION),
@@ -238,8 +263,7 @@ def _piped(x: Ctx, f: FileMeta, start: int, end: int | None,
     the CRC32C of the bytes, if the unit keeps them."""
     size = (f.size if end is None else end) - start
     x.pace.pay(size)
-    me = threading.get_ident()  # the op's thread, which _results watches
-    x.due[me] = time.monotonic() + PATIENCE + size / CRAWL
+    me, w = _watch(x, size)  # on the op's thread, which _results watches
     pipe, heard = Pipe(size, x.unit.verify), Future[dict[str, str]]()
 
     def read() -> None:
@@ -265,7 +289,7 @@ def _piped(x: Ctx, f: FileMeta, start: int, end: int | None,
             try:
                 x.meter.timed(x.src, "r", f.type_key, size, read)
             finally:
-                if x.due.pop(me, None) is None:  # taken by _results: only one of the two can
+                if not _take(x, me, w):  # taken by _results, or the op has moved on
                     raise GivenUp
             if end is None:
                 _compare(f, pipe.crc, x)
@@ -537,7 +561,8 @@ def _results(ops: Sequence[Op], x: Ctx, run: Callable[[int, Op], OpResult]) -> l
                 results[futures.pop(future)] = future.result()
             for future, i in list(futures.items()):
                 me = threads.get(i, 0)
-                if x.due.get(me, math.inf) < time.monotonic() and x.due.pop(me, None) is not None:
+                w = x.due.get(me)
+                if w is not None and w.deadline < time.monotonic() and _take(x, me, w):
                     del futures[future]
                     behind.append(future)
                     results[i] = OpResult(i, Outcome.RETRY, "gave up on a read that had taken "

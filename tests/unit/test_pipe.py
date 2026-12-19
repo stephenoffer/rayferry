@@ -8,6 +8,7 @@ import io
 import math
 import os
 import threading
+import time
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,10 +20,10 @@ import pytest
 from rayferry import worker
 from rayferry.backends.base import PIECE, ChecksumMismatch, SourceChanged
 from rayferry.backends.posixfs import Posix
-from rayferry.meta import Classified, FileMeta, Kind, Op, OpKind, Spec
+from rayferry.meta import Classified, FileMeta, Kind, Op, OpKind, Outcome, Spec
 from rayferry.pack import PIPED_FROM
 from rayferry.pipe import DEPTH, Abandoned, Pipe, WrongLength
-from rayferry.worker import Ctx, Meter, Pace, PhaseError
+from rayferry.worker import Ctx, Meter, Pace, PhaseError, TokenBucket
 
 DATA = bytes(range(256)) * (PIPED_FROM // 256) + b"and a tail"  # just big enough to be piped
 
@@ -221,6 +222,38 @@ def test_a_read_given_up_on_writes_nothing() -> None:
     with pytest.raises(worker.GivenUp):
         worker._file(0, Op(OpKind.FILE, F), F, x[0])
     assert store.landed == []
+
+
+def test_a_read_left_by_a_failed_write_does_not_end_the_next_attempts_read() -> None:
+    """A write that fails is tried again on its op's thread while its read may still run. That
+    read, ending late, took the next attempt's due time, as _results takes a read's that
+    crawls: the next attempt then wrote nothing, and its file failed as an internal error."""
+    tries: list[int] = []
+    second = threading.Event()
+
+    def pieces() -> Iterator[bytes]:
+        tries.append(len(tries))
+        if len(tries) == 1:
+            yield DATA[:10]
+            second.wait(5)  # the first read ends once the second is under way
+            return
+        second.set()
+        while sum(t.name == "rayferry-read" for t in threading.enumerate()) > 1:
+            time.sleep(0.01)  # and before the second ends
+        yield DATA
+
+    store = Store(pieces)
+
+    def write_from(rel: str, body: Any, *_: Any) -> None:
+        if len(tries) == 1:
+            body.read(10)
+            raise ConnectionError("reset by the destination")
+        store.landed.append(store._take(body))
+
+    store.write_from = write_from
+    r = worker._run_op(0, Op(OpKind.FILE, F), piping(store), TokenBucket(100.0, 1),
+                       threading.Event())
+    assert (r.outcome, r.detail, store.landed) == (Outcome.DONE, "", [DATA])
 
 
 def test_a_write_that_fails_frees_its_read_and_is_the_writes_fault() -> None:
