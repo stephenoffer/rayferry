@@ -65,6 +65,20 @@ rayferry copy s3://anonymous@ray-example-data/imagenet /mnt/nvme/imagenet
 [Stores and their options](stores.md) lists every setting, and how to pass keys by environment
 variable.
 
+## Other jobs
+
+The same command line runs other bulk jobs over a store's files, on every node of the cluster:
+
+```bash
+rayferry check s3://my-bucket/data /mnt/nvme/data       # what is missing or different
+rayferry convert s3://my-bucket/logs s3://my-bucket/logs-parquet --to parquet
+rayferry stage s3://my-bucket/model /mnt/local_storage/model   # onto every node's own disk
+```
+
+[The command line](cli.md) has them all: deleting, hashing, changing storage classes, bringing back
+archived or deleted objects, running your own function or AWS Lambda function on every file, packing
+files into WebDataset shards and joining small files into bigger ones.
+
 ## Use more machines
 
 Run the same command on a node of a Ray cluster and it uses all of them. See

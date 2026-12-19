@@ -132,6 +132,26 @@ Files sent whole get no second try with `--overwrite never`, and nothing does in
 filesystem, which renames. A second try needs a node with a CPU free, and waits while the store is
 at its estimated limit of requests.
 
+## The same loop for other jobs
+
+A copy is one bulk job of many. Each other command runs through the same loop: list, cost each file
+from what the listing says of it, fill units that fit what each node and store can take, and learn
+from what they report. What changes is the work a file gets, and so what it costs.
+
+| Command | What each file gets | What it is costed as |
+|---|---|---|
+| `delete` | A key in a batch delete: a thousand a request on S3 | One request a key, in the store's class of writes. S3 takes about 3,500 a second |
+| `check --checksum`, `hash` | A read, digested as the bytes arrive: of both sides, to check | The reads, and the CPU each digest takes per byte, learned while running |
+| `rewrite` | A copy onto itself that the store makes, only of the version listed | A copy inside the store |
+| `restore`, `undelete` | A request to make it readable, or to bring it back | One request each |
+| `map`, `convert` | A read, your function or a converter, and a write | The function as a resource of its own: its time, CPU and memory per byte, and the bytes it returns per byte it is given, learned while running |
+| `map --lambda` | An invocation of your Lambda function | A request to Lambda, whose limit is learned from its throttles |
+| `pack`, `compact` | A place in a group of files that becomes one output | The group's reads, 16 at a time, and one write |
+| `stage` | A copy onto every node's own disk | A copy for each node, run on that node alone |
+
+So a conversion that needs every CPU gets them, a delete runs at the rate the store takes keys, and
+a function that holds a lot of memory for each byte it is given gets fewer files at once.
+
 ## Where to look in the code
 
 | Module | Job |
@@ -143,5 +163,7 @@ at its estimated limit of requests.
 | `dispatch.py` | The loop that ties these together |
 | `worker.py` | The Ray task that moves bytes |
 | `sync.py` | What a `sync` may delete |
+| `maps.py`, `formats.py` | `map`'s functions and Lambda, and `convert`'s formats |
+| `shards.py` | `pack`, `compact` and `unpack` |
 | `roots.py` | Which place a URI means, and whether a node sees it |
 | `backends/` | One module per kind of store |
