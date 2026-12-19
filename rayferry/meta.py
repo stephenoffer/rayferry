@@ -51,7 +51,7 @@ class OpKind(StrEnum):
     START = "start"  # open a multipart upload
     FINALIZE = "finalize"  # complete a multipart upload
     ABORT = "abort"  # abandon a multipart upload
-    DELETE = "delete"  # batched source deletes after a verified move
+    DELETE = "delete"  # a batch of deletes: a move's copied sources, sync's extras, rayferry delete
     CHECK = "check"  # read a byte range at both ends, and compare their CRC32Cs: rayferry check
     HASH = "hash"  # read a byte range and digest it: rayferry hash
     RESTORE = "restore"  # ask for an archived object to be made readable: rayferry restore

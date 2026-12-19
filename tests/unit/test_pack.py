@@ -193,8 +193,9 @@ def test_each_key_of_a_delete_is_a_request_that_changes_its_store() -> None:
 
 def test_a_unit_of_deletes_asks_its_store_for_a_quarter_of_what_it_takes() -> None:
     """16 deletes of 1,000 keys on 16 threads asked S3 for 29,000 a second, where it takes
-    3,500, and one alone left the estimate half used; four units now fill it. Starts, which
-    uploads wait for, go in units of their own."""
+    3,500, and one alone left the estimate half used; four units now fill it. A batch is split
+    only where one alone would ask for more than that: at S3's 1.5 s a request, a thousand keys
+    ask for 660 a second. Starts, which uploads wait for, go in units of their own."""
     route, model, q = Route("s3://a", "s3://b", True, True, False, False, False, S3), Model(), \
         Queues()
     spent = tuple(FileMeta(f"f{i}", 1, version="v") for i in range(1000))
@@ -204,12 +205,15 @@ def test_a_unit_of_deletes_asks_its_store_for_a_quarter_of_what_it_takes() -> No
     assert cand.ops == [start]
     take_meta(q, cand)
     cand = meta_candidate(q, route, model, caps={"s3://a|w|ops": 3500.0})
+    assert cand.threads == 1 and [len(op.spent) for op in cand.ops] == [1000]
+    assert 1.0 < cand.seconds < 2.0 and cand.demand["s3://a|w|ops"] <= 3500 / 4
+    cand = meta_candidate(q, route, model, caps={"s3://a|w|ops": 1000.0})  # an estimate cut
     keys = [len(op.spent) for op in cand.ops]
-    assert cand.threads == 1 and len(set(keys)) == 1 and keys[0] < 100  # batches split
-    assert 0.5 < cand.seconds < 1.5 and cand.demand["s3://a|w|ops"] <= 3500 / 4
+    assert cand.threads == 1 and len(keys) == 1 and keys[0] < 1000  # its batch split
+    assert cand.demand["s3://a|w|ops"] <= 1000 / 4
     assert sum(len(op.spent) for op in q.meta) == 20_000  # nothing lost in the split
     q.meta.clear()
     q.meta.extend([Op(OpKind.DELETE, spent=spent)] * 20)
     cand = meta_candidate(q, route, model, caps={"s3://a|w|ops": 35_000.0})
-    assert cand.threads == 4 and len(cand.ops) == 8  # 8,000 keys of the 8,750 a second room
-    assert 0.5 < cand.seconds < 1.5 and cand.demand["s3://a|w|ops"] <= 35_000 / 4
+    assert cand.threads == 8 and len(cand.ops) == 8  # 8,000 keys of the 8,750 a second room
+    assert 1.0 < cand.seconds < 2.0 and cand.demand["s3://a|w|ops"] <= 35_000 / 4

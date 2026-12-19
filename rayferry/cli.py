@@ -1,4 +1,4 @@
-"""rayferry copy|move|sync|scan: the command line."""
+"""The command line: rayferry copy, move, sync, stage, scan and each other bulk command."""
 
 from __future__ import annotations
 

@@ -100,7 +100,8 @@ def test_undeletes_are_sized_by_their_own_model_and_go_alone() -> None:
     q.meta.extend([Op(OpKind.UNDELETE, spent=tuple(FileMeta(f"u{i}", 1) for i in range(1000))),
                    Op(OpKind.DELETE, spent=(FileMeta("d", 1),))])
     model = Model()
-    cand = deletes_candidate(q, ROUTE, model, 16, {"s3://a|w|ops": 3500.0})
+    # A store estimate cut to 1,000 keys a second: a quarter of it is less than one batch asks.
+    cand = deletes_candidate(q, ROUTE, model, 16, {"s3://a|w|ops": 1000.0})
     assert {op.kind for op in cand.ops} == {OpKind.UNDELETE}
     assert sum(len(op.spent) for op in cand.ops) < 1000  # a batch split to what the share takes
     assert cand.demand["s3://a|w|ops"] > 0

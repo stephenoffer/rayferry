@@ -1,4 +1,6 @@
-"""rayferry: copy or move files between storage systems on Ray, adapting to the hardware."""
+"""rayferry: bulk jobs over files in any store, on every node of a Ray cluster, adapting to the
+hardware: copy, move, sync and stage, and check, hash, delete, rewrite, restore, map, convert,
+pack and compact."""
 
 from __future__ import annotations
 

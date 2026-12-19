@@ -67,7 +67,10 @@ class Store:
     write_latency: float = 0.040
     copy_latency: float = 0.100
     meta_latency: float = 0.030
-    delete_key: float = 0.0005  # seconds more a delete takes for each key
+    # S3's DeleteObjects with each key's ETag, as rayferry deletes, on 19 December: 1.55 s for
+    # 250 keys and for 1,000.
+    delete_latency: float = 1.5
+    delete_key: float = 2e-5  # seconds more a delete takes for each key
     stream: float = 90e6  # bytes/s one connection carries
     copy_stream: float = 50e6
     bandwidth: float = math.inf  # bytes/s in all, each way
@@ -76,7 +79,8 @@ class Store:
 
 
 def nvme() -> Store:
-    return Store(math.inf, math.inf, 0.0002, 0.0005, 0.001, 0.0002, 2e9, local=True)
+    return Store(math.inf, math.inf, first_byte=0.0002, write_latency=0.0005, copy_latency=0.001,
+                 meta_latency=0.0002, delete_latency=0.0002, stream=2e9, local=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,7 +327,7 @@ class World:
         store = self.stores[req.ep]
         base = {"r": store.first_byte, "w": store.write_latency, "c": store.copy_latency,
                 "m": store.meta_latency, "u": store.meta_latency,
-                "d": store.meta_latency + req.size * store.delete_key}[req.side]
+                "d": store.delete_latency + req.size * store.delete_key}[req.side]
         rho = min(load / limit, 2.0) if math.isfinite(limit) else 0.0
         # A store slows a little as it nears its limit, and no two requests take the same time.
         return base * (1 + 0.5 * rho**4) * self.rng.lognormvariate(0.0, 0.4)

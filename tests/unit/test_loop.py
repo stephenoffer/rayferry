@@ -102,7 +102,11 @@ def test_a_move_deletes_its_sources_as_fast_as_their_store_takes_them() -> None:
     A source is deleted once the copy unit that copied it reports, when it ends: what the last
     copy units copied, some 16,000 files here, is deleted after them. Units of deletes sized by
     their threads alone took every key waiting and left the others nothing: a third of the
-    sources were still there when the copies ended."""
+    sources were still there when the copies ended, when a delete took a third of what S3's do.
+
+    At S3's own 1.5 s a request, the sources of copy units still running and the keys of
+    requests still out come to some 16,000 when the copies end. Deletes sized from a guess of
+    0.05 s left 44,000; sized from S3's time, 29,000."""
     sc, out = ran("small_moves")
     limit, n = sc.stores[sc.src].writes, len(sc.files)
     assert out.summary["deleted"] == n and out.summary["failed"] == 0
@@ -114,7 +118,7 @@ def test_a_move_deletes_its_sources_as_fast_as_their_store_takes_them() -> None:
     copied = next(row for row in out.trace if row["files"] >= n)
     assert copied["t"] <= 1.05 * ran("small_copies")[1].seconds + 1.0  # deletes slow no copy
     waiting = n - copied["deleted"]
-    assert waiting <= n / 4  # deletes kept up with the copies as they were reported
+    assert waiting <= n / 3  # deletes kept up with the copies as they were reported
     assert out.seconds <= copied["t"] + 1.15 * waiting / limit + 1.0, (copied["t"], waiting)
 
 
