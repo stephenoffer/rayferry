@@ -55,6 +55,7 @@ from rayferry.backends.base import (
     http_class,
     join,
     option,
+    partly,
     retry_after,
     secret,
     split_uri,
@@ -605,22 +606,33 @@ class S3:
                     if now is not None and now.version != old[rel]:
                         kept[rel] = CHANGED
         rels = [rel for rel in old if rel not in kept]
+        again: dict[str, str | None] = {}  # what the store answered SlowDown for, key by key
+        first: ClientError | None = None
+        root = self._base()
         for i in range(0, len(rels), 1000):
             objects = [{"Key": self.key(rel), **(
                 {"ETag": old[rel]} if old[rel] and self.caps.conditional else {})}
                 for rel in rels[i:i + 1000]]
-            resp = self.client.delete_objects(
-                Bucket=self.bucket, Delete={"Objects": objects, "Quiet": True}, **self.read_kw)
-            root = self._base()
+            try:
+                resp = self.client.delete_objects(
+                    Bucket=self.bucket, Delete={"Objects": objects, "Quiet": True},
+                    **self.read_kw)
+            except Exception as exc:
+                if not self.classify(exc).retryable:
+                    raise
+                raise partly(exc, {**again, **{r: old[r] for r in rels[i:]}}, kept) from None
             for e in resp.get("Errors", []):
+                rel = e["Key"][len(root):]
                 err = ClientError({"Error": {"Code": e.get("Code", ""),  # e.g. SlowDown
                                              "Message": e.get("Message", "")}}, "DeleteObjects")
                 c = self.classify(err)
                 if c.retryable:
-                    raise err
-                if c.kind is not Kind.NOT_FOUND:
-                    kept[e["Key"][len(root):]] = CHANGED if c.kind is Kind.PRECONDITION else (
+                    again[rel], first = old[rel], first or err
+                elif c.kind is not Kind.NOT_FOUND:
+                    kept[rel] = CHANGED if c.kind is Kind.PRECONDITION else (
                         f"{e.get('Code')}: {e.get('Message')}"[:300])
+        if first is not None:
+            raise partly(first, again, kept)
         return kept
 
     def classify(self, exc: BaseException) -> Classified:

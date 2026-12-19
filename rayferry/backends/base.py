@@ -152,8 +152,8 @@ class Backend(Protocol):
 
     def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:
         """Delete each path if it is still the version given (None: whatever it is now). Raise
-        what is worth retrying (deleting again is harmless); return the paths that were kept,
-        with why. Missing paths count as deleted."""
+        what is worth retrying, marked by partly() with the paths still to delete; return the
+        paths that were kept, with why. Missing paths count as deleted."""
         ...
 
     def classify(self, exc: BaseException) -> Classified: ...
@@ -386,17 +386,29 @@ def delete_aside(rel: str, version: str, path: str, taken: str, look: Callable[[
     raise SourceChanged(rel)
 
 
+def partly(exc: BaseException, left: Mapping[str, str | None],
+           kept: dict[str, str]) -> BaseException:
+    """exc, from a delete that did part of its work: left is what it has still to delete, and
+    kept what it kept so far. A retry sends only what is left. Sent whole again, a batch of
+    1,000 keys with ten throttled counted all 1,000 against the store's limit once more, drew
+    more throttles, and S3 deletes fell to a quarter of what it takes."""
+    setattr(exc, "left", dict(left))  # noqa: B010
+    setattr(exc, "kept", kept)  # noqa: B010
+    return exc
+
+
 def delete_each(b: Backend, old: Mapping[str, str | None],
                 one: Callable[[str, str | None], object]) -> dict[str, str]:
     """Backend.delete for stores that delete one path per request."""
-    kept = {}
-    for rel, version in old.items():
+    kept: dict[str, str] = {}
+    items = list(old.items())
+    for i, (rel, version) in enumerate(items):
         try:
             one(rel, version)
         except Exception as exc:
             c = b.classify(exc)
             if c.retryable:
-                raise
+                raise partly(exc, dict(items[i:]), kept) from None
             if c.kind is Kind.PRECONDITION:
                 kept[rel] = f"{CHANGED}{f': {exc}' if str(exc) != rel else ''}"[:300]
             elif c.kind is not Kind.NOT_FOUND:

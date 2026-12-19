@@ -481,8 +481,22 @@ def _delete(i: int, op: Op, x: Ctx) -> OpResult:
                     for f, copy in zip(op.spent, heads, strict=True)
                     if copy is None or copy.size != f.size}
     doomed = {f.rel: f.version for f in op.spent if f.rel not in kept}
-    if doomed:
-        kept |= x.meter.timed(at, "d", "", len(doomed), at.delete, doomed, requests=len(doomed))
+    started, attempt = time.monotonic(), 0
+    while doomed:
+        try:
+            kept |= x.meter.timed(at, "d", "", len(doomed), at.delete, doomed,
+                                  requests=len(doomed))
+            break
+        except PhaseError as err:  # partly done: try again with only what is left
+            left, c = getattr(err.__cause__, "left", None), err.classified
+            delay = None if left is None or c.scope is Scope.RUN else retry_delay(
+                attempt, started, c)
+            if delay is None:
+                raise
+            x.meter.failed(err)
+            kept |= getattr(err.__cause__, "kept", {})
+            doomed, attempt = left, attempt + 1
+            time.sleep(delay)
     return OpResult(i, Outcome.DONE, kept=tuple(kept.items()))
 
 
