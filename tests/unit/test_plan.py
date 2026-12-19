@@ -12,6 +12,7 @@ import pytest
 from rayferry.backends.base import GiB, MiB
 from rayferry.ledger import Ledger
 from rayferry.meta import (
+    NO_COPY,
     STILL_THERE,
     Classified,
     FileMeta,
@@ -480,6 +481,19 @@ def test_a_move_deletes_what_an_earlier_attempt_had_copied(setup: Setup) -> None
         ("done", "v1", 10), ("kept", "v1", 10)]
     plan.outcome(op, OpResult(0, Outcome.DONE, kept=(("kept", "PermissionError"),)))
     assert set(state.deletes) == {"out/side", "kept"} and ledger.counts["deleted"] == 1
+
+
+def test_a_delete_owed_for_a_copy_that_has_gone_is_settled(setup: Setup) -> None:
+    """Its source was written again, and that copied: every rerun tried to delete the version
+    that had gone, and said that it failed. A source still as it was is copied again by a run
+    that lists it, and then deleted."""
+    _, ledger, state, src = setup
+    state.spent(FileMeta("c", 10, version="v1"))
+    plan = Plan(ROUTE, cast(Any, src), state, ledger, move=True, verify=True)
+    plan.finish_earlier(1000)
+    [op] = plan.queues.meta
+    plan.outcome(op, OpResult(0, Outcome.DONE, kept=(("c", NO_COPY),)))
+    assert state.deletes == {} and not ledger.failures.first and not ledger.counts["deleted"]
 
 
 def test_a_copy_after_a_move_deletes_nothing(setup: Setup) -> None:

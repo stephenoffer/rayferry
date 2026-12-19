@@ -22,6 +22,7 @@ import ray
 from rayferry.backends import open_backend
 from rayferry.backends.base import MISREAD, Backend, Pipes, SourceChanged
 from rayferry.meta import (
+    NO_COPY,
     STILL_THERE,
     Classified,
     FileMeta,
@@ -477,7 +478,7 @@ def _delete(i: int, op: Op, x: Ctx) -> OpResult:
         with ThreadPoolExecutor(16) as pool:
             heads = pool.map(lambda f: x.meter.timed(
                 x.dst, "m", "head", 0, x.dst.head, f.rel), op.spent)
-            kept = {f.rel: "kept: its copy is not at the destination"
+            kept = {f.rel: NO_COPY
                     for f, copy in zip(op.spent, heads, strict=True)
                     if copy is None or copy.size != f.size}
     doomed = {f.rel: f.version for f in op.spent if f.rel not in kept}

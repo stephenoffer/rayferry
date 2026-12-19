@@ -16,7 +16,16 @@ import pyarrow as pa
 from rayferry.backends.base import CHANGED, MISREAD, UNVERSIONED, Backend, GiB
 from rayferry.crc import crc32c_combine
 from rayferry.ledger import Ledger, Rows
-from rayferry.meta import STILL_THERE, FileMeta, Op, OpKind, OpResult, Outcome, Scope
+from rayferry.meta import (
+    NO_COPY,
+    STILL_THERE,
+    FileMeta,
+    Op,
+    OpKind,
+    OpResult,
+    Outcome,
+    Scope,
+)
 from rayferry.pack import CHECK_PIECE, LIMITS, Large, Queues, Route, footprint, part_size
 from rayferry.roots import local_root
 from rayferry.state import State
@@ -448,9 +457,12 @@ class Plan:
             if self.listed:
                 self.ledger.removed.add(*({"rel": f.rel} for f in op.spent if f.rel not in kept))
             for rel, why in kept.items():
-                self.ledger.record(rel, "delete-failed", why)
-            for f in op.spent:  # a rerun tries the others again, unless it copies them first
-                if f.rel not in kept or kept[f.rel].startswith(CHANGED):
+                if why != NO_COPY:
+                    self.ledger.record(rel, "delete-failed", why)
+            # A rerun tries the others again, unless it copies them first. One whose copy has
+            # gone stayed owed for good: its source had been written again, and that copied.
+            for f in op.spent:
+                if f.rel not in kept or kept[f.rel].startswith(CHANGED) or kept[f.rel] == NO_COPY:
                     self.state.settled(f.rel)
         elif r.outcome in _AGAIN and self._left(op.spent[0].rel, -1, r.outcome):
             self.queues.meta.append(op)

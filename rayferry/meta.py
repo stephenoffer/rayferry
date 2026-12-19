@@ -212,6 +212,9 @@ class Stats:
 StatKey = tuple[str, str, str]
 WRITES = ("w", "c", "u", "d")  # sides in the store's class of requests that change it
 STILL_THERE = "the source has it, or may"  # a mirror's delete, not done: not a failure
+# An earlier attempt's delete, not done: the version it copied is no longer at the destination.
+# Not a failure either: a run that lists that version still at the source copies it again.
+NO_COPY = "kept: its copy is not at the destination"
 
 
 @dataclass(slots=True)
