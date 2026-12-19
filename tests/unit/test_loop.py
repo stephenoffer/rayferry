@@ -118,6 +118,15 @@ def test_a_move_deletes_its_sources_as_fast_as_their_store_takes_them() -> None:
     assert out.seconds <= copied["t"] + 1.15 * waiting / limit + 1.0, (copied["t"], waiting)
 
 
+def test_a_delete_deletes_as_fast_as_its_store_takes_keys() -> None:
+    """rayferry delete of 100,000 small objects deleted 846 a second in its first race, where
+    S3 takes 3,500 and rclone, deleting one key a request, got 2,611."""
+    sc, out = ran("deletes")
+    limit, n = sc.stores[sc.src].writes, len(sc.files)
+    assert out.summary["deleted"] == n and out.throttles <= 0.1 * n
+    within(out, n / limit)
+
+
 def test_a_store_slower_than_the_cards_is_used_to_its_limit() -> None:
     """A source in another region gives the cluster less than its cards take."""
     sc, out = ran("far_store")

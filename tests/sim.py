@@ -525,6 +525,7 @@ class Scenario:
     copy: bool = False  # the stores copy the bytes, not the nodes
     limit: float = 900.0
     move: bool = False  # each source is deleted once copied
+    purge: bool = False  # rayferry delete: the files are deleted, not copied
 
 
 @dataclass
@@ -578,7 +579,7 @@ def run(sc: Scenario, state_dir: str, dt: float = 0.02, piped: bool = True) -> R
                   piped and not sc.copy)
     world = World(sc.machines, sc.stores, sc.src, sc.dst, dt=dt, limit=sc.limit,
                   piped=route.piped)
-    cfg = ScanConfig(overwrite="if-different", run_start=0.0, dst_dirs=local)
+    cfg = ScanConfig(overwrite="if-different", run_start=0.0, dst_dirs=local, purge=sc.purge)
     handler = _Cuts(world)
     log = logging.getLogger("rayferry")
     old = log.level
@@ -598,7 +599,12 @@ def run(sc: Scenario, state_dir: str, dt: float = 0.02, piped: bool = True) -> R
                                disk_w_bps=m.probed_disk_w if local else None)
                 found[node] = (info(node, m), probe, pf)
             disp.add_nodes(found)
-            disp.plan.add(sc.files)
+            if sc.purge:  # as sync._delete queues them, a batch a request
+                for at in range(0, len(sc.files), 1000):
+                    disp.plan.queues.meta.append(
+                        Op(OpKind.DELETE, spent=tuple(sc.files[at:at + 1000])))
+            else:
+                disp.plan.add(sc.files)
             disp.run([])
             summary = disp.summary()
     finally:
@@ -674,8 +680,13 @@ def small_moves(count: int = 100_000) -> Scenario:
     return replace(small_copies(count), name="small-moves", move=True)
 
 
+def deletes(count: int = 100_000) -> Scenario:
+    """rayferry delete of small objects under one prefix: S3 takes 3,500 keys a second."""
+    return replace(small_copies(count), name="deletes", purge=True)
+
+
 SCENARIOS = {f.__name__: f for f in (s3_to_disk, streamed, small_copies, far_store, coarse,
-                                     small_moves)}
+                                     small_moves, deletes)}
 
 
 def show(sc: Scenario, out: Record, every: int = 2) -> None:
