@@ -3,7 +3,9 @@
     python benchmarks/command_bench.py delete s3://bucket/data/full s3://bucket/runs/cmd \
         --include 'tiny/00*' --repeats 2 --methods rayferry,s5cmd,rclone --out results.json
     python benchmarks/command_bench.py check s3://bucket/data/full s3://bucket/runs/cmd \
-        --include 'large/0000/00*' --methods rayferry,rclone --out results.json
+        --include 'large/0000/0000*' --methods rayferry,rclone --out results.json
+    python benchmarks/command_bench.py rewrite s3://bucket/data/full s3://bucket/runs/cmd \
+        --include 'tiny/00*' --methods rayferry,rclone --out results.json
 
 delete: before each run, rayferry copies what --include selects of SRC to a new folder under
 DST (inside S3, untimed). The method then deletes that folder, timed, and the run counts what is
@@ -12,11 +14,17 @@ left: a tool that gives up on throttled requests leaves objects behind.
 check: rayferry copies what --include selects to a folder, and that folder to another, once
 (untimed). Each run then reads both folders whole and compares every file's bytes: rayferry
 check --checksum against rclone check --download. Both should find them alike (exit 0).
+
+rewrite: a fresh copy before each run, as for delete. The method moves every object of that
+folder to the STANDARD_IA storage class with a copy onto itself: rayferry rewrite --set
+storage_class=STANDARD_IA against rclone settier. The run counts the objects still in another
+class. Each run's objects cost a month of STANDARD_IA storage, at least 128 KiB each.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import subprocess
@@ -26,6 +34,7 @@ import uuid
 from typing import Any
 
 import baselines
+import boto3
 import pyarrow.fs as pafs
 import ray
 from ray import cloudpickle
@@ -40,9 +49,12 @@ def count(uri: str) -> int:
                if f.type == pafs.FileType.File)
 
 
+EXTRA: list[str] = []  # more arguments for rayferry, from --rayferry-args
+
+
 def rayferry(uri: str) -> list[str]:
     return [sys.executable, "-m", "rayferry.cli", "delete", uri, "-q",
-            "--state-dir", f"/tmp/rayferry-delete-{uuid.uuid4().hex}"]
+            "--state-dir", f"/tmp/rayferry-delete-{uuid.uuid4().hex}", *EXTRA]
 
 
 def s5cmd(uri: str) -> list[str]:
@@ -56,7 +68,7 @@ def rclone(uri: str) -> list[str]:
 
 def rayferry_check(a: str, b: str) -> list[str]:
     return [sys.executable, "-m", "rayferry.cli", "check", a, b, "--checksum", "-q",
-            "--state-dir", f"/tmp/rayferry-check-{uuid.uuid4().hex}"]
+            "--state-dir", f"/tmp/rayferry-check-{uuid.uuid4().hex}", *EXTRA]
 
 
 def rclone_check(a: str, b: str) -> list[str]:
@@ -64,8 +76,32 @@ def rclone_check(a: str, b: str) -> list[str]:
             baselines._rclone_target(b), "--download", *baselines.RCLONE]
 
 
+CLASS = "STANDARD_IA"
+
+
+def rayferry_rewrite(uri: str) -> list[str]:
+    return [sys.executable, "-m", "rayferry.cli", "rewrite", uri, "--set",
+            f"storage_class={CLASS}", "-q", "--state-dir",
+            f"/tmp/rayferry-rewrite-{uuid.uuid4().hex}", *EXTRA]
+
+
+def rclone_settier(uri: str) -> list[str]:
+    return [baselines.tool("rclone"), "settier", CLASS, baselines._rclone_target(uri),
+            *baselines.RCLONE]
+
+
+def not_rewritten(uri: str) -> int:
+    """Objects under uri in a storage class other than CLASS."""
+    bucket, _, prefix = uri.removeprefix("s3://").partition("/")
+    pages = boto3.client("s3").get_paginator("list_objects_v2").paginate(
+        Bucket=bucket, Prefix=prefix.rstrip("/") + "/")
+    return sum(o.get("StorageClass", "STANDARD") != CLASS
+               for page in pages for o in page.get("Contents", []))
+
+
 METHODS = {"delete": {"rayferry": rayferry, "s5cmd": s5cmd, "rclone": rclone},
-           "check": {"rayferry": rayferry_check, "rclone": rclone_check}}
+           "check": {"rayferry": rayferry_check, "rclone": rclone_check},
+           "rewrite": {"rayferry": rayferry_rewrite, "rclone": rclone_settier}}
 ENV = {**os.environ, "RCLONE_S3_PROVIDER": "AWS", "RCLONE_S3_ENV_AUTH": "true",
        "RCLONE_S3_REGION": os.environ.get("AWS_REGION", "us-east-1")}
 
@@ -80,20 +116,31 @@ def copy(src: str, dst: str, *args: str) -> str:
     return folder
 
 
-def timed(cmd: list[str]) -> tuple[int, float]:
+def timed(cmd: list[str]) -> tuple[int, float, dict[str, Any]]:
+    """Run cmd: its exit code, seconds and, for rayferry, what its summary says of the time."""
     begun = time.monotonic()
-    return baselines.run_command(cmd, ENV), round(time.monotonic() - begun, 1)
+    code, seconds = baselines.run_command(cmd, ENV), round(time.monotonic() - begun, 1)
+    summary: dict[str, Any] = {}
+    if "--state-dir" in cmd:
+        with contextlib.suppress(OSError):
+            with open(os.path.join(cmd[cmd.index("--state-dir") + 1], "summary.json")) as f:
+                s = json.load(f)
+            summary = {k: s.get(k) for k in ("status", "seconds", "phases", "units",
+                                              "first_problems")}
+    return code, seconds, summary
 
 
-def deleted(method: str, src: str, dst: str, include: str) -> dict[str, Any]:
+def fresh(command: str, method: str, src: str, dst: str, include: str) -> dict[str, Any]:
+    """A delete or a rewrite of a new copy: left is what the method did not do."""
     folder = copy(src, dst, "--include", include)
     made = count(folder)
-    code, seconds = timed(METHODS["delete"][method](folder))
-    left = count(folder)
-    if left:
+    code, seconds, summary = timed(METHODS[command][method](folder))
+    left = count(folder) if command == "delete" else not_rewritten(folder)
+    if command == "rewrite" or left:
         wipe(folder)
     return {"method": method, "exit": code, "seconds": seconds, "objects": made,
-            "left": left, "per_s": round((made - left) / seconds) if seconds else None}
+            "left": left, "per_s": round((made - left) / seconds) if seconds else None,
+            "summary": summary}
 
 
 def main() -> None:
@@ -106,7 +153,9 @@ def main() -> None:
     parser.add_argument("--repeats", type=int, default=2)
     parser.add_argument("--timeout", type=float, default=1800.0)
     parser.add_argument("--out", required=True)
+    parser.add_argument("--rayferry-args", default="", help="more arguments for rayferry: -v")
     args = parser.parse_args()
+    EXTRA[:] = args.rayferry_args.split()
     methods, known = args.methods.split(","), METHODS[args.command]
     if unknown := set(methods) - known.keys():
         parser.error(f"unknown methods: {', '.join(sorted(unknown))}")
@@ -124,11 +173,12 @@ def main() -> None:
         for rep in range(args.repeats):  # each method first in turn
             for method in methods[rep % len(methods):] + methods[:rep % len(methods)]:
                 if pair:
-                    code, seconds = timed(known[method](*pair))
+                    code, seconds, summary = timed(known[method](*pair))
                     row = {"method": method, "exit": code, "seconds": seconds, "objects": made,
-                           "left": 0, "per_s": round(made / seconds) if seconds else None}
+                           "left": 0, "per_s": round(made / seconds) if seconds else None,
+                           "summary": summary}
                 else:
-                    row = deleted(method, args.src, args.dst, args.include)
+                    row = fresh(args.command, method, args.src, args.dst, args.include)
                 print(json.dumps({**row, "repeat": rep}), flush=True)
                 rows.append({**row, "repeat": rep})
     finally:
