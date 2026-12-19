@@ -28,7 +28,7 @@ SPREAD = 8
 SLICE = 2_500  # files loaded from each of those at once: the run waits while they are unpacked
 READY = 500_000  # files found and not yet loaded at which listings pause, until half are gone
 RELIST = 3  # times a range is listed again after its node was lost
-WIDE = 8  # listings a node runs at once while no file waits to be copied
+WIDE = 16  # listings a node runs at once while no file waits to be copied
 
 
 class Listing:
