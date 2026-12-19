@@ -308,12 +308,13 @@ def test_a_copied_program_does_not_run_as_us(tmp_path: Path) -> None:
     assert (tmp_path / "tool").stat().st_mode & 0o7777 == 0o755
 
 
-def piped_put(monkeypatch: pytest.MonkeyPatch, store: S3, data: bytes, crc: int | None,
+def piped_put(monkeypatch: pytest.MonkeyPatch, data: bytes, crc: int | None,
               keep: bool) -> tuple[dict[str, str], bytes]:
-    """Send data through a pipe, as a worker does: the headers S3 got, and the body."""
+    """Send data through a pipe to a bucket, as a worker does: the headers S3 got, and the
+    body. Credentials are set first: a client takes them when it is made."""
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "k")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "s")
-    sent: list[tuple[Any, bytes]] = []
+    store, sent = bucket("b"), list[tuple[Any, bytes]]()
 
     def answer(request: Any, **_: Any) -> AWSResponse:
         sent.append((request, request.body.read()))
@@ -365,7 +366,7 @@ def test_a_piped_upload_is_sent_as_it_is_read_unsigned_and_checked(
     takes it unsigned, and checks the CRC32C sent with it."""
     monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
     data = b"piped" * 1000
-    headers, body = piped_put(monkeypatch, bucket("b"), data, google_crc32c.value(data), True)
+    headers, body = piped_put(monkeypatch, data, google_crc32c.value(data), True)
     assert body == data and headers["x-amz-content-sha256"] == "UNSIGNED-PAYLOAD"
     assert headers["x-amz-checksum-crc32c"] == b64crc(google_crc32c.value(data))
 
@@ -376,7 +377,7 @@ def test_a_piped_upload_works_out_its_checksum_as_it_goes(monkeypatch: pytest.Mo
     pytest.importorskip("awscrt")
     monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
     data = b"piped" * 1000
-    headers, body = piped_put(monkeypatch, bucket("b"), data, None, True)
+    headers, body = piped_put(monkeypatch, data, None, True)
     assert headers["x-amz-trailer"] == "x-amz-checksum-crc32c"
     assert data in body and f"x-amz-checksum-crc32c:{b64crc(google_crc32c.value(data))}" in (
         body.decode("latin-1"))
