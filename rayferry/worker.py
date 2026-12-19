@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
 import math
 import random
@@ -35,7 +36,7 @@ from rayferry.meta import (
     Unit,
     UnitResult,
 )
-from rayferry.pack import LIMITS, PIPED_FROM, STREAM_CHUNK, pipes
+from rayferry.pack import LIMITS, PIPED_FROM, STREAM_CHUNK, hash_key, pipes
 from rayferry.pipe import Pipe
 from rayferry.roots import RootLost, confirm
 
@@ -217,15 +218,24 @@ def _take(x: Ctx, me: int, w: Watch) -> bool:
 
 
 def _read(x: Ctx, f: FileMeta, start: int = 0, end: int | None = None,
-          at: Backend | None = None) -> tuple[bytes, dict[str, str]]:
-    """Read from the source, as it was listed; or, for a check, from the destination."""
+          at: Backend | None = None, then: Callable[[bytes], Any] | None = None,
+          key: str = "") -> tuple[bytes, dict[str, str]]:
+    """Read from the source, as it was listed; or, for a check, from the destination. then()
+    is given the bytes inside the timing, under key, so the model learns what it costs."""
     store = at or x.src
     size = (f.size if end is None else end) - start
     x.pace.pay(size)
     me, w = _watch(x, size)
+
+    def read(*args: Any) -> tuple[bytes, dict[str, str]]:
+        got = store.read(*args)
+        if then is not None:
+            then(got[0])
+        return got
+
     try:
-        data, attrs = x.meter.timed(store, "r", f.type_key, size, store.read, f.rel, start, end,
-                                    f.version if store is x.src else None)
+        data, attrs = x.meter.timed(store, "r", key or f.type_key, size, read, f.rel, start,
+                                    end, f.version if store is x.src else None)
     finally:
         if not _take(x, me, w):  # taken by _results
             raise GivenUp
@@ -253,6 +263,25 @@ def _check(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     return OpResult(i, Outcome.DONE, "" if crcs[0] == crcs[1] else (
         f"bytes {op.start:,} to {op.end:,} differ: CRC32C {crcs[0]:08x} at the source, "
         f"{crcs[1]:08x} at the destination"))
+
+
+def _hash(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    """Read a range of a file a chunk at a time, and digest each chunk as it arrives."""
+    crc = 0
+    others = {a: hashlib.new(a) for a in op.algos if a != "crc32c"}
+
+    def digest(data: bytes) -> None:
+        nonlocal crc
+        if "crc32c" in op.algos:
+            crc = google_crc32c.extend(crc, data)
+        for h in others.values():
+            h.update(data)
+
+    key = hash_key(f.type_key, op.algos)
+    for off in range(op.start, op.end, STREAM_CHUNK):
+        _read(x, f, off, min(off + STREAM_CHUNK, op.end), then=digest, key=key)
+    return OpResult(i, Outcome.DONE, crc32c=crc if "crc32c" in op.algos else None,
+                    attrs=tuple((a, h.hexdigest()) for a, h in others.items()))
 
 
 def _piped(x: Ctx, f: FileMeta, start: int, end: int | None,
@@ -433,6 +462,7 @@ HANDLERS: dict[OpKind, Callable[[int, Op, FileMeta, Ctx], OpResult]] = {
     OpKind.FILE: _file, OpKind.PART: _part, OpKind.STREAM: _stream_op, OpKind.COPY: _copy,
     OpKind.COPY_PART: _copy_part, OpKind.RENAME: _rename, OpKind.START: _start,
     OpKind.FINALIZE: _finalize, OpKind.ABORT: _abort, OpKind.CHECK: _check,
+    OpKind.HASH: _hash,
 }
 
 

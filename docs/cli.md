@@ -6,6 +6,7 @@ rayferry move SRC DST [options]     copy, then delete each source file once its 
 rayferry sync SRC DST [options]     copy, then delete what DST has and SRC lacks
 rayferry scan SRC [options]         list SRC and report what a copy would move
 rayferry check SRC DST [options]    compare SRC with DST: what is missing, different or extra
+rayferry hash URI [options]         digest every file under URI into hashes.parquet
 rayferry delete URI [options]       delete everything under URI that the filters select
 ```
 
@@ -42,6 +43,12 @@ Check a copy, reading every byte at both ends:
 rayferry check s3://data/train gs://backup/train --checksum
 ```
 
+List every file of a bucket with its MD5 and SHA-256:
+
+```bash
+rayferry hash s3://data/train --algo md5,sha256 --state-dir s3://data/inventory
+```
+
 Delete last month's logs, but nothing at all if there turn out to be more than a million:
 
 ```bash
@@ -51,7 +58,7 @@ rayferry delete s3://ours/logs --include '*.log' --min-age 30d --max-delete 1000
 
 ## Choosing files
 
-These work with every command, including `scan`, `check` and `delete`.
+These work with every command, including `scan`, `check`, `hash` and `delete`.
 
 | Option | Meaning |
 |---|---|
@@ -137,6 +144,22 @@ the rate each store is estimated to take, as copies do. Each file that isn't the
 `--symlinks`, `--dst-opt`, `--max-cpus`, `--max-connections` and `--state-dir`. Its state is kept
 apart from a copy's between the same two places.
 
+## Hashing
+
+`rayferry hash URI` reads every file the filters select and writes `hashes.parquet` to the state
+directory: a row a file with `rel`, `size`, `mtime`, `version` and a column of hex digests for
+each of `--algo`. That's `crc32c` (the default), or any of Python's guaranteed `hashlib` digests,
+such as `md5`, `sha1`, `sha256` and `sha512`, comma-separated. `crc32c` is filled in wherever the
+store lists one too.
+
+Bytes are digested as they arrive, inside the timed read, so the model learns what each digest
+costs per byte, and units get the CPUs it needs. Files whose CRC32C the store lists (Google Cloud
+Storage, and Azure blobs Rayferry wrote) aren't read for `--algo crc32c`. For CRC32C alone, files
+over 256 MiB are read in pieces at once and the pieces' CRCs joined; other digests read each file
+from start to end. `--algo none` reads nothing: the table is an inventory of the listing.
+`hash` takes the [filters](#choosing-files), `--symlinks`, `--max-cpus`, `--max-connections` and
+`--state-dir`. A rerun reads everything again.
+
 ## Deleting
 
 `rayferry delete URI` lists everything under URI first, and deletes nothing until the listing is
@@ -189,6 +212,7 @@ is in a bucket, or in a shared folder without file locks, nothing stops it: give
 |---|---|
 | `summary.json` | The last run's summary |
 | `failures.parquet` | Every path with a problem, and why: not copied (failed, vanished, kept changing, or not a regular file), or copied but not deleted as `move` or `sync` should. Only present when there is something to list. |
+| `hashes.parquet` | `rayferry hash`: a row a file, with its digests |
 | `removed.parquet` | Every path `sync` deleted at the destination, or `delete` deleted. After a dry run, or when `--max-delete` stopped it, what it would have deleted. |
 | `copied-*.parquet` | With `--manifest`: every file copied, its size, version, CRC32C if one was computed, and the time. A resumed run adds its own. A run that is killed outright can leave out the last 5 minutes. |
 | `uploads.json` | Open multipart uploads and the parts that have arrived, for resume |

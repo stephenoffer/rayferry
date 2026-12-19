@@ -52,6 +52,7 @@ class OpKind(StrEnum):
     ABORT = "abort"  # abandon a multipart upload
     DELETE = "delete"  # batched source deletes after a verified move
     CHECK = "check"  # read a byte range at both ends, and compare their CRC32Cs: rayferry check
+    HASH = "hash"  # read a byte range and digest it: rayferry hash
 
 
 class Outcome(StrEnum):
@@ -146,6 +147,7 @@ class Op:
     spent: tuple[FileMeta, ...] = ()  # DELETE: the files, as they were listed
     check: bool = False  # DELETE: by an earlier attempt, so look at the copies first
     mirror: bool = False  # DELETE: at the destination, what the source lacks: look there first
+    algos: tuple[str, ...] = ()  # HASH: the digests to make, crc32c or hashlib's names
 
 
 @dataclass(slots=True)

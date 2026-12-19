@@ -15,7 +15,7 @@ import pyarrow.parquet as pq
 import pytest
 import ray
 
-from rayferry import TransferError, check, delete, transfer
+from rayferry import TransferError, check, delete, hashes, transfer
 from rayferry.backends.base import MiB
 from rayferry.model import Model
 
@@ -379,3 +379,20 @@ def test_check_finds_what_is_missing_different_and_extra_and_changes_nothing(
     assert details["flip"][1].startswith("bytes 0 to 3 differ")
     assert details["grew"][1] == "3 bytes at the source, 4 at the destination"
     assert sorted(p.name for p in dst.iterdir()) == before
+
+
+def test_hashes_lists_every_file_with_its_digests(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    (src / "d").mkdir(parents=True)
+    files = {"a": b"alpha", "d/b": b"", "d/c": b"c" * 100_000}
+    for rel, data in files.items():
+        (src / rel).write_bytes(data)
+    s = hashes(str(src), algos=["md5", "crc32c"], exclude=["d/c"])
+    assert (s["hashed"], s["bytes"], s["failed"]) == (2, 5, 0)
+    got = {r["rel"]: r for r in pq.read_table(
+        os.path.join(s["state_dir"], "hashes.parquet")).to_pylist()}
+    assert {rel: r["md5"] for rel, r in got.items()} == {
+        rel: hashlib.md5(files[rel]).hexdigest() for rel in ("a", "d/b")}
+    assert got["d/b"]["crc32c"] == "00000000" and got["a"]["size"] == 5
+    inventory = hashes(str(src), algos=[])
+    assert (inventory["hashed"], inventory["bytes"]) == (3, 0)

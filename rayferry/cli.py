@@ -12,7 +12,7 @@ import sys
 import time
 from typing import IO, Any
 
-from rayferry import TransferError, __version__, check, delete, transfer
+from rayferry import ALGOS, TransferError, __version__, check, delete, hashes, transfer
 
 GB = 1e9
 SIZES = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40, "p": 1 << 50}
@@ -82,12 +82,17 @@ def _parser() -> argparse.ArgumentParser:
                    help="read files alike by size at both ends, and compare their CRC32C")
     k.add_argument("--dst-opt", type=pair, action="append", default=[], metavar="KEY=VALUE",
                    help="an option for the destination store")
+    h = sub.add_parser("hash", help="digest every file under URI into hashes.parquet")
+    h.add_argument("uri")
+    h.add_argument("--algo", default="crc32c", metavar="A,B",
+                   help=f"digests to make: any of {', '.join(ALGOS)}; or none, to only list "
+                        "(default: crc32c)")
     d = sub.add_parser("delete", help="delete everything under URI that the filters select")
     d.add_argument("uri")
     d.add_argument("--max-delete", type=int, metavar="N",
                    help="delete nothing if there are more than N files")
     d.add_argument("--dry-run", action="store_true", help="list and count, delete nothing")
-    for c in (k, d):
+    for c in (k, h, d):
         c.add_argument("--state-dir", help="where run state goes (a path or URI)")
         c.add_argument("--max-cpus", type=float,
                        help="most Ray CPUs to hold across the cluster (default: all free)")
@@ -194,6 +199,11 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
                             dst_options=dict(args.dst_opt), state_dir=args.state_dir,
                             max_cpus=args.max_cpus, max_connections=args.max_connections,
                             **common)
+        elif args.command == "hash":
+            algos = [] if args.algo == "none" else args.algo.split(",")
+            summary = hashes(args.uri, algos=algos, symlinks=args.symlinks,
+                             state_dir=args.state_dir, max_cpus=args.max_cpus,
+                             max_connections=args.max_connections, **common)
         elif args.command == "delete":
             summary = delete(args.uri, max_delete=args.max_delete, dry_run=args.dry_run,
                              state_dir=args.state_dir, max_cpus=args.max_cpus,
@@ -234,6 +244,10 @@ def describe(s: dict[str, Any], command: str = "copy") -> str:
         return _deleted(s)
     if command == "check":
         return _checked(s)
+    if command == "hash":
+        line = (f"rayferry: hashed {s['hashed']:,} files ({s['bytes'] / 1e9:,.1f} GB read) in "
+                f"{s['seconds']:,.0f} s; see {s['state_dir']}/hashes.parquet")
+        return line + (f"; {s['failed']:,} failed: see failures.parquet" if s["failed"] else "")
     verb = "would copy" if s.get("dry_run") else "copied"
     planned = f"{s['files_planned']:,} files, {s['bytes_planned'] / GB:,.1f} GB"
     done = (f"{s['files']:,} files, {s['bytes'] / GB:,.1f} GB in {s['seconds']:,.0f} s "

@@ -19,7 +19,7 @@ from rayferry.state import State
 from rayferry.worker import Ctx, Meter, Pace
 
 S3 = cast(Any, None)
-ROUTE = Route("s3://a", "s3://b", True, True, False, False, False, S3, check=True)
+ROUTE = Route("s3://a", "s3://b", True, True, False, False, False, S3, job="check")
 
 
 @pytest.mark.parametrize(("dst", "how"), [
@@ -85,7 +85,7 @@ def test_a_large_file_is_checked_in_pieces_and_differs_if_one_does(tmp_path: Pat
         p.outcome(op, OpResult(0, Outcome.DONE, "bytes differ" if op.start == CHECK_PIECE else ""))
     assert ledger.counts["same"] == 1 and ledger.counts["different"] == 1
     assert [(f["rel"], f["detail"]) for f in ledger.failures.first] == [("big", "bytes differ")]
-    assert ledger.done_bytes == big.size + small.size and not p.checking
+    assert ledger.done_bytes == big.size + small.size and not p.pieces
 
 
 def test_a_file_that_changes_as_it_is_checked_is_not_known(tmp_path: Path) -> None:

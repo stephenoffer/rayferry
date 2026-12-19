@@ -9,11 +9,13 @@ import os
 import time
 from collections import deque
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
+
+import pyarrow as pa
 
 from rayferry.backends.base import CHANGED, MISREAD, UNVERSIONED, Backend, GiB
 from rayferry.crc import crc32c_combine
-from rayferry.ledger import Ledger
+from rayferry.ledger import Ledger, Rows
 from rayferry.meta import STILL_THERE, FileMeta, Op, OpKind, OpResult, Outcome, Scope
 from rayferry.pack import CHECK_PIECE, LIMITS, Large, Queues, Route, footprint, part_size
 from rayferry.roots import local_root
@@ -37,7 +39,10 @@ class Plan:
         self.covers = covers  # whether this run's filters take in a file of this name and size
         self.refused = refused  # why one that has changed is not to be copied any more, or ""
         self.listed = listed  # what is deleted goes in removed.parquet: rayferry delete
-        self.checking: dict[str, list[Any]] = {}  # rayferry check: pieces left, how they differ
+        # rayferry check and hash: of each file being read, its pieces left, and those done
+        self.pieces: dict[str, tuple[list[int], list[tuple[int, int, OpResult]]]] = {}
+        self.hashes = Rows("rel", "size", "mtime", "version", *dict.fromkeys(
+            ("crc32c", *route.algos)), types={"size": pa.int64(), "mtime": pa.float64()})
         self.route, self.src, self.state, self.ledger = route, src, state, ledger
         self.move, self.verify = move, verify
         self.queues = Queues()
@@ -70,8 +75,8 @@ class Plan:
         for f in files:
             if count:
                 self.ledger.planned(f)
-            if r.check:
-                self._add_check(f)
+            if r.job != "copy":
+                self._add_read(f)
                 continue
             if self.owed.pop(f.rel, None) is not None:  # its copy is not good, then
                 self.state.settled(f.rel)
@@ -85,12 +90,21 @@ class Plan:
             else:
                 self._add_large(f)
 
-    def _add_check(self, f: FileMeta) -> None:
-        """A file to read at both ends: whole, or in pieces that run side by side."""
-        starts = range(0, f.size, CHECK_PIECE) if f.size else range(1)
-        self.checking[f.rel] = [len(starts), ""]
+    def _add_read(self, f: FileMeta) -> None:
+        """A file to check or hash: read whole, or in pieces that run side by side. A hash is
+        read whole for digests made only in order, and not at all for a CRC32C listed, or for
+        no digests: an inventory."""
+        algos = self.route.algos
+        if self.route.job == "hash" and (algos in ((), ("crc32c",)) and (
+                not algos or f.crc32c is not None)):
+            self._hashed(f, [])
+            return
+        step = CHECK_PIECE if self.route.job == "check" or algos == ("crc32c",) else f.size
+        starts = range(0, f.size, step) if f.size else range(1)
+        self.pieces[f.rel] = ([len(starts)], [])
+        kind = OpKind.CHECK if self.route.job == "check" else OpKind.HASH
         for start in starts:
-            self.queues.push(Op(OpKind.CHECK, f, start, min(start + CHECK_PIECE, f.size)))
+            self.queues.push(Op(kind, f, start, min(start + step, f.size), algos=algos))
 
     def _add_large(self, f: FileMeta) -> None:
         old = self.state.uploads.get(f.rel)
@@ -182,8 +196,8 @@ class Plan:
         self.worked += r.outcome is Outcome.DONE
         if op.kind is OpKind.DELETE:
             self._deleted(op, r)
-        elif op.kind is OpKind.CHECK:
-            self._checked(op, r)
+        elif op.kind in (OpKind.CHECK, OpKind.HASH):
+            self._piece(op, r)
         elif op.kind is OpKind.ABORT:
             self._aborted(op, r)
         elif op.kind in _WHOLE:
@@ -215,36 +229,56 @@ class Plan:
         else:
             self.ledger.settled(f, o.value, r.detail)
 
-    def _checked(self, op: Op, r: OpResult) -> None:
-        """A piece of a file read at both ends. The file is the same once all its pieces are,
-        and differs if one does. One that changed at the source as it was read is not known."""
+    def _piece(self, op: Op, r: OpResult) -> None:
+        """A piece of a file checked or hashed. The file is done once all its pieces are. One
+        that changed at the source as it was read is not known."""
         f, o = op.file, r.outcome
         assert f is not None
-        left = self.checking.get(f.rel)
-        if left is None:  # settled by another of its pieces
+        pieces = self.pieces.get(f.rel)
+        if pieces is None:  # settled by another of its pieces
             return
+        left, done = pieces
         if o is Outcome.DONE:
             self.ledger.moved(op.end - op.start)
             left[0] -= 1
-            left[1] = left[1] or r.detail
-            if left[0]:
-                return
-            del self.checking[f.rel]
-            if left[1]:
-                self.ledger.settled(f, "different", left[1])
-            else:
-                self.ledger.counts["same"] += 1
-                self.ledger.finished(f)
+            done.append((op.start, op.end, r))
+            if not left[0]:
+                del self.pieces[f.rel]
+                done.sort(key=lambda p: p[0])
+                (self._checked if op.kind is OpKind.CHECK else self._hashed)(f, done)
         elif o in _AGAIN or o is Outcome.FATAL:
             if self._again(f, r.detail, op.start // CHECK_PIECE, o):
                 self.queues.push(op, front=True)
             else:
-                del self.checking[f.rel]
+                del self.pieces[f.rel]
         else:
-            del self.checking[f.rel]
-            why = "changed as it was read, so it was not checked" if o is Outcome.CHANGED else (
-                r.detail)
+            del self.pieces[f.rel]
+            why = "changed as it was read" if o is Outcome.CHANGED else r.detail
             self.ledger.settled(f, "failed" if o is Outcome.CHANGED else o.value, why)
+
+    def _checked(self, f: FileMeta, done: list[tuple[int, int, OpResult]]) -> None:
+        """The same if all its pieces are; else different, as the first that is says."""
+        if why := next((r.detail for _, _, r in done if r.detail), ""):
+            self.ledger.settled(f, "different", why)
+        else:
+            self.ledger.counts["same"] += 1
+            self.ledger.finished(f)
+
+    def _hashed(self, f: FileMeta, done: list[tuple[int, int, OpResult]]) -> None:
+        """Its row in hashes.parquet: the CRC32C of its pieces joined, or the one listed."""
+        crc = f.crc32c
+        for start, end, r in done:
+            if r.crc32c is not None:
+                crc = r.crc32c if start == 0 else crc32c_combine(cast(int, crc), r.crc32c,
+                                                                 end - start)
+        self.hashes.add({"rel": f.rel, "size": f.size, "mtime": f.mtime, "version": f.version,
+                         "crc32c": None if crc is None else f"{crc:08x}",
+                         **(dict(done[0][2].attrs) if done else {})})
+        self.ledger.counts["hashed"] += 1
+        if done:
+            self.ledger.finished(f)
+        else:  # nothing to read: it is no longer work to do
+            self.ledger.planned(f, -1)
 
     def _large(self, large: Large, op: Op, r: OpResult) -> None:
         f, o, kind = large.meta, r.outcome, op.kind

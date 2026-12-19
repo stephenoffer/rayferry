@@ -6,6 +6,7 @@
 | [`report_progress.py`](report_progress.py) | Your own progress line, and a list of what failed and why |
 | [`sync_safely.py`](sync_safely.py) | A mirror that shows what it would delete, asks, and never deletes more than that |
 | [`check_a_copy.py`](check_a_copy.py) | Checking a copy byte for byte, and listing what differs |
+| [`find_duplicates.py`](find_duplicates.py) | Hashing a bucket, then finding files with the same bytes |
 | [`delete_old_files.py`](delete_old_files.py) | Deleting files older than an age, after counting them and asking |
 | [`ray_job.sh`](ray_job.sh) | Submitting a copy to a Ray cluster from outside it |
 
@@ -16,5 +17,5 @@ of the repository:
 python examples/quickstart.py
 ```
 
-CI runs all six on every push to `main`. For one-line recipes, see the
+CI runs all seven on every push to `main`. For one-line recipes, see the
 [command line](../docs/cli.md#recipes).

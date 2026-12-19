@@ -45,7 +45,7 @@ PIPED_FROM = MiB  # a smaller file comes in a read or two: there is nothing to o
 
 def op_size(op: Op) -> int:
     """The bytes an op reads: its range, or its whole file."""
-    if op.kind in (OpKind.PART, OpKind.COPY_PART, OpKind.CHECK):
+    if op.kind in (OpKind.PART, OpKind.COPY_PART, OpKind.CHECK, OpKind.HASH):
         return op.end - op.start
     return op.file.size if op.file else 0
 
@@ -110,7 +110,8 @@ class Route:
     rename: bool  # same-filesystem rename (moves only)
     caps: Caps  # destination limits
     piped: bool = False  # reads go to their writes as they arrive (rayferry.pipe)
-    check: bool = False  # rayferry check: both ends are read, and nothing is written
+    job: str = "copy"  # or "check" (both ends are read) or "hash" (the source is): no writes
+    algos: tuple[str, ...] = ()  # hash: the digests to make
 
     @property
     def name(self) -> str:
@@ -142,6 +143,11 @@ def op_cost(op: Op, route: Route, model: Model) -> OpCost:
         td, cd = model.predict(route.dst_ep, "r", tkey, chunk)
         return (tr + td) * max(n, 1), (cr + cd) * max(n, 1), size, chunk, (
             (src_r, n), (f"{route.dst_ep}|r", n))
+    if op.kind is OpKind.HASH:  # a chunk at a time, digested as it is read
+        chunk = min(size, STREAM_CHUNK)
+        n = max(1, math.ceil(size / STREAM_CHUNK)) if size else 0
+        t, c = model.predict(route.src_ep, "r", hash_key(tkey, op.algos), chunk)
+        return t * max(n, 1), c * max(n, 1), size, chunk, ((src_r, n),)
     if op.kind in _STREAMED:
         chunk = min(size, STREAM_CHUNK) if op.kind is OpKind.STREAM else size
         chunks = size / chunk if chunk else 1.0
@@ -240,17 +246,32 @@ class Candidate:
     ops: list[Op] = field(default_factory=list)  # filled when the unit is taken
 
 
-def byte_dims(route: Route) -> tuple[str, str]:
+def hash_key(tkey: str, algos: tuple[str, ...]) -> str:
+    """The model's key for reads that are digested as they arrive: they cost more CPU."""
+    return f"{tkey}#{'+'.join(algos)}"
+
+
+def byte_dims(route: Route) -> tuple[str, ...]:
     """The node resources a route's bytes pass through: in, then out. A check reads the same
-    bytes at both ends instead, each through its own: rx twice for two stores."""
-    if route.check:
-        return "rx" if route.src_net else "disk_r", "rx" if route.dst_net else "disk_r"
-    return "rx" if route.src_net else "disk_r", "tx" if route.dst_net else "disk_w"
+    bytes at both ends instead, each through its own: rx twice for two stores. A hash only
+    reads."""
+    src = "rx" if route.src_net else "disk_r"
+    if route.job == "hash":
+        return (src,)
+    if route.job == "check":
+        return src, "rx" if route.dst_net else "disk_r"
+    return src, "tx" if route.dst_net else "disk_w"
 
 
 def dst_side(route: Route) -> str:
     """The class of requests a route's ops ask of its destination."""
-    return "r" if route.check else "w"
+    return "r" if route.job == "check" else "w"
+
+
+def store_bytes(route: Route) -> tuple[str, ...]:
+    """The stores' byte estimates a route's bytes count against, in byte_dims' order."""
+    src = f"{route.src_ep}|r|bytes"
+    return (src,) if route.job == "hash" else (src, f"{route.dst_ep}|{dst_side(route)}|bytes")
 
 
 def candidate(queue: int, cost: Cost, threads: int, route: Route, model: Model) -> Candidate:
@@ -261,8 +282,7 @@ def candidate(queue: int, cost: Cost, threads: int, route: Route, model: Model) 
     demand = {"cpu": cost.cpu / seconds}
     if cost.moved:
         rate = cost.moved / seconds
-        for key in (*byte_dims(route), f"{route.src_ep}|r|bytes",
-                    f"{route.dst_ep}|{dst_side(route)}|bytes"):
+        for key in (*byte_dims(route), *store_bytes(route)):
             demand[key] = demand.get(key, 0.0) + rate  # a check of a store against itself: 2x
     for key, n in cost.reqs.items():
         if n:

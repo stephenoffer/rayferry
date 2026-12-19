@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -13,7 +14,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 __version__ = "0.1.0"
-__all__ = ["TransferError", "check", "delete", "transfer"]
+__all__ = ["TransferError", "check", "delete", "hashes", "transfer"]
 
 log = logging.getLogger("rayferry")
 
@@ -125,9 +126,8 @@ def transfer(
     Re-running the same command resumes: the paired listing skips finished files and open
     multipart uploads continue from their recorded parts.
     """
-    return _run(src, dst, purge=False, check=False, checksum=False, move=move,
-                overwrite=overwrite, verify=verify, include=include, exclude=exclude,
-                symlinks=symlinks, server_side=server_side, max_gbps=max_gbps,
+    return _run(src, dst, move=move, overwrite=overwrite, verify=verify, include=include,
+                exclude=exclude, symlinks=symlinks, server_side=server_side, max_gbps=max_gbps,
                 src_options=src_options, dst_options=dst_options, state_dir=state_dir,
                 profile=profile, dry_run=dry_run, abort_incomplete=abort_incomplete,
                 progress=progress, min_size=min_size, max_size=max_size, min_age=min_age,
@@ -161,15 +161,11 @@ def delete(
     sent at the rate the store takes, as copies are. dry_run lists and counts, and deletes
     nothing. What went, or would go, is listed in removed.parquet in the state directory.
     """
-    return _run(uri, "memory://rayferry-delete", purge=True, check=False, checksum=False,
-                move=False,
-                overwrite="if-different", verify="size", include=include, exclude=exclude,
-                symlinks="skip", server_side="never", max_gbps=None, src_options=src_options,
-                dst_options=None, state_dir=state_dir, profile=None, dry_run=dry_run,
-                abort_incomplete=False, progress=progress, min_size=min_size,
-                max_size=max_size, min_age=min_age, max_age=max_age, files_from=files_from,
-                max_cpus=max_cpus, mirror=False, max_delete=max_delete,
-                max_connections=max_connections, manifest=False)
+    return _run(uri, "memory://rayferry-delete", command="delete", include=include,
+                exclude=exclude, symlinks="skip", src_options=src_options, state_dir=state_dir,
+                dry_run=dry_run, progress=progress, min_size=min_size, max_size=max_size,
+                min_age=min_age, max_age=max_age, files_from=files_from, max_cpus=max_cpus,
+                max_delete=max_delete, max_connections=max_connections)
 
 
 def check(
@@ -198,29 +194,68 @@ def check(
     alike by size, and by CRC32C where both stores list one. With checksum, those are read at
     both ends, at the rate each store takes, and compared by the CRC32C of their bytes.
     """
-    return _run(src, dst, purge=False, check=True, checksum=checksum, move=False,
-                overwrite="if-different", verify="size", include=include, exclude=exclude,
-                symlinks=symlinks, server_side="never", max_gbps=None, src_options=src_options,
-                dst_options=dst_options, state_dir=state_dir, profile=None, dry_run=False,
-                abort_incomplete=False, progress=progress, min_size=min_size,
-                max_size=max_size, min_age=min_age, max_age=max_age, files_from=files_from,
-                max_cpus=max_cpus, mirror=False, max_delete=None,
-                max_connections=max_connections, manifest=False)
+    return _run(src, dst, command="check", checksum=checksum, include=include,
+                exclude=exclude, symlinks=symlinks, src_options=src_options,
+                dst_options=dst_options, state_dir=state_dir, progress=progress,
+                min_size=min_size, max_size=max_size, min_age=min_age, max_age=max_age,
+                files_from=files_from, max_cpus=max_cpus, max_connections=max_connections)
 
 
-def _run(src: str, dst: str, *, purge: bool, check: bool, checksum: bool, move: bool,
-         overwrite: str, verify: str,
-         include: Sequence[str], exclude: Sequence[str], symlinks: str, server_side: str,
-         max_gbps: float | None, src_options: dict[str, str] | None,
-         dst_options: dict[str, str] | None, state_dir: str | None, profile: str | None,
-         dry_run: bool, abort_incomplete: bool,
-         progress: Callable[[dict[str, Any]], None] | None, min_size: int,
-         max_size: int | None, min_age: float | None, max_age: float | None,
-         files_from: Iterable[str] | None, max_cpus: float | None, mirror: bool,
-         max_delete: int | None, max_connections: int | None, manifest: bool,
-         ) -> dict[str, Any]:
-    """transfer(); with purge, delete(): src is listed against an empty dst, then deleted; with
-    check, check(): nothing is written but the run's state, which is kept apart from copies'."""
+ALGOS = ("crc32c", *sorted(hashlib.algorithms_guaranteed - {"shake_128", "shake_256"}))
+
+
+def hashes(
+    uri: str,
+    *,
+    algos: Sequence[str] = ("crc32c",),
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    symlinks: str = "follow",
+    src_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Digest every file under uri that the filters select, and return the run summary.
+
+    hashes.parquet, in the state directory, gets a row a file: rel, size, mtime, version, and a
+    column of hex digests for each of algos (crc32c, or any of hashlib's, such as md5 and
+    sha256), with crc32c too wherever the store lists one. Files are read at the rate the store
+    takes, and digested as they arrive. A CRC32C the store lists is not read again, and for
+    CRC32C alone large files are read in pieces side by side. With no algos nothing is read:
+    the table is an inventory.
+    """
+    algos = tuple(dict.fromkeys(a.lower() for a in algos))
+    if unknown := [a for a in algos if a not in ALGOS]:
+        raise ValueError(f"unknown digest {', '.join(unknown)}: use any of {', '.join(ALGOS)}")
+    return _run(uri, "memory://rayferry-hash", command="hash", algos=algos, include=include,
+                exclude=exclude, symlinks=symlinks, src_options=src_options,
+                state_dir=state_dir, progress=progress, min_size=min_size, max_size=max_size,
+                min_age=min_age, max_age=max_age, files_from=files_from, max_cpus=max_cpus,
+                max_connections=max_connections)
+
+
+def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
+         algos: tuple[str, ...] = (), move: bool = False, overwrite: str = "if-different",
+         verify: str = "size", include: Sequence[str] = (), exclude: Sequence[str] = (),
+         symlinks: str = "follow", server_side: str = "never", max_gbps: float | None = None,
+         src_options: dict[str, str] | None = None, dst_options: dict[str, str] | None = None,
+         state_dir: str | None = None, profile: str | None = None, dry_run: bool = False,
+         abort_incomplete: bool = False,
+         progress: Callable[[dict[str, Any]], None] | None = None, min_size: int = 0,
+         max_size: int | None = None, min_age: float | None = None,
+         max_age: float | None = None, files_from: Iterable[str] | None = None,
+         max_cpus: float | None = None, mirror: bool = False, max_delete: int | None = None,
+         max_connections: int | None = None, manifest: bool = False) -> dict[str, Any]:
+    """transfer(), or another command: delete() lists src against an empty dst, then deletes
+    it; check() and hash() write nothing but the run's state, which check keeps apart from
+    copies'. hash() lists against an empty dst too."""
     from rayferry import cluster, sync
     from rayferry.backends import open_backend
     from rayferry.backends.base import redact
@@ -233,6 +268,8 @@ def _run(src: str, dst: str, *, purge: bool, check: bool, checksum: bool, move: 
     from rayferry.state import State, default_dir, hold
 
     begun = time.monotonic()
+    purge, check, hashing = (command == c for c in ("delete", "check", "hash"))
+    reads = check or hashing  # and writes nothing
     _check(move, mirror or purge, {"overwrite": overwrite, "verify": verify,
                                    "server_side": server_side, "symlinks": symlinks},
            {"max_cpus": max_cpus, "max_connections": max_connections, "max_gbps": max_gbps,
@@ -252,8 +289,8 @@ def _run(src: str, dst: str, *, purge: bool, check: bool, checksum: bool, move: 
         kind == "file" and target.caps.dirs and target.stat_root() == "dir"))
     if mirror and roots.single:
         raise ValueError("mirror needs a source directory, not a single file")
-    if purge and roots.single:
-        raise ValueError("delete takes a directory or a prefix, not a single file")
+    if (purge or hashing) and roots.single:
+        raise ValueError(f"{command} takes a directory or a prefix, not a single file")
     mode = cluster.connect()
     src_spec, dst_spec = Spec(roots.src, src_opts), Spec(roots.dst, dst_opts)
     source, target = open_backend(src_spec), open_backend(dst_spec)
@@ -266,10 +303,10 @@ def _run(src: str, dst: str, *, purge: bool, check: bool, checksum: bool, move: 
     if dry_run and (move or mirror) and may_be_one(source, target):
         log.warning("source and destination may be one bucket under two names. A real run checks "
                     "that first, but a dry run writes nothing, so it cannot")
-    if not (dry_run or check):
+    if not (dry_run or reads):
         target.mkdir("")
     held, markers = None if dry_run else hold(where), cluster.Markers(
-        write=not (dry_run or check))
+        write=not (dry_run or reads))
     leaving: SystemExit | None = None
     try:
         state = State(where, redact(roots.src), redact(roots.dst),
@@ -282,8 +319,8 @@ def _run(src: str, dst: str, *, purge: bool, check: bool, checksum: bool, move: 
             with open(profile) as f:
                 model.load_json(json.load(f))
         route = make_route(source, target, move, server_side)
-        if check:
-            route = replace(route, check=True)
+        if reads:
+            route = replace(route, job=command, algos=algos)
         dst_posix = local_root(dst_spec) is not None
         key_prefix = roots.dst if dst_posix else target.prefix
         cfg = ScanConfig(
@@ -300,9 +337,9 @@ def _run(src: str, dst: str, *, purge: bool, check: bool, checksum: bool, move: 
         # Between object stores nothing in the listing waits on preflight: list meanwhile.
         early: list[Any] = [scan_task.remote(src_spec, dst_spec, w, cfg) for w in work] if (
             source.caps.seekable and not dst_posix and len(work) == 1 and not purge) else []
-        samples = () if dry_run or purge or check or not source.network else _samples(
+        samples = () if dry_run or purge or reads or not source.network else _samples(
             source, cfg)
-        found = _preflight(src_spec, dst_spec, not (dry_run or purge or check), samples,
+        found = _preflight(src_spec, dst_spec, not (dry_run or purge or reads), samples,
                            move or mirror)
         if dst_posix:
             cfg = replace(cfg, case_insensitive=any(
@@ -340,9 +377,10 @@ def _run(src: str, dst: str, *, purge: bool, check: bool, checksum: bool, move: 
             disp.stopping, leaving = "terminated", exc
         finally:
             disp.close()
+        if hashing:
+            state.write_parquet("hashes.parquet", disp.plan.hashes.parquet())
         summary = _finish(disp, state, model, target, profile, abort_incomplete, dry_run,
-                          ray=mode,
-                          route="delete" if purge else "check" if check else route.name)
+                          ray=mode, route=route.name if command == "copy" else command)
     finally:
         markers.close()
         if held is not None:

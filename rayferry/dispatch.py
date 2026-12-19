@@ -55,6 +55,7 @@ from rayferry.pack import (
     rung,
     short_of,
     slow,
+    store_bytes,
     take_files,
     take_meta,
     take_parts,
@@ -503,13 +504,13 @@ class Dispatcher:
             ray.cancel(other)  # the twin stops between ops; its writes are atomic
         inside = sum(st.s for (_, side, _), st in result.stats.items() if side == "c") if (
             self.route.copy_bytes) else 0.0  # what the kernel copied between two filesystems
-        # A check reads as much at each end, and writes nothing.
-        ins, outs = (result.bytes_read / 2, result.bytes_read / 2) if self.route.check else (
-            result.bytes_read, result.bytes_written)
-        for dim, n in zip(byte_dims(self.route), (ins, outs), strict=True):
+        # A check reads as much at each end, and a hash only reads: neither writes.
+        job, read = self.route.job, result.bytes_read
+        sides = (read,) if job == "hash" else (read / 2, read / 2) if job == "check" else (
+            read, result.bytes_written)
+        for dim, n in zip(byte_dims(self.route), sides, strict=True):
             node.carried[dim] = node.carried.get(dim, 0.0) + n + inside
-        for key, n in ((f"{self.route.src_ep}|r|bytes", ins),
-                       (f"{self.route.dst_ep}|{dst_side(self.route)}|bytes", outs)):
+        for key, n in zip(store_bytes(self.route), sides, strict=True):
             if key in self.ep_res:
                 self.ep_moved[key] = self.ep_moved.get(key, 0.0) + n + inside
         moved = max(result.bytes_read, result.bytes_written)

@@ -10,6 +10,8 @@ summary = rayferry.transfer("s3://source/data", "/mnt/nvme/data", verify="checks
 `check(src, dst, checksum=False, **options)` does what `rayferry check` does, takes the filters,
 `symlinks`, `src_options`, `dst_options`, `state_dir`, `max_cpus`, `max_connections` and
 `progress`, and counts `missing`, `different`, `extra` and `same` in the summary.
+`hashes(uri, algos=("crc32c",), **options)` does what `rayferry hash` does, takes the same
+options as `check` without `dst_options`, and counts the rows of `hashes.parquet` as `hashed`.
 `delete(uri, **options)` does what `rayferry delete` does: it takes `max_delete`, `dry_run`, the
 filters, `src_options`, `state_dir`, `max_cpus`, `max_connections` and `progress`, as below, and
 the summary counts what it deleted as `deleted`.

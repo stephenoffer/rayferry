@@ -85,7 +85,7 @@ def test_what_a_delete_deleted_is_listed(tmp_path: Path) -> None:
     """A move's deleted sources are not: it lists what it copied, with --manifest."""
     state = State(Spec(str(tmp_path / "state")), "s3://a", "memory://b", {})
     ledger = Ledger(state)
-    plan = Plan(cast(Any, SimpleNamespace()), cast(Any, None), state, ledger, move=False,
+    plan = Plan(cast(Any, SimpleNamespace(algos=())), cast(Any, None), state, ledger, move=False,
                 verify=False, listed=True)
     op = Op(OpKind.DELETE, spent=tuple(FileMeta(rel, 1, version="v") for rel in "abc"))
     plan.outcome(op, OpResult(0, Outcome.DONE, kept=(("b", "changed since it was listed"),)))
