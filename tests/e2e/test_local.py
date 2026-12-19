@@ -492,6 +492,67 @@ def test_convert_recompresses_byte_for_byte(tmp_path: Path) -> None:
         assert pa.CompressedInputStream(pa.BufferReader(packed), "zstd").read() == raw
 
 
+def test_pack_then_unpack_gives_back_every_file(tmp_path: Path) -> None:
+    """Shards of about 1 MiB, each sample's files in one, and index.parquet right about where
+    every file is; a rerun writes none; and unpacked, they are the files again."""
+    src, packed, back = tmp_path / "src", tmp_path / "packed", tmp_path / "back"
+    rng, made = random.Random(7), {}
+    for i in range(300):
+        for ext in ("jpg", "json"):
+            made[f"d{i % 3}/s{i:04d}.{ext}"] = rng.randbytes(rng.randrange(0, 20_000))
+    for rel, data in made.items():
+        (src / rel).parent.mkdir(parents=True, exist_ok=True)
+        (src / rel).write_bytes(data)
+    s = rayferry.pack(str(src), str(packed), target_size=MiB, name="train")
+    assert (s["mapped"], s["failed"], s["status"]) == (600, 0, "complete") and s["outputs"] > 3
+    assert sorted(p.name for p in packed.iterdir()) == [  # no empty copies of src's folders
+        "index.parquet", *(f"train-{i:06d}.tar" for i in range(s["outputs"]))]
+    index = pq.read_table(packed / "index.parquet").to_pylist()
+    assert sorted(r["rel"] for r in index) == sorted(made)
+    for r in index:
+        with open(packed / r["shard"], "rb") as f:
+            f.seek(r["offset"])
+            assert f.read(r["size"]) == made[r["rel"]]
+    shard = {r["rel"]: r["shard"] for r in index}
+    assert all(shard[f"d{i % 3}/s{i:04d}.jpg"] == shard[f"d{i % 3}/s{i:04d}.json"]
+               for i in range(300))
+    again = rayferry.pack(str(src), str(packed), target_size=MiB, name="train")
+    assert (again["same"], again["mapped"], again["outputs"]) == (600, 0, 0)
+    u = rayferry.unpack(str(packed), str(back))
+    assert (u["mapped"], u["outputs"], u["failed"]) == (s["outputs"], 600, 0), u[
+        "first_problems"]
+    assert digest(back) == {rel: hashlib.sha256(data).hexdigest() for rel, data in made.items()}
+
+
+def test_compact_joins_a_folder_and_replace_deletes_what_it_joined(tmp_path: Path) -> None:
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    (src / "d").mkdir(parents=True)
+    rows = [{"id": i, "name": f"n{i}"} for i in range(50)]
+    import pyarrow as pa
+
+    for i in range(5):
+        pq.write_table(pa.Table.from_pylist(rows[i * 10:(i + 1) * 10]),
+                       src / "d" / f"p{i}.parquet")
+        (src / "d" / f"l{i}.jsonl.gz").write_bytes(gzip.compress(
+            "".join(json.dumps(r) + "\n" for r in rows[i * 10:(i + 1) * 10]).encode()))
+    (src / "d" / "keep.bin").write_bytes(b"not joined")
+    s = rayferry.compact(str(src), str(dst), replace=True)
+    assert (s["mapped"], s["outputs"], s["failed"]) == (10, 2, 0)
+    [joined] = (dst / "d").glob("part-*.parquet")
+    assert pq.read_table(joined).to_pylist() == rows
+    [lined] = (dst / "d").glob("part-*.jsonl.gz")
+    lines = gzip.decompress(lined.read_bytes()).splitlines()
+    assert [json.loads(line) for line in lines] == rows
+    assert sorted(p.name for p in (src / "d").iterdir()) == ["keep.bin"]
+    # More arrive, and are joined into an output of their own: the first's are not lost.
+    more = [{"id": i, "name": f"n{i}"} for i in range(50, 60)]
+    pq.write_table(pa.Table.from_pylist(more), src / "d" / "p9.parquet")
+    s = rayferry.compact(str(src), str(dst), replace=True)
+    assert (s["mapped"], s["outputs"], s["failed"]) == (1, 1, 0)
+    assert sorted(r["id"] for p in (dst / "d").glob("part-*.parquet")
+                  for r in pq.read_table(p).to_pylist()) == list(range(60))
+
+
 def test_map_of_a_function_keeps_what_it_returns(tmp_path: Path) -> None:
     """A function defined anywhere, shipped to the nodes; with no destination, what it
     returns is the result."""

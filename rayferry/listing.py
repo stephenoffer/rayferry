@@ -16,7 +16,7 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 from rayferry import cluster
 from rayferry.ledger import Ledger
 from rayferry.meta import Spec
-from rayferry.pack import LIMITS, queue_of
+from rayferry.packer import LIMITS, queue_of
 from rayferry.plan import Plan
 from rayferry.scan import ScanConfig, ScanInfo, Work, from_table, scan_task
 

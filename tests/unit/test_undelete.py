@@ -17,7 +17,7 @@ from rayferry.backends.s3 import S3
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome, Spec
 from rayferry.model import Model
-from rayferry.pack import Queues, Route, deletes_candidate
+from rayferry.packer import Queues, Route, deletes_candidate
 from rayferry.plan import Plan
 from rayferry.state import State
 from rayferry.worker import Ctx, Meter, Pace

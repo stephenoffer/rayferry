@@ -32,7 +32,7 @@ from rayferry.meta import (
     TryAgain,
 )
 from rayferry.model import MAP_HELD, Model
-from rayferry.pack import Route, footprint, held_by, op_cost
+from rayferry.packer import Route, footprint, held_by, op_cost
 from rayferry.plan import TOO_BIG, Plan
 from rayferry.scan import ScanConfig, _beside, _Collector, needs_copy
 from rayferry.state import State

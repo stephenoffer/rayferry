@@ -37,7 +37,7 @@ from rayferry.dispatch import Dispatcher
 from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome, Spec, Stats, Unit, UnitResult
 from rayferry.meta import type_key as type_of
 from rayferry.model import PRIORS, Model, endpoint_kind
-from rayferry.pack import STREAM_CHUNK, Route, pipes
+from rayferry.packer import STREAM_CHUNK, Route, pipes
 from rayferry.probe import Counters, Preflight
 from rayferry.scan import ScanConfig
 from rayferry.state import State

@@ -8,7 +8,7 @@ from hypothesis import strategies as st
 from rayferry.backends.base import Caps, GiB, MiB, TiB
 from rayferry.meta import FileMeta, Op, OpKind
 from rayferry.model import Model
-from rayferry.pack import (
+from rayferry.packer import (
     LADDER,
     LIMITS,
     MAX_PART,

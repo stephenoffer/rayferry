@@ -28,7 +28,7 @@ from rayferry.meta import (
     Outcome,
     Scope,
 )
-from rayferry.pack import (
+from rayferry.packer import (
     CHECK_PIECE,
     LIMITS,
     MAP_MOST,
@@ -40,6 +40,7 @@ from rayferry.pack import (
     part_size,
 )
 from rayferry.roots import local_root
+from rayferry.shards import Group, compact_groups, pack_groups
 from rayferry.state import State
 from rayferry.worker import retry_delay
 
@@ -69,6 +70,12 @@ class Plan:
         # rayferry map: a row a file done, with its output's name or what the function returned
         self.results = Rows("rel", "size", "mtime", "version", "output", "result",
                             types={"size": pa.int64(), "mtime": pa.float64()})
+        # rayferry pack and compact: the files, until all are listed and can be grouped; then
+        # each shard's files and where they begin, for index.parquet
+        self.gathered: list[FileMeta] = []
+        self.layout: dict[str, Group] = {}
+        self.index = Rows("rel", "shard", "offset", "size",
+                          types={"offset": pa.int64(), "size": pa.int64()})
         self.route, self.src, self.state, self.ledger = route, src, state, ledger
         self.move, self.verify = move, verify
         self.queues = Queues()
@@ -88,7 +95,7 @@ class Plan:
         return bool(not self.queues.empty() or self.waiting or self.streams or self.lookups)
 
     def empty(self) -> bool:
-        return not self.waits() and not self.deletes
+        return not self.waits() and not self.deletes and not self.gathered
 
     # -- adding work -------------------------------------------------------------------------
 
@@ -143,6 +150,18 @@ class Plan:
         side. A Lambda function is given an object of any size."""
         job = self.route.map
         assert job is not None
+        if job.gather:  # its group is made in memory, as a map's file is read
+            owed = self.owed.pop(f.rel, None)
+            if owed is not None and list(owed) == [f.version, f.size]:
+                # In an output an earlier attempt wrote, which stopped before deleting it.
+                self.ledger.planned(f, -1)
+                self.ledger.counts["same"] += 1
+                self._spend(f)
+            elif f.size > MAP_MOST:
+                self.ledger.settled(f, "failed", TOO_BIG)
+            else:
+                self.gathered.append(f)
+            return
         n = parts(f.rel, f.size, job.split)
         if n:
             self.pieces[f.rel] = ([n], [])
@@ -153,6 +172,20 @@ class Plan:
             self.ledger.settled(f, "failed", TOO_BIG)
         else:
             self.queues.push(Op(OpKind.MAP, f))
+
+    def all_listed(self) -> None:
+        """Every file is listed: rayferry pack and compact group them, an op a group."""
+        job = self.route.map
+        if job is None or not job.gather or not self.gathered:
+            return
+        for g in (pack_groups(self.gathered, job.target, job.name) if job.gather == "pack" else
+                  compact_groups(self.gathered, job.target, job.name, unique=self.move)):
+            out = FileMeta(g.rel, sum(m.size for m in g.members),
+                           mtime=max(m.mtime for m in g.members))  # what it reads, and when
+            if g.offsets:
+                self.layout[g.rel] = g
+            self.queues.push(Op(OpKind.MAP, out, members=g.members))
+        self.gathered = []
 
     def _add_large(self, f: FileMeta) -> None:
         old = self.state.uploads.get(f.rel)
@@ -330,12 +363,15 @@ class Plan:
         """Its row in results.parquet; or tried again later, or failed."""
         f, o = op.file, r.outcome
         assert f is not None
-        if o is Outcome.DONE:
+        if op.members:
+            self._gathered(op, f, r)
+        elif o is Outcome.DONE:
             got = dict(r.attrs)
             self.results.add({"rel": f.rel, "size": f.size, "mtime": f.mtime,
                               "version": f.version, "output": got.get("output"),
                               "result": got.get("result")})
             self.ledger.counts["mapped"] += 1
+            self.ledger.counts["outputs"] += int(got.get("outputs", 0))  # rayferry unpack
             self.ledger.moved(f.size)  # read, or given to a Lambda function
             self.ledger.finished(f)
         elif o in _AGAIN or o is Outcome.FATAL:
@@ -343,6 +379,39 @@ class Plan:
                 self.queues.push(op)  # behind the rest, as Batch Operations redrives
         else:
             self.ledger.settled(f, o.value, r.detail)
+
+    def _gathered(self, op: Op, out: FileMeta, r: OpResult) -> None:
+        """A group's output written, or found newer than its files already: a row for each of
+        them, and pack's index; then a move deletes them. Else tried again, or all failed."""
+        o = r.outcome
+        if o in (Outcome.DONE, Outcome.SKIPPED):
+            done = o is Outcome.DONE
+            self.results.add(*({"rel": m.rel, "size": m.size, "mtime": m.mtime,
+                                "version": m.version, "output": out.rel, "result": None}
+                               for m in op.members))
+            if g := self.layout.pop(out.rel, None):
+                self.index.add(*({"rel": m.rel, "shard": out.rel, "offset": at, "size": m.size}
+                                 for m, at in zip(g.members, g.offsets, strict=True)))
+            for m in op.members:
+                if done:
+                    self.ledger.finished(m)
+                else:
+                    self.ledger.planned(m, -1)
+                if self.move:
+                    self._spend(m)
+            self.ledger.counts["mapped" if done else "same"] += len(op.members)
+            self.ledger.counts["outputs"] += done
+            if done:
+                self.ledger.moved(out.size)
+        elif o in _AGAIN or o is Outcome.FATAL:
+            if self._left(out.rel, 0, o):
+                self.queues.push(op)
+            else:
+                for m in op.members:
+                    self.ledger.settled(m, "failed", r.detail)
+        else:
+            for m in op.members:
+                self.ledger.settled(m, o.value, r.detail)
 
     def _mapped_parts(self, f: FileMeta, done: list[tuple[int, int, OpResult]]) -> None:
         """A row a part, for a file converted in parts, once all of them are."""

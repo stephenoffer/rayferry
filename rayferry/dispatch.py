@@ -34,7 +34,7 @@ from rayferry.ledger import Ledger
 from rayferry.listing import Listing
 from rayferry.meta import WRITES, FileMeta, OpKind, Outcome, StatKey, Unit, UnitResult
 from rayferry.model import Model
-from rayferry.pack import (
+from rayferry.packer import (
     COPY_THREADS,
     LIMITS,
     META,
@@ -784,6 +784,8 @@ class Dispatcher:
                 self.phases.setdefault("list", now - self.started)
             if not self.stopping:
                 self._list()
+                if not self.listing.busy:  # the last files are in: pack and compact group them
+                    self.plan.all_listed()
                 if not self.cfg.dry_run:
                     self._fill(now)
             if not self.nodes and not self.stopping:

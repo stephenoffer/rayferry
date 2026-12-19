@@ -25,7 +25,7 @@ from rayferry.backends import open_backend
 from rayferry.backends.base import Backend, ours, shown, unsafe
 from rayferry.maps import kind_of, outputs
 from rayferry.meta import FileMeta, Spec
-from rayferry.pack import LIMITS, queue_of
+from rayferry.packer import LIMITS, queue_of
 from rayferry.roots import confirm, leads_inside, local_root
 from rayferry.worker import patiently
 
@@ -75,6 +75,7 @@ class ScanConfig:
     restore: bool = False  # rayferry restore: archived objects are planned, the rest readable
     outputs: tuple[str, str, int] | None = None  # rayferry map: suffix, swap, split, as outputs
     formats: tuple[str, ...] | None = None  # rayferry convert: the extensions it reads
+    alone: bool = False  # rayferry pack, compact and unpack: what dst has has no bearing
     case_insensitive: bool = False
     dst_dirs: bool = False  # the destination's names are paths through directories
     max_key: int = 1024
@@ -369,7 +370,9 @@ class _Collector:
 
     def result(self, dst: Backend, cfg: ScanConfig) -> tuple[pa.Table, ScanInfo]:
         info, blocked = self.info, dict[str, str]()
-        if cfg.dst_dirs and not cfg.dry_run and not cfg.check:
+        # Not for pack, compact and unpack, whose outputs are not in their files' folders: each
+        # makes the folders it writes into.
+        if cfg.dst_dirs and not cfg.dry_run and not cfg.check and not cfg.alone:
             for rel_dir in sorted(self.parents):
                 try:
                     dst.mkdir(rel_dir)
@@ -461,6 +464,8 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
 def _beside(dst: Backend, page: Page, work: Work, cfg: ScanConfig) -> list[FileMeta]:
     """The destination's side of a source page, by the cheapest means the store offers. Files
     that cannot be written there are only reported: looking for some of their names fails."""
+    if cfg.alone:  # each output is of many files, or many of one: its run looks for it
+        return []
     files = {f.rel: f for f in page.files if wanted(f.rel, cfg) and not _problem(f, cfg, set())}
     rels = sorted(files)
     if not rels:

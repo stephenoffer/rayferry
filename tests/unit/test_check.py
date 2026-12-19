@@ -12,7 +12,7 @@ from rayferry.backends.posixfs import Posix
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome, Spec
 from rayferry.model import Model
-from rayferry.pack import CHECK_PIECE, Route, candidate, cost_of, files_candidate
+from rayferry.packer import CHECK_PIECE, Route, candidate, cost_of, files_candidate
 from rayferry.plan import Plan
 from rayferry.scan import ScanConfig, _Collector, differs
 from rayferry.state import State

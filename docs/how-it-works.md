@@ -137,7 +137,7 @@ at its estimated limit of requests.
 | Module | Job |
 |---|---|
 | `scan.py`, `listing.py` | Paired listings |
-| `pack.py` | Queues, batches and `num_cpus` |
+| `packer.py` | Queues, batches and `num_cpus` |
 | `model.py` | Request times |
 | `control.py` | Capacity estimates, and pausing bad nodes |
 | `dispatch.py` | The loop that ties these together |

@@ -19,7 +19,7 @@ from typing import Any, Protocol, TypeVar, cast
 import google_crc32c
 import ray
 
-from rayferry import maps
+from rayferry import maps, shards
 from rayferry.backends import open_backend
 from rayferry.backends.base import MISREAD, Backend, Pipes, SourceChanged
 from rayferry.meta import (
@@ -40,7 +40,7 @@ from rayferry.meta import (
     Unit,
     UnitResult,
 )
-from rayferry.pack import LIMITS, PIPED_FROM, STREAM_CHUNK, batch_key, hash_key, pipes
+from rayferry.packer import LIMITS, PIPED_FROM, READERS, STREAM_CHUNK, batch_key, hash_key, pipes
 from rayferry.pipe import Pipe
 from rayferry.roots import RootLost, confirm
 
@@ -309,6 +309,8 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     job = cast(MapJob, x.unit.map)
     if job.remote:
         return _invoke(i, f, job, x)
+    if op.members:
+        return _gather(i, op, f, x, job)
     suffix = job.suffix
     if op.end:  # a part of a line file: its lines, after the file's first if that names columns
         data = _lines(x, f, op.start, op.end, op.end - op.start)
@@ -328,6 +330,8 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
         if isinstance(err.__cause__, maps.TryAgain):
             return OpResult(i, Outcome.RETRY, f"the function asked to try again: {err.__cause__}")
         raise
+    if job.unpacks:  # (name, bytes) for each of an archive's files
+        return _scatter(i, f, got, x)
     if got is None:
         return OpResult(i, Outcome.DONE)
     if not isinstance(got, (bytes, bytearray, memoryview)):
@@ -341,6 +345,74 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     x.meter.timed(x.dst, "w", f.type_key, len(out), x.dst.write, rel, out, {}, made,
                   x.unit.no_clobber, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", rel),))
+
+
+def _gather(i: int, op: Op, out: FileMeta, x: Ctx, job: MapJob) -> OpResult:
+    """A group's files, read READERS at a time, made one output by the function: rayferry pack
+    and compact. Not if the output is there already and newer than every one of them (a
+    shard, at the size it would be): SKIPPED. out's time is the newest of theirs."""
+    if job.overwrite != "always":
+        there = x.meter.timed(x.dst, "m", "head", 0, x.dst.head, out.rel)
+        if there is not None and (job.overwrite == "never" or (
+                there.mtime >= out.mtime and (job.gather != "pack" or there.size == (
+                    shards.tar_size(op.members))))):
+            return OpResult(i, Outcome.SKIPPED)
+    with ThreadPoolExecutor(min(READERS, len(op.members))) as pool:
+        datas = list(pool.map(lambda m: _member(x, m), op.members))
+    fn = maps.Function(job)
+    got = x.meter.timed(fn, "f", out.type_key, out.size, fn, datas, list(op.members))
+    body = bytes(got)
+    crc = _crc(body, x.unit.verify)
+    _folders(x, [out.rel])
+    made = replace(out, size=len(body), crc32c=crc, version=None, sparse=False)
+    x.meter.timed(x.dst, "w", out.type_key, len(body), x.dst.write, out.rel, body, {}, made,
+                  False, crc)
+    return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", out.rel),))
+
+
+def _member(x: Ctx, m: FileMeta) -> bytes:
+    """One of a group's files, tried again as an op is: one throttle must not cost the group
+    every file it has read."""
+    started = time.monotonic()
+    for attempt in range(ATTEMPTS):
+        try:
+            return _read(x, m)[0]
+        except PhaseError as err:
+            delay = retry_delay(attempt, started, err.classified) if (
+                err.classified.retryable and err.classified.scope is not Scope.RUN) else None
+            if delay is None or attempt == ATTEMPTS - 1:
+                raise
+            x.meter.failed(err)
+            time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
+def _scatter(i: int, f: FileMeta, got: Any, x: Ctx) -> OpResult:
+    """rayferry unpack: each of an archive's files, written READERS at a time beside it."""
+    folder = f.rel.rpartition("/")[0]
+    files = [(f"{folder}/{name}" if folder else name, bytes(data)) for name, data in got]
+    _folders(x, [rel for rel, _ in files])
+
+    def put(item: tuple[str, bytes]) -> None:
+        rel, body = item
+        crc = _crc(body, x.unit.verify)
+        made = replace(f, rel=rel, size=len(body), crc32c=crc, version=None, sparse=False)
+        x.meter.timed(x.dst, "w", made.type_key, len(body), x.dst.write, rel, body, {}, made,
+                      x.unit.no_clobber, crc)
+
+    if files:
+        with ThreadPoolExecutor(min(READERS, len(files))) as pool:
+            list(pool.map(put, files))
+    return OpResult(i, Outcome.DONE, attrs=(("result", f"{len(files)} files"),
+                                            ("outputs", str(len(files)))))
+
+
+def _folders(x: Ctx, rels: list[str]) -> None:
+    """Where a store has folders, those these files go in: a file there is written only into
+    one that is there."""
+    if x.dst.caps.dirs:
+        for folder in sorted({rel.rpartition("/")[0] for rel in rels} - {""}):
+            x.meter.timed(x.dst, "m", "mkdir", 0, x.dst.mkdir, folder)
 
 
 RESULT_MOST = 4096  # characters of a function's result kept for results.parquet

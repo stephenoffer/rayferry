@@ -28,6 +28,11 @@ the files done as `mapped`. A function raises `rayferry.TryAgain` to have a file
 `convert(src, dst, to=..., compression="", level=None, row_group_size=None, max_side=None,
 split_size=256 MiB, **options)` does what `rayferry convert` does, and takes the same options as
 `map` with a destination.
+`pack(src, dst, target_size=1 GiB, name="shard", overwrite="if-different", **options)`,
+`compact(src, dst, target_size=1 GiB, name="part", compression="", level=None, replace=False,
+overwrite="if-different", **options)` and `unpack(src, dst, **options)` do what `rayferry
+pack`, `compact` and `unpack` do, take the same options as `map` with a destination, and count
+files as `mapped` and what they wrote as `outputs`.
 `delete(uri, **options)` does what `rayferry delete` does: it takes `max_delete`, `dry_run`, the
 filters, `src_options`, `state_dir`, `max_cpus`, `max_connections` and `progress`, as below, and
 the summary counts what it deleted as `deleted`.

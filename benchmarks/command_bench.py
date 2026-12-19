@@ -118,6 +118,7 @@ def not_rewritten(uri: str) -> int:
 
 MAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "map_bench.py")
 CONVERT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "convert_bench.py")
+GROUPS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pack_bench.py")
 TO = ["parquet"]  # what convert makes, from --to
 
 
@@ -139,6 +140,20 @@ def raydata_convert(src: str, out: str, include: str) -> list[str]:
     return [sys.executable, CONVERT, "raydata", TO[0], src, out, "--include", include]
 
 
+def grouped(method: str, what: str) -> Any:
+    def cmd(src: str, out: str, include: str) -> list[str]:
+        extra = ["--state-dir", f"/tmp/rayferry-{what}-{uuid.uuid4().hex}"] if (
+            method == "rayferry") else []
+        return [sys.executable, GROUPS, method, what, src, out, "--include", include, *extra]
+    return cmd
+
+
+def bytes_in(uri: str) -> int:
+    fs, root = pafs.FileSystem.from_uri(uri)
+    return sum(f.size or 0 for f in fs.get_file_info(pafs.FileSelector(
+        root, recursive=True, allow_not_found=True)) if f.type == pafs.FileType.File)
+
+
 def rows_in(uri: str) -> int:
     """The rows of every Parquet file under uri, from their footers."""
     fs, root = pafs.FileSystem.from_uri(uri)
@@ -149,7 +164,9 @@ METHODS = {"delete": {"rayferry": rayferry, "s5cmd": s5cmd, "rclone": rclone},
            "check": {"rayferry": rayferry_check, "rclone": rclone_check},
            "rewrite": {"rayferry": rayferry_rewrite, "rclone": rclone_settier},
            "map": {"rayferry": rayferry_map, "raydata": raydata_map},
-           "convert": {"rayferry": rayferry_convert, "raydata": raydata_convert}}
+           "convert": {"rayferry": rayferry_convert, "raydata": raydata_convert},
+           "pack": {m: grouped(m, "pack") for m in ("rayferry", "raydata")},
+           "compact": {m: grouped(m, "compact") for m in ("rayferry", "raydata")}}
 ENV = {**os.environ, "RCLONE_S3_PROVIDER": "AWS", "RCLONE_S3_ENV_AUTH": "true",
        "RCLONE_S3_REGION": os.environ.get("AWS_REGION", "us-east-1")}
 
@@ -196,15 +213,21 @@ def mapped(command: str, method: str, src: str, dst: str, include: str, made: in
     """A function or conversion over what include selects, into a new folder: left is what has
     no output; to Parquet, the rows written instead."""
     out = own_folder(src, dst)
-    tables = command == "convert" and TO[0] == "parquet"
+    tables = command == "compact" or (command == "convert" and TO[0] == "parquet")
     try:
         code, seconds, summary = timed(METHODS[command][method](src, out, include))
-        got = rows_in(out) if tables else count(out)
+        outputs, wrote = count(out), bytes_in(out)
+        got = rows_in(out) if tables else outputs
     finally:
         wipe(out)
-    left = 0 if tables else made - got
+    if tables:
+        left = 0  # rows short of the most any run wrote, once all have run
+    elif command == "pack":  # shards hold all their files' bytes: fewer is some lost
+        left = 0 if wrote >= size else made
+    else:
+        left = made - got
     return {"method": method, "exit": code, "seconds": seconds, "objects": made, "left": left,
-            "rows": got if tables else None,
+            "rows": got if tables else None, "outputs": outputs, "bytes_out": wrote,
             "per_s": round((made - left) / seconds) if seconds else None,
             "gb_per_s": round(size / seconds / 1e9, 2) if seconds else None, "summary": summary}
 
@@ -237,7 +260,7 @@ def main() -> None:
         first = copy(args.src, args.dst, "--include", args.include)
         pair = (first, copy(first, args.dst))
         made = count(first)
-    elif args.command in ("map", "convert"):
+    elif args.command in ("map", "convert", "pack", "compact"):
         sizes = objects(args.src, args.include)
         made, size = len(sizes), sum(sizes.values())
     rows = []
@@ -249,7 +272,7 @@ def main() -> None:
                     row = {"method": method, "exit": code, "seconds": seconds, "objects": made,
                            "left": 0, "per_s": round(made / seconds) if seconds else None,
                            "summary": summary}
-                elif args.command in ("map", "convert"):
+                elif args.command in ("map", "convert", "pack", "compact"):
                     row = mapped(args.command, method, args.src, args.dst, args.include, made,
                                  size)
                 else:

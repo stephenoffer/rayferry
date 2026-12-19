@@ -175,7 +175,7 @@ def op_cost(op: Op, route: Route, model: Model) -> OpCost:
     if op.kind in BATCHED:
         return delete_cost(op, route, model)
     if op.kind is OpKind.MAP:
-        return map_cost(size, tkey, route, model)
+        return map_cost(size, tkey, route, model, len(op.members) or 1)
     if op.kind is OpKind.RESTORE:  # one request that changes the object
         t, c = model.predict(route.src_ep, "u", "restore", 0)
         return t, c, 0, 0, ((f"{route.src_ep}|w", 1),)
@@ -265,23 +265,30 @@ class Candidate:
     ops: list[Op] = field(default_factory=list)  # filled when the unit is taken
 
 
-def map_cost(size: int, tkey: str, route: Route, model: Model) -> OpCost:
+READERS = 16  # a group's files are read, and an archive's written, this many at a time
+UNPACKED = 256 << 10  # the size an archive's files are guessed at, to count their writes
+
+
+def map_cost(size: int, tkey: str, route: Route, model: Model, n: int = 1) -> OpCost:
     """A file given to a map's function: read whole, the function run on it in the thread, and
-    what it returns written. A Lambda function is one request, and moves nothing here."""
+    what it returns written. A group's n files are read READERS at a time, and an archive's
+    files written so. A Lambda function is one request, and moves nothing here."""
     job = route.map
     assert job is not None
     if job.remote:
         t, c = model.predict(job.endpoint, "w", tkey, size)
         return t, c, 0, 0, ((f"{job.endpoint}|w", 1),)
     out, held = model.map_ratios(job.endpoint, min(queue_of(size), len(LIMITS) - 1))
-    tr, cr = model.predict(route.src_ep, "r", tkey, size)
+    tr, cr = model.predict(route.src_ep, "r", tkey, size // n)
     tf, cf = model.predict(job.endpoint, "f", tkey, size)
-    reqs: Requests = ((f"{route.src_ep}|r", 1),)
+    reqs: Requests = ((f"{route.src_ep}|r", n),)
+    tr, cr = tr * n / min(n, READERS), cr * n
     if not job.writes:
         return tr + tf, cr + cf, size, int(size * held), reqs
-    tw, cw = model.predict(route.dst_ep, "w", tkey, int(size * out))
-    return (tr + tf + tw, cr + cf + cw, size, int(size * held),
-            (*reqs, (f"{route.dst_ep}|w", 1)))
+    k = max(1, size // UNPACKED) if job.unpacks else 1
+    tw, cw = model.predict(route.dst_ep, "w", tkey, int(size * out) // k)
+    return (tr + tf + tw * k / min(k, READERS), cr + cf + cw * k, size, int(size * held),
+            (*reqs, (f"{route.dst_ep}|w", k)))
 
 
 def hash_key(tkey: str, algos: tuple[str, ...]) -> str:

@@ -73,7 +73,7 @@ class Ledger:
                                        "special": 0, "listed": 0, "deleted": 0, "removed": 0,
                                        "missing": 0, "different": 0, "extra": 0, "hashed": 0,
                                        "restoring": 0, "already_restoring": 0, "mapped": 0,
-                                       "undeleted": 0}
+                                       "undeleted": 0, "outputs": 0}
         self.failures = Rows("rel", "outcome", "detail")
         self.removed = Rows("rel")  # what a sync deleted at the destination, or would
         self.rows: list[dict[str, Any]] = []

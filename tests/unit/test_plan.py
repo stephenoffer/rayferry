@@ -24,7 +24,7 @@ from rayferry.meta import (
     Scope,
     Spec,
 )
-from rayferry.pack import Route
+from rayferry.packer import Route
 from rayferry.plan import MAX_LOSSES, MAX_TRIES, Plan
 from rayferry.scan import FILTERED
 from rayferry.state import State

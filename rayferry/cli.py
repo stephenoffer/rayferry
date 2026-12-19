@@ -18,13 +18,16 @@ from rayferry import (
     TransferError,
     __version__,
     check,
+    compact,
     convert,
     delete,
     hashes,
+    pack,
     restore,
     rewrite,
     transfer,
     undelete,
+    unpack,
 )
 from rayferry import map as map_files
 from rayferry.formats import TARGETS
@@ -161,12 +164,42 @@ def _parser() -> argparse.ArgumentParser:
     v.add_argument("--dst-opt", type=pair, action="append", default=[], metavar="KEY=VALUE",
                    help="an option for the destination store")
     v.add_argument("--dry-run", action="store_true", help="list and count, convert nothing")
+    pk = sub.add_parser("pack", help="pack every file under SRC into tar shards in DST, as "
+                        "WebDataset reads them")
+    cp = sub.add_parser("compact", help="join the files of each folder under SRC into fewer, "
+                        "larger ones in DST")
+    for c in (pk, cp):
+        c.add_argument("src")
+        c.add_argument("dst")
+        c.add_argument("--target-size", type=size, default=1 << 30, metavar="SIZE",
+                       help="end an output once it holds this much (default: 1G; at most 1G)")
+        c.add_argument("--overwrite", choices=("never", "if-different", "always"),
+                       default="if-different",
+                       help="if-different: write only outputs that are missing or older than "
+                            "one of their files")
+        c.add_argument("--dst-opt", type=pair, action="append", default=[], metavar="KEY=VALUE",
+                       help="an option for the destination store")
+        c.add_argument("--dry-run", action="store_true", help="list and count, write nothing")
+    pk.add_argument("--name", default="shard", help="shards are NAME-000000.tar and on")
+    cp.add_argument("--name", default="part", help="outputs are NAME-00000 and on, in each "
+                    "folder, with their files' extensions")
+    cp.add_argument("--compression", default="", help="inside the Parquet files made")
+    cp.add_argument("--level", type=int, help="the compression's level")
+    cp.add_argument("--replace", action="store_true",
+                    help="delete each file from SRC once its output is written")
+    un = sub.add_parser("unpack", help="write every file of every tar or zip archive under SRC "
+                        "to DST")
+    un.add_argument("src")
+    un.add_argument("dst")
+    un.add_argument("--dst-opt", type=pair, action="append", default=[], metavar="KEY=VALUE",
+                    help="an option for the destination store")
+    un.add_argument("--dry-run", action="store_true", help="list and count, write nothing")
     d = sub.add_parser("delete", help="delete everything under URI that the filters select")
     d.add_argument("uri")
     d.add_argument("--max-delete", type=int, metavar="N",
                    help="delete nothing if there are more than N files")
     d.add_argument("--dry-run", action="store_true", help="list and count, delete nothing")
-    for c in (k, h, w, r, u, m, v, d):
+    for c in (k, h, w, r, u, m, v, pk, cp, un, d):
         c.add_argument("--state-dir", help="where run state goes (a path or URI)")
         c.add_argument("--max-cpus", type=float,
                        help="most Ray CPUs to hold across the cluster (default: all free)")
@@ -305,6 +338,20 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
                 split_size=args.split_size, overwrite=args.overwrite, symlinks=args.symlinks,
                 dry_run=args.dry_run, dst_options=dict(args.dst_opt), state_dir=args.state_dir,
                 max_cpus=args.max_cpus, max_connections=args.max_connections, **common)
+        elif args.command in ("pack", "compact"):
+            more = {"name": args.name} if args.command == "pack" else {
+                "name": args.name, "compression": args.compression, "level": args.level,
+                "replace": args.replace}
+            summary = (pack if args.command == "pack" else compact)(
+                args.src, args.dst, target_size=args.target_size, overwrite=args.overwrite,
+                symlinks=args.symlinks, dry_run=args.dry_run, dst_options=dict(args.dst_opt),
+                state_dir=args.state_dir, max_cpus=args.max_cpus,
+                max_connections=args.max_connections, **more, **common)
+        elif args.command == "unpack":
+            summary = unpack(args.src, args.dst, symlinks=args.symlinks, dry_run=args.dry_run,
+                             dst_options=dict(args.dst_opt), state_dir=args.state_dir,
+                             max_cpus=args.max_cpus, max_connections=args.max_connections,
+                             **common)
         elif args.command == "delete":
             summary = delete(args.uri, max_delete=args.max_delete, dry_run=args.dry_run,
                              state_dir=args.state_dir, max_cpus=args.max_cpus,
@@ -354,6 +401,8 @@ def describe(s: dict[str, Any], command: str = "copy") -> str:
                        if s.get("failed") else "")
     if command in ("map", "convert"):
         return _mapped(s, command)
+    if command in ("pack", "compact", "unpack"):
+        return _grouped(s, command)
     if command == "hash":
         line = (f"rayferry: hashed {s['hashed']:,} files ({s['bytes'] / 1e9:,.1f} GB read) in "
                 f"{s['seconds']:,.0f} s; see {s['state_dir']}/hashes.parquet")
@@ -405,6 +454,21 @@ def _checked(s: dict[str, Any]) -> str:
     line = (f"rayferry: checked {s['same'] + s['missing'] + s['different']:,} files in "
             f"{s['seconds']:,.0f} s: ") + (", ".join(found) if found else "all alike")
     return line + (f"; see {s['state_dir']}/failures.parquet" if found else "")
+
+
+def _grouped(s: dict[str, Any], command: str) -> str:
+    if s.get("dry_run"):
+        return (f"rayferry: would {command} {s['files_planned']:,} files "
+                f"({s['bytes_planned'] / GB:,.1f} GB)")
+    made = {"pack": "shards", "compact": "files", "unpack": "files"}[command]
+    what = "archives" if command == "unpack" else "files"
+    line = (f"rayferry: {command}ed {s['mapped']:,} {what} ({s['bytes'] / GB:,.1f} GB) into "
+            f"{s['outputs']:,} {made} in {s['seconds']:,.0f} s")
+    if s.get("same"):
+        line += f"; {s['same']:,} were in {made} already"
+    if s.get("failed"):
+        line += f"; {s['failed']:,} failed: see {s['state_dir']}/failures.parquet"
+    return line
 
 
 def _mapped(s: dict[str, Any], command: str = "map") -> str:

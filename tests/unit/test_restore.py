@@ -16,7 +16,7 @@ from rayferry.backends.s3 import S3
 from rayferry.ledger import Ledger
 from rayferry.meta import RESTORING, FileMeta, Op, OpKind, OpResult, Outcome, Spec
 from rayferry.model import Model
-from rayferry.pack import Route, byte_dims, op_cost, store_bytes
+from rayferry.packer import Route, byte_dims, op_cost, store_bytes
 from rayferry.plan import Plan
 from rayferry.scan import ScanConfig, _Collector
 from rayferry.state import State

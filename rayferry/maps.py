@@ -18,7 +18,7 @@ from typing import Any
 from urllib.parse import quote
 
 from rayferry.backends.base import classify_os, http_class
-from rayferry.meta import Classified, FileMeta, Kind, MapJob, Scope, TryAgain
+from rayferry.meta import Classified, Kind, MapJob, Scope, TryAgain
 
 COMPRESSED = (".gz", ".bz2", ".xz", ".zst", ".lz4", ".br", ".snappy")  # taken off with the type
 LINED = (".csv", ".tsv", ".jsonl", ".ndjson", ".json")  # convert splits these at line ends
@@ -102,7 +102,7 @@ class Function:
     def __init__(self, job: MapJob) -> None:
         self.fn, self.kw, self.endpoint = load(job.fn), dict(job.args), job.endpoint
 
-    def __call__(self, data: bytes, meta: FileMeta) -> Any:
+    def __call__(self, data: Any, meta: Any) -> Any:  # a group's: lists of each
         return self.fn(data, meta, **self.kw)
 
     @staticmethod

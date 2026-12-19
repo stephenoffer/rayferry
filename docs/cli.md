@@ -10,6 +10,9 @@ rayferry hash URI [options]         digest every file under URI into hashes.parq
 rayferry map SRC [DST] --fn M:F     give every file under SRC to a Python function
 rayferry map SRC --lambda ARN       give every S3 object under SRC to an AWS Lambda function
 rayferry convert SRC DST --to FMT   convert every table, compressed file or image under SRC
+rayferry pack SRC DST [options]     pack every file under SRC into tar shards, as WebDataset reads
+rayferry unpack SRC DST [options]   write every file of every tar or zip archive under SRC
+rayferry compact SRC DST [options]  join each folder's small Parquet or line files into fewer
 rayferry rewrite URI --set K=V      copy every object under URI onto itself, changed
 rayferry restore URI [options]      ask for the archived objects under URI to be readable
 rayferry undelete URI [options]     bring back what was deleted under URI
@@ -74,6 +77,21 @@ Recompress gzipped logs as zstd, and shrink photos to WebP at most 1,024 pixels 
 ```bash
 rayferry convert s3://ours/logs s3://ours/logs-zst --to zstd
 rayferry convert s3://ours/photos s3://ours/thumbs --to webp --max-side 1024 --level 80
+```
+
+Pack a million training images and their labels into WebDataset shards of 1 GB, then unpack
+them onto a node's disk:
+
+```bash
+rayferry pack s3://ours/images s3://ours/shards --name train
+rayferry unpack s3://ours/shards /mnt/local/images
+```
+
+Join a table's small Parquet files into files of about 1 GB, and delete the small ones once
+they are in:
+
+```bash
+rayferry compact s3://lake/events s3://lake/events-compact --max-size 64M --replace
 ```
 
 Run a Lambda function written for S3 Batch Operations on every object, with no manifest, job or
@@ -309,6 +327,63 @@ Conversions are where a node's CPUs, not its network, set the pace. The model le
 format's cost per byte, so units are sized for the CPUs a conversion takes. `results.parquet`
 has a row for each output, and the summary counts files as `mapped`.
 
+## Packing, unpacking and compacting
+
+These make one output of many files, or many of one. `pack` and `compact` wait for the listing
+to end, then group the files in sorted order, so a rerun makes the same outputs of the same
+files. Each output is made in memory, of files read 16 at a time: up to `--target-size`
+(1 GiB at most) or 10,000 files, whichever comes first. A file over 1 GiB fails.
+
+`rayferry pack SRC DST` writes tar shards that WebDataset reads, `shard-000000.tar` and on. The
+files of one sample, those whose paths match up to the first dot of the name (`a/x.jpg`,
+`a/x.json`, `a/x.seg.png`), always go in the same shard, which can take a shard past
+`--target-size`. `DST/index.parquet` has a row for each file: `rel`, `shard`, and the
+`offset` and `size` of its bytes there, so any file can be read with a ranged read. A rerun
+writes only the shards that are missing, older than one of their files, or of another size. A
+file added in the middle changes the shards after it.
+
+`rayferry unpack SRC DST` writes every file in every archive under SRC: tar, compressed with any
+codec Rayferry reads (`.tar.gz`, `.tgz`, `.tar.zst` and so on), and zip. An archive's files go
+to DST under its folder: `a/b.tar` holding `c/d.jpg` makes `DST/a/c/d.jpg`. Folders, links and
+devices in an archive are left out, and a file named twice is the last one, as `tar -x` leaves
+it. An archive that names a file outside its folder (`../x`, `/etc/x`) fails, and nothing of
+it is written. Archives are read whole: one over 1 GiB fails. A rerun unpacks every archive
+again.
+
+`rayferry compact SRC DST` joins the files of each folder that are of one kind into fewer,
+in the same folder of DST, named `part-00000` and on with their extensions:
+
+| Files | Joined |
+|---|---|
+| Parquet | Row after row into Parquet, compressed with `--compression` (snappy if not given). Their columns must match. |
+| CSV, TSV | One after another, compressed as they were. Each must start with the same first line, which the output has once. |
+| JSON Lines, text (`.txt`), logs (`.log`) | One after another, compressed as they were, each ending with a line break. |
+
+Other files are left out: copy them with `rayferry copy`. `--max-size 64M` picks out the
+small files, the ones worth joining. A rerun writes only outputs that are missing or older than
+one of their files. A file added with a time older than its group's output, as `cp -p` and
+`rsync -t` keep, is not noticed: run with `--overwrite always` after such a copy.
+
+With `--replace`, each file is deleted once its output is written, and outputs are named for
+the files in them: `part-` and 16 hexadecimal digits that change if any of those files does.
+So a later run, of files that arrived since, writes outputs of its own and never over an
+earlier run's, whose files are gone. A run that stopped while deleting deletes the rest of an
+output's files when run again with the same `--state-dir`, without joining them again.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--target-size SIZE` | `1G` | End an output once it holds this much. At most `1G`. |
+| `--name NAME` | `shard`, `part` | What outputs are called before their number. |
+| `--overwrite if-different\|always\|never` | `if-different` | `always` writes every output again; `never` leaves any that is there. |
+| `--replace` | | `compact`: delete each file from SRC once its output is written, as `move` does. |
+| `--compression C`, `--level N` | | `compact`: for the Parquet files it writes. |
+| `--dst-opt`, `--dry-run` | | As for `map`. |
+
+They also take the filters, `--symlinks`, `--max-cpus`, `--max-connections` and `--state-dir`.
+`results.parquet` has a row for each file, with the output it went into, and the summary
+counts files as `mapped` and outputs as `outputs`. The driver holds a row for each file until
+the listing ends: a few hundred bytes each.
+
 ## Rewriting
 
 `rayferry rewrite URI --set KEY=VALUE` copies every object the filters select onto itself,
@@ -420,7 +495,7 @@ is in a bucket, or in a shared folder without file locks, nothing stops it: give
 | `summary.json` | The last run's summary |
 | `failures.parquet` | Every path with a problem, and why: not copied (failed, vanished, kept changing, or not a regular file), or copied but not deleted as `move` or `sync` should. Only present when there is something to list. |
 | `hashes.parquet` | `rayferry hash`: a row a file, with its digests |
-| `results.parquet` | `rayferry map` and `convert`: a row a file done (a part, for a file in parts), with its output's name or what the function returned |
+| `results.parquet` | `rayferry map`, `convert`, `pack`, `compact` and `unpack`: a row a file done (a part, for a file in parts), with its output's name or what the function returned |
 | `removed.parquet` | Every path `sync` deleted at the destination, or `delete` deleted. After a dry run, or when `--max-delete` stopped it, what it would have deleted. |
 | `copied-*.parquet` | With `--manifest`: every file copied, its size, version, CRC32C if one was computed, and the time. A resumed run adds its own. A run that is killed outright can leave out the last 5 minutes. |
 | `uploads.json` | Open multipart uploads and the parts that have arrived, for resume |

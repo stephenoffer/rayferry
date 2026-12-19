@@ -21,7 +21,7 @@ from rayferry import worker
 from rayferry.backends.base import PIECE, ChecksumMismatch, SourceChanged
 from rayferry.backends.posixfs import Posix
 from rayferry.meta import Classified, FileMeta, Kind, Op, OpKind, Outcome, Spec
-from rayferry.pack import PIPED_FROM
+from rayferry.packer import PIPED_FROM
 from rayferry.pipe import DEPTH, Abandoned, Pipe, WrongLength
 from rayferry.worker import Ctx, Meter, Pace, PhaseError, TokenBucket
 

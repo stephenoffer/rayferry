@@ -155,6 +155,7 @@ class Op:
     check: bool = False  # DELETE: by an earlier attempt, so look at the copies first
     mirror: bool = False  # DELETE: at the destination, what the source lacks: look there first
     algos: tuple[str, ...] = ()  # HASH: the digests to make, crc32c or hashlib's names
+    members: tuple[FileMeta, ...] = ()  # MAP of a group: the files of the output file names
 
 
 @dataclass(slots=True)
@@ -197,6 +198,11 @@ class MapJob:
     writes: bool = False  # bytes it returns are written to the destination
     run: str = ""  # this run's id: the job id a Lambda function is given
     split: int = 0  # rayferry convert: line files over so many bytes go in parts of it
+    gather: str = ""  # rayferry pack or compact: files are grouped so, each group one output
+    target: int = 0  # and an output ends once it holds so many bytes
+    name: str = ""  # its name, before -NNNNN
+    unpacks: bool = False  # rayferry unpack: the function returns (name, bytes) for each file
+    overwrite: str = "if-different"  # of a group's output: newer than its files is done
 
     @property
     def remote(self) -> bool:

@@ -14,8 +14,8 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 __version__ = "0.1.0"
-__all__ = ["TransferError", "TryAgain", "check", "convert", "delete", "hashes", "map",
-           "restore", "rewrite", "transfer", "undelete"]
+__all__ = ["TransferError", "TryAgain", "check", "compact", "convert", "delete", "hashes", "map",
+           "pack", "restore", "rewrite", "transfer", "undelete", "unpack"]
 
 from rayferry.meta import TryAgain
 
@@ -519,6 +519,151 @@ def convert(
                 max_connections=max_connections)
 
 
+GROUP = 1 << 30  # pack's and compact's outputs, and the most unpack reads whole
+
+
+def pack(
+    src: str,
+    dst: str,
+    *,
+    target_size: int = GROUP,
+    name: str = "shard",
+    overwrite: str = "if-different",
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    symlinks: str = "follow",
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    dst_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Pack every file under src that the filters select into tar shards in dst, as WebDataset
+    reads them, and return the run summary. Files go in sorted order into name-000000.tar and
+    on, a shard of about target_size bytes or 10,000 files, the files of a sample (the path up
+    to the first dot of the name) always in one shard. dst/index.parquet says where each file's
+    bytes begin in its shard. A rerun writes only shards that are missing, older than one of
+    their files, or of another size; adding a file moves the shards after it.
+    """
+    from rayferry.meta import MapJob
+
+    _grouped(target_size, name, overwrite)
+    job = MapJob("rayferry.shards:tar", "fn://rayferry.shards.tar", writes=True, gather="pack",
+                 target=target_size, name=name, overwrite=overwrite)
+    return _run(src, dst, command="pack", map_job=job, include=include, exclude=exclude,
+                symlinks=symlinks, src_options=src_options, dst_options=dst_options,
+                state_dir=state_dir, dry_run=dry_run, progress=progress, min_size=min_size,
+                max_size=max_size, min_age=min_age, max_age=max_age, files_from=files_from,
+                max_cpus=max_cpus, max_connections=max_connections)
+
+
+def compact(
+    src: str,
+    dst: str,
+    *,
+    target_size: int = GROUP,
+    name: str = "part",
+    compression: str = "",
+    level: int | None = None,
+    replace: bool = False,
+    overwrite: str = "if-different",
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    symlinks: str = "follow",
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    dst_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Join the files of each folder under src into fewer, of about target_size bytes or
+    10,000 files, in the same folder of dst, and return the run summary. Parquet files become
+    Parquet, compressed as compression says (snappy if not); their columns must match. Line
+    files (CSV, TSV, JSON Lines, text and logs) of one kind and compression become one of
+    them, a CSV's first line once. Outputs are named name-00000 with their files' extensions.
+    Other files are left out: max_size picks the small ones. replace deletes each file from src
+    once its output is written, as a move does; outputs are then named name-<16 hexadecimal
+    digits of their files' names, sizes and times>, so a later run never writes over them.
+    """
+    from rayferry.formats import check
+    from rayferry.meta import MapJob
+    from rayferry.shards import JOINS
+
+    _grouped(target_size, name, overwrite)
+    check("parquet", compression, level)
+    args = {"compression": compression, "level": "" if level is None else str(level)}
+    job = MapJob("rayferry.shards:join", "fn://rayferry.shards.join",
+                 tuple(sorted((k, v) for k, v in args.items() if v)), writes=True,
+                 gather="compact", target=target_size, name=name, overwrite=overwrite)
+    return _run(src, dst, command="compact", map_job=job, formats=JOINS, move=replace,
+                include=include, exclude=exclude, symlinks=symlinks, src_options=src_options,
+                dst_options=dst_options, state_dir=state_dir, dry_run=dry_run,
+                progress=progress, min_size=min_size, max_size=max_size, min_age=min_age,
+                max_age=max_age, files_from=files_from, max_cpus=max_cpus,
+                max_connections=max_connections)
+
+
+def unpack(
+    src: str,
+    dst: str,
+    *,
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    symlinks: str = "follow",
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    dst_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Write every file of every tar archive (compressed or not) and zip archive under src to
+    dst, under the archive's folder: a/b.tar's c/d.jpg to dst/a/c/d.jpg. Returns the run
+    summary. Each archive is read whole: one over 1 GiB fails. A rerun unpacks every archive
+    again.
+    """
+    from rayferry.meta import MapJob
+    from rayferry.shards import ARCHIVES
+
+    job = MapJob("rayferry.shards:unpack", "fn://rayferry.shards.unpack", writes=True,
+                 unpacks=True)
+    return _run(src, dst, command="unpack", map_job=job, formats=ARCHIVES, include=include,
+                exclude=exclude, symlinks=symlinks, src_options=src_options,
+                dst_options=dst_options, state_dir=state_dir, dry_run=dry_run,
+                progress=progress, min_size=min_size, max_size=max_size, min_age=min_age,
+                max_age=max_age, files_from=files_from, max_cpus=max_cpus,
+                max_connections=max_connections)
+
+
+def _grouped(target_size: int, name: str, overwrite: str) -> None:
+    if not 1 << 20 <= target_size <= GROUP:
+        raise ValueError("target_size must be from 1 MiB to 1 GiB: an output is made in memory")
+    if not name or "/" in name or name in (".", ".."):
+        raise ValueError(f"name must be a file name's start, not {name!r}")
+    if overwrite not in ("if-different", "never", "always"):
+        raise ValueError(f"overwrite must be if-different, never or always, not {overwrite!r}")
+
+
 def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
          algos: tuple[str, ...] = (), restore_as: tuple[int, str] = (0, ""), move: bool = False,
          overwrite: str = "if-different",
@@ -540,17 +685,19 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     from rayferry.backends import open_backend
     from rayferry.backends.base import redact
     from rayferry.dispatch import Dispatcher
-    from rayferry.meta import Spec
+    from rayferry.meta import FileMeta, Spec
     from rayferry.model import Model
     from rayferry.plan import make_route
     from rayferry.roots import local_root, may_be_one
     from rayferry.scan import ScanConfig, scan_task, starts
     from rayferry.state import State, default_dir, hold
+    from rayferry.worker import patiently
 
     begun = time.monotonic()
     purge, check, hashing, restoring, undoing = (
         command == c for c in ("delete", "check", "hash", "restore", "undelete"))
-    mapping = command in ("map", "convert")
+    mapping = command in ("map", "convert", "pack", "compact", "unpack")
+    alone = mapping and bool(map_job.gather or map_job.unpacks)  # outputs of other names
     applying = mapping and not map_job.writes  # results alone, or a Lambda function
     reads = check or hashing or restoring or applying  # and writes nothing at the destination
     one_sided = purge or hashing or restoring or undoing or applying  # lists against nothing
@@ -633,8 +780,8 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
             reserved=reserved, single=roots.single, dry_run=dry_run, move=move,
             mirror=mirror, purge=purge, check=check, checksum=checksum, restore=restoring,
             outputs=(map_job.suffix, map_job.swap, map_job.split) if mapping and (
-                map_job.writes) else None,
-            formats=formats,
+                map_job.writes and not alone) else None,
+            formats=formats, alone=alone,
             keep_class=(dst_options or {}).get("storage_class", "").lower() if (
                 command == "rewrite" and set(dst_options or {}) == {"storage_class"}) else "",
             dst_dirs=target.caps.dirs, max_key=target.caps.key_limit,
@@ -697,6 +844,9 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
             state.write_parquet("hashes.parquet", disp.plan.hashes.parquet())
         if mapping and not dry_run:
             state.write_parquet("results.parquet", disp.plan.results.parquet())
+        if command == "pack" and not dry_run and (index := disp.plan.index.parquet()):
+            patiently(target, target.write, "index.parquet", index, {},
+                      FileMeta("index.parquet", len(index)), False, None)
         summary = _finish(disp, state, model, target, profile, abort_incomplete, dry_run,
                           ray=mode, route=route.name if command == "copy" else command)
     finally:

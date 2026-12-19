@@ -18,7 +18,7 @@ from rayferry.cluster import Node, NodeInfo, new_node
 from rayferry.dispatch import Dispatcher, Flight
 from rayferry.meta import FileMeta, OpResult, Outcome, Spec, Stats, UnitResult
 from rayferry.model import Model
-from rayferry.pack import RANGE, STREAM_CHUNK, Route, memory_for, threads_in
+from rayferry.packer import RANGE, STREAM_CHUNK, Route, memory_for, threads_in
 from rayferry.probe import Preflight
 from rayferry.scan import ScanConfig, Work
 from rayferry.state import State

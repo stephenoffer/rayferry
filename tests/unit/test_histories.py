@@ -14,7 +14,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
-from rayferry import pack, plan, scan, worker
+from rayferry import packer, plan, scan, worker
 from rayferry.backends import open_backend
 from rayferry.backends.base import MiB
 from rayferry.backends.posixfs import Posix
@@ -35,7 +35,7 @@ Pick = Callable[[list[Any]], Any]
 def large_from_one_mib() -> Iterator[None]:
     """Files of 2 MiB are split up as those of 256 MiB are."""
     with pytest.MonkeyPatch.context() as patch:
-        for module in (pack, plan, scan, worker):
+        for module in (packer, plan, scan, worker):
             patch.setattr(module, "LIMITS", (4, 64, 1024, MiB))
         patch.setattr(plan, "COPY_WHOLE", MiB)
         yield
