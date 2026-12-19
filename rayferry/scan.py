@@ -143,8 +143,8 @@ def by_folder(b: Backend, first: str, last: str, hi: str | None) -> list[tuple[s
     the rest, and one task listed it page by page while the others found nothing. The names
     only divide the range, so whatever they are, every key is still listed once.
 
-    folders_after(rel_dir, after): the folders directly under rel_dir that hold keys sorting
-    after `after`, each ending in "/", as many as one request returns. S3 and GCS have it."""
+    folders_after(rel_dir, after): the folders directly under rel_dir whose names, ending in
+    "/", sort after `after`, as many as one request returns. S3 and GCS have it."""
     found, rel_dir, ask = set[str](), parent(last), getattr(b, "folders_after", None)
     while ask is not None:
         found.update(patiently(b, ask, rel_dir, last))

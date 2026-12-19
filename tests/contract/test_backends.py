@@ -294,13 +294,15 @@ def test_ranged_listing(store: Backend) -> None:
 
 @every("seekable")
 def test_the_folders_past_a_key_are_named(store: Backend) -> None:
-    """Where a listing splits the rest of a range: the folders that hold keys after a key."""
+    """Where a listing splits the rest of a range: the folders whose names sort after a key.
+    Not the folder that holds the key: S3, GCS and their local servers all leave it out, though
+    a/0/y in it sorts after a/0/x."""
     for key in ("a/0/x", "a/0/y", "a/1/x", "a/2/x", "b/0/x", "c"):
         put(store, key, b"x")
     folders = cast(Any, store).folders_after  # only stores listed by range have it
-    assert folders("a", "a/0/x") == ["a/0/", "a/1/", "a/2/"]  # a/0 holds a/0/y too
+    assert folders("a", "a/0/x") == ["a/1/", "a/2/"]
     assert folders("a", "a/1/x") == ["a/2/"]
-    assert folders("", "a/1/x") == ["a/", "b/"]
+    assert folders("", "a/1/x") == ["b/"]
     assert folders("b", "b/0/x") == []
 
 

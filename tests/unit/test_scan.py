@@ -286,8 +286,9 @@ class Listed:
     def folders_after(self, rel_dir: str, after: str) -> list[str]:
         self.requests += 1
         base = f"{rel_dir}/" if rel_dir else ""
-        return sorted({base + n[len(base):].partition("/")[0] + "/" for n in self.names
-                       if n.startswith(base) and n > after and "/" in n[len(base):]})
+        found = {base + n[len(base):].partition("/")[0] + "/" for n in self.names
+                 if n.startswith(base) and "/" in n[len(base):]}
+        return sorted(f for f in found if f > after)  # as S3 and GCS: not the one holding it
 
 
 def rounds(store: Any, first: int, budget: int) -> tuple[list[str], int]:
