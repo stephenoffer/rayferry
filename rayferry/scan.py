@@ -410,11 +410,39 @@ def starts(b: Backend, cfg: ScanConfig) -> list[Work]:
     if cfg.single:  # just the keys around that name
         return [Work(lo=cfg.single[:-1], hi=cfg.single, ranged=True)]
     if cfg.files is None:
-        return [Work(dirs=("",), ranged=True, budget=FIRST)]
+        return [Work(lo=lo, hi=hi, ranged=True, budget=FIRST) for lo, hi in _spans(cfg)]
     names = sorted(n for n in cfg.files if shown(n) == n  # others no key can be
                    and len(f"{b.prefix}/{n}".encode()) <= b.caps.key_limit)
     return [Work(names=tuple(names[i:i + NAMES]), ranged=True)
             for i in range(0, len(names), NAMES)]
+
+
+def _spans(cfg: ScanConfig) -> list[tuple[str, str | None]]:
+    """The ranges of keys that hold every name the include patterns can match: those that begin
+    with each pattern's fixed beginning, or all keys where a pattern begins with a wildcard.
+    --include 'test_0000*' in a folder of 100,000 listed all of them to find 10,000: 10 s."""
+    begins = sorted({re.split(r"[*?[]", p, maxsplit=1)[0] for p in cfg.include})
+    if not begins or not begins[0]:
+        return [("", None)]
+    kept = [b for i, b in enumerate(begins) if not any(b.startswith(a) for a in begins[:i])]
+    spans: list[tuple[str, str | None]] = []
+    lo = ""
+    for b in kept:
+        hi = _past(b)
+        spans.append((max(_before(b), lo), hi))
+        if hi is None:
+            break
+        lo = hi  # where the last one ended: no key is listed twice
+    return spans
+
+
+def _past(prefix: str) -> str | None:
+    """A key after every key that begins with prefix, and before every other key after them."""
+    head = prefix.rstrip(chr(0x10FFFF))
+    if not head:
+        return None
+    nxt = ord(head[-1]) + 1
+    return head[:-1] + chr(0xE000 if 0xD800 <= nxt <= 0xDFFF else nxt)  # no surrogate halves
 
 
 def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],

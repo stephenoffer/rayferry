@@ -313,6 +313,41 @@ def test_the_first_listing_is_one_page_and_what_it_hands_back_lists_more(
     assert firsts[0] <= (10 if ranged else 3000 // 7 + 1)  # a folder comes whole
 
 
+def _listed(store: Any, cfg: ScanConfig) -> list[str]:
+    todo, seen = starts(store, cfg), list[str]()
+    while todo:
+        seen += [f.rel for page in pages(store, todo.pop(), cfg, todo) for f in page.files]
+    return seen
+
+
+def test_an_include_lists_only_the_keys_its_fixed_beginning_can_match() -> None:
+    """--include 'test_0000*' in a folder of 100,000 listed all of them to find 10,000: 10 s."""
+    store = Listed([f"k/test_{i:06d}" for i in range(100_000)])
+    assert len(_listed(store, replace(CFG, include=("k/test_00*",)))) == 10_000
+    assert len(_listed(store, replace(CFG, include=("k/test_00*", "k/test_09*")))) == 20_000
+    assert len(_listed(store, replace(CFG, include=("*/test_00*",)))) == 100_000  # all of them
+
+
+ALPHABET = "ab/~\x7f\xe9"  # around _before's edges
+
+
+@settings(max_examples=400, deadline=None)
+@given(st.lists(st.text(ALPHABET, min_size=1, max_size=5), unique=True),
+       st.lists(st.tuples(st.text(ALPHABET, max_size=3), st.sampled_from(["", "*", "?*", "[a~]"])),
+                min_size=1, max_size=3))
+def test_the_ranges_an_include_lists_hold_each_file_it_matches_once(
+        names: list[str], patterns: list[tuple[str, str]]) -> None:
+    """Each range begins a little before its prefix: with 'a*' and 'b*', the key 'a~x' could
+    have been in both."""
+    cfg = replace(CFG, include=tuple(a + b for a, b in patterns))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("rayferry.scan.FIRST", 2)  # and the ranges are split as they are listed
+        patch.setattr("rayferry.scan.BUDGET", 4)
+        seen = _listed(Listed(names), cfg)
+    assert len(seen) == len(set(seen))
+    assert {n for n in seen if wanted(n, cfg)} == {n for n in names if wanted(n, cfg)}
+
+
 class Throttled(Listed):
     """A store listed by key range that refuses its first requests with a SlowDown."""
 
