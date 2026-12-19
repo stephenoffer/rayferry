@@ -67,6 +67,7 @@ class ScanConfig:
     dry_run: bool = False
     move: bool = False
     mirror: bool = False
+    purge: bool = False  # rayferry delete: what is listed is deleted, not copied
     case_insensitive: bool = False
     dst_dirs: bool = False  # the destination's names are paths through directories
     max_key: int = 1024

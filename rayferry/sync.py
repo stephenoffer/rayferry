@@ -1,4 +1,5 @@
-"""Mirroring: delete what the destination has and the source lacks, once a copy has finished.
+"""Deleting by listing: what the destination has and the source lacks, once a copy has finished
+(sync), or everything under a URI that the filters select (rayferry delete).
 
 The source lacks a name only when looking for that name finds nothing. A FIFO, an archived
 object or a link is there, though it was not copied; a name behind a directory that cannot be
@@ -95,6 +96,61 @@ def mirror(disp: Any, max_delete: int | None) -> None:
                       f"stopped after deleting {ledger.counts['removed']:,} files: {exc}")
 
 
+def purge(disp: Any, max_delete: int | None) -> None:
+    """rayferry delete: list everything under the source that the filters select, then delete
+    it, each file only as it was listed; or count it, in a dry run. Nothing goes until the whole
+    listing is in, so that more than max_delete files means none at all."""
+    cfg = disp.cfg if disp.cfg.files is None else ray.put(disp.cfg)
+    ledger, args = disp.ledger, (disp.src.spec, cfg)
+    count = 0
+    tables: list[Any] = []
+    todo: list[Any] = [Work(dirs=("",), ranged=disp.src.caps.seekable, budget=BUDGET)]
+    try:
+        for (table, _), found in _everywhere(disp, _listed, todo, args):
+            todo += found.work
+            count += found.count
+            for rel, why in found.unsure.items():
+                ledger.record(rel, "special", why)
+            if found.count:
+                tables.append(table)
+        if max_delete is not None and count > max_delete:
+            ledger.record("(delete)", "failed", f"would delete {count:,} files, more than "
+                          f"--max-delete {max_delete:,}: nothing deleted")
+        elif not disp.cfg.dry_run:
+            _delete(disp, tables, mirror=False)
+            return
+        else:
+            ledger.counts["deleted"] = count
+        for ref in tables:  # not deleted, but said
+            table: Any = ray.get(ref)
+            ledger.removed.add(*table.select(["rel"]).to_pylist())
+            disp.listing.unseen.difference_update(table["rel"].to_pylist())
+    except (RayError, RootLost) as exc:
+        ledger.record("(delete)", "failed",
+                      f"stopped after deleting {ledger.counts['deleted']:,} files: {exc}")
+
+
+@ray.remote(num_returns=2)
+def _listed(src: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Table, Found]:
+    """List one piece of what is to be deleted: the files the filters select. An archived object
+    is deleted as any other; a link, what it leads to, and a folder that cannot be read are
+    not, nor the driver's marker. A local folder is listed only where it is the driver's: a
+    node's own disk at that path holds other files."""
+    confirm(src)
+    s = open_backend(src)
+    found, files = Found(), list[FileMeta]()
+    mark = src.seen.mark if src.seen else ""
+    for page in pages(s, work, cfg, found.work, s.caps.seekable or local_root(src) is not None):
+        for f in page.files:
+            if f.special and f.special != "archived":
+                found.unsure[f.rel] = f"{f.special}: not deleted"
+            elif f.rel != mark and wanted(f.rel, cfg) and fits(f, cfg):
+                files.append(f)
+    confirm(src)  # an unmounted folder lists as empty: what it found then is not evidence
+    found.count = len(files)
+    return to_table(files), found
+
+
 def _everywhere(disp: Any, task: Any, todo: list[Any], args: tuple[Any, ...],
                 ) -> Iterator[tuple[Any, Any]]:
     """Run a task on each item of todo, which may grow meanwhile, on the nodes that passed
@@ -169,30 +225,34 @@ def _compare(src: Spec, dst: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Tabl
     return to_table(extra), found
 
 
-def _delete(disp: Any, tables: list[Any]) -> None:
+def _delete(disp: Any, tables: list[Any], mirror: bool = True) -> None:
     """Delete what the listing found, unless it has changed since, as ops of the dispatcher's:
-    the plan counts what went (Plan._unmirrored). Before December 2026 two tasks a node deleted
-    batch after batch, with no estimate of what the store takes and deaf to its throttles."""
+    the plan counts what went (Plan._unmirrored, or Plan._deleted). Before December 2026 two
+    tasks a node deleted batch after batch, with no estimate of what the store takes and deaf
+    to its throttles."""
     if not tables:
         return
-    batch, held, ledger = disp.dst.caps.delete_batch, list[FileMeta](), disp.ledger
+    store, where = (disp.dst, "at the destination: ") if mirror else (disp.src, "")
+    held, ledger = list[FileMeta](), disp.ledger
     for i, ref in enumerate(tables):
         files = from_table(ray.get(ref))
         disp.listing.unseen.difference_update(f.rel for f in files)  # in --files-from
         for f in files:
             if f.version is None:
-                ledger.record(f.rel, "failed", f"at the destination: {UNVERSIONED}")
+                ledger.record(f.rel, "failed", f"{where}{UNVERSIONED}")
             else:
                 held.append(f)
         if len(held) >= HELD or i == len(tables) - 1:
-            for at in range(0, len(held), batch):
+            batch = store.caps.delete_batch
+            for n in range(0, len(held), batch):
                 disp.plan.queues.meta.append(
-                    Op(OpKind.DELETE, spent=tuple(held[at:at + batch]), mirror=True))
+                    Op(OpKind.DELETE, spent=tuple(held[n:n + batch]), mirror=mirror))
             held = []
             disp.run([])
             if disp.stopping:
-                ledger.record("(mirror)", "failed", f"stopped after deleting "
-                              f"{ledger.counts['removed']:,} files: {disp.stopping}")
+                done = ledger.counts["removed" if mirror else "deleted"]
+                ledger.record("(mirror)" if mirror else "(delete)", "failed",
+                              f"stopped after deleting {done:,} files: {disp.stopping}")
                 return
 
 

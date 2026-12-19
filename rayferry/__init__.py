@@ -13,7 +13,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 __version__ = "0.1.0"
-__all__ = ["TransferError", "transfer"]
+__all__ = ["TransferError", "delete", "transfer"]
 
 log = logging.getLogger("rayferry")
 
@@ -125,6 +125,63 @@ def transfer(
     Re-running the same command resumes: the paired listing skips finished files and open
     multipart uploads continue from their recorded parts.
     """
+    return _run(src, dst, purge=False, move=move, overwrite=overwrite, verify=verify,
+                include=include, exclude=exclude, symlinks=symlinks, server_side=server_side,
+                max_gbps=max_gbps, src_options=src_options, dst_options=dst_options,
+                state_dir=state_dir, profile=profile, dry_run=dry_run,
+                abort_incomplete=abort_incomplete, progress=progress, min_size=min_size,
+                max_size=max_size, min_age=min_age, max_age=max_age, files_from=files_from,
+                max_cpus=max_cpus, mirror=mirror, max_delete=max_delete,
+                max_connections=max_connections, manifest=manifest)
+
+
+def delete(
+    uri: str,
+    *,
+    max_delete: int | None = None,
+    dry_run: bool = False,
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    src_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Delete every file under uri that the filters select, and return the run summary.
+
+    The whole listing comes first: with more than max_delete files, nothing is deleted. Each
+    file is deleted only as it was listed: one changed or written since stays, and says so.
+    Links are not followed, nor deleted. Empty directories of a local disk stay. Deletes are
+    sent at the rate the store takes, as copies are. dry_run lists and counts, and deletes
+    nothing. What went, or would go, is listed in removed.parquet in the state directory.
+    """
+    return _run(uri, "memory://rayferry-delete", purge=True, move=False,
+                overwrite="if-different", verify="size", include=include, exclude=exclude,
+                symlinks="skip", server_side="never", max_gbps=None, src_options=src_options,
+                dst_options=None, state_dir=state_dir, profile=None, dry_run=dry_run,
+                abort_incomplete=False, progress=progress, min_size=min_size,
+                max_size=max_size, min_age=min_age, max_age=max_age, files_from=files_from,
+                max_cpus=max_cpus, mirror=False, max_delete=max_delete,
+                max_connections=max_connections, manifest=False)
+
+
+def _run(src: str, dst: str, *, purge: bool, move: bool, overwrite: str, verify: str,
+         include: Sequence[str], exclude: Sequence[str], symlinks: str, server_side: str,
+         max_gbps: float | None, src_options: dict[str, str] | None,
+         dst_options: dict[str, str] | None, state_dir: str | None, profile: str | None,
+         dry_run: bool, abort_incomplete: bool,
+         progress: Callable[[dict[str, Any]], None] | None, min_size: int,
+         max_size: int | None, min_age: float | None, max_age: float | None,
+         files_from: Iterable[str] | None, max_cpus: float | None, mirror: bool,
+         max_delete: int | None, max_connections: int | None, manifest: bool,
+         ) -> dict[str, Any]:
+    """transfer(); or with purge, delete(): src is listed against an empty dst, then deleted."""
     from rayferry import cluster, sync
     from rayferry.backends import open_backend
     from rayferry.backends.base import redact
@@ -137,8 +194,8 @@ def transfer(
     from rayferry.state import State, default_dir, hold
 
     begun = time.monotonic()
-    _check(move, mirror, {"overwrite": overwrite, "verify": verify, "server_side": server_side,
-                          "symlinks": symlinks},
+    _check(move, mirror or purge, {"overwrite": overwrite, "verify": verify,
+                                   "server_side": server_side, "symlinks": symlinks},
            {"max_cpus": max_cpus, "max_connections": max_connections, "max_gbps": max_gbps,
             "max_delete": max_delete, "min_size": min_size, "max_size": max_size,
             "min_age": min_age, "max_age": max_age})
@@ -156,6 +213,8 @@ def transfer(
         kind == "file" and target.caps.dirs and target.stat_root() == "dir"))
     if mirror and roots.single:
         raise ValueError("mirror needs a source directory, not a single file")
+    if purge and roots.single:
+        raise ValueError("delete takes a directory or a prefix, not a single file")
     mode = cluster.connect()
     src_spec, dst_spec = Spec(roots.src, src_opts), Spec(roots.dst, dst_opts)
     source, target = open_backend(src_spec), open_backend(dst_spec)
@@ -187,7 +246,7 @@ def transfer(
         cfg = ScanConfig(
             overwrite=overwrite, run_start=state.start, resumed=state.resumed, skip=skip,
             reserved=reserved, single=roots.single, dry_run=dry_run, move=move,
-            mirror=mirror,
+            mirror=mirror, purge=purge,
             dst_dirs=target.caps.dirs, max_key=target.caps.key_limit,
             dst_prefix_bytes=len(key_prefix.encode("utf-8", "surrogateescape")) + 1,
             max_object=target.caps.max_object,
@@ -197,9 +256,9 @@ def transfer(
         source, target = open_backend(src_spec), open_backend(dst_spec)
         # Between object stores nothing in the listing waits on preflight: list meanwhile.
         early: list[Any] = [scan_task.remote(src_spec, dst_spec, w, cfg) for w in work] if (
-            source.caps.seekable and not dst_posix and len(work) == 1) else []
-        samples = () if dry_run or not source.network else _samples(source, cfg)
-        found = _preflight(src_spec, dst_spec, not dry_run, samples, move or mirror)
+            source.caps.seekable and not dst_posix and len(work) == 1 and not purge) else []
+        samples = () if dry_run or purge or not source.network else _samples(source, cfg)
+        found = _preflight(src_spec, dst_spec, not (dry_run or purge), samples, move or mirror)
         if dst_posix:
             cfg = replace(cfg, case_insensitive=any(
                 pf.case_insensitive for _, _, pf in found.values()))
@@ -221,7 +280,10 @@ def transfer(
             if not disp.nodes:
                 raise TransferError("no node passed preflight: " + "; ".join(
                     problems or ["none answered"]))
-            disp.run([] if early else work)
+            if purge:
+                sync.purge(disp, max_delete)
+            else:
+                disp.run([] if early else work)
             if mirror and not disp.stopping:
                 sync.mirror(disp, max_delete)
             if not disp.stopping:  # else there may be more that was never listed
@@ -234,7 +296,7 @@ def transfer(
         finally:
             disp.close()
         summary = _finish(disp, state, model, target, profile, abort_incomplete, dry_run,
-                          ray=mode, route=route.name)
+                          ray=mode, route="delete" if purge else route.name)
     finally:
         markers.close()
         if held is not None:

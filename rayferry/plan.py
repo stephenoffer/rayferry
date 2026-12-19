@@ -32,9 +32,11 @@ _AGAIN = (Outcome.RETRY, Outcome.LOST, Outcome.DENIED)
 class Plan:
     def __init__(self, route: Route, src: Backend, state: State, ledger: Ledger, move: bool,
                  verify: bool, covers: Callable[[str, int], bool] = lambda rel, size: True,
-                 refused: Callable[[FileMeta], str] = lambda f: "") -> None:
+                 refused: Callable[[FileMeta], str] = lambda f: "", listed: bool = False,
+                 ) -> None:
         self.covers = covers  # whether this run's filters take in a file of this name and size
         self.refused = refused  # why one that has changed is not to be copied any more, or ""
+        self.listed = listed  # what is deleted goes in removed.parquet: rayferry delete
         self.route, self.src, self.state, self.ledger = route, src, state, ledger
         self.move, self.verify = move, verify
         self.queues = Queues()
@@ -365,6 +367,8 @@ class Plan:
         elif r.outcome is Outcome.DONE:
             self.ledger.counts["deleted"] += len(op.spent) - len(r.kept)
             kept = dict(r.kept)
+            if self.listed:
+                self.ledger.removed.add(*({"rel": f.rel} for f in op.spent if f.rel not in kept))
             for rel, why in kept.items():
                 self.ledger.record(rel, "delete-failed", why)
             for f in op.spent:  # a rerun tries the others again, unless it copies them first

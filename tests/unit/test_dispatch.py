@@ -535,7 +535,7 @@ def test_a_node_that_joins_and_never_answers_is_given_up(monkeypatch: pytest.Mon
     nodes = Nodes(monkeypatch, {"good": OK, "dead": NodeDiedError("gone"), "hung": None})
     d, _ = learner()
     d.src = d.dst = SimpleNamespace(spec=None)
-    d.cfg = cast(Any, SimpleNamespace(dry_run=False, move=False, mirror=True))
+    d.cfg = cast(Any, SimpleNamespace(dry_run=False, move=False, mirror=True, purge=False))
     d.joining, d.rejected = {}, {}
     d.samples = ()
     clock = [1000.0]

@@ -5,6 +5,7 @@ rayferry copy SRC DST [options]     copy what DST lacks or has differently
 rayferry move SRC DST [options]     copy, then delete each source file once its copy is safe
 rayferry sync SRC DST [options]     copy, then delete what DST has and SRC lacks
 rayferry scan SRC [options]         list SRC and report what a copy would move
+rayferry delete URI [options]       delete everything under URI that the filters select
 ```
 
 ## Recipes
@@ -34,9 +35,16 @@ Copy a list of files:
 rayferry copy s3://ours/raw /mnt/nvme/raw --files-from wanted.txt
 ```
 
+Delete last month's logs, but nothing at all if there turn out to be more than a million:
+
+```bash
+rayferry delete s3://ours/logs --include '*.log' --min-age 30d --dry-run
+rayferry delete s3://ours/logs --include '*.log' --min-age 30d --max-delete 1000000
+```
+
 ## Choosing files
 
-These work with every command, including `scan`.
+These work with every command, including `scan` and `delete`.
 
 | Option | Meaning |
 |---|---|
@@ -45,7 +53,7 @@ These work with every command, including `scan`.
 | `--min-size SIZE`, `--max-size SIZE` | Only files in this range. Units are binary: `512`, `64K`, `1.5G`, `10MiB`. |
 | `--min-age AGE`, `--max-age AGE` | Only files last modified at least, or at most, this long ago: `30s`, `15m`, `2h`, `7d`, `1w`. |
 | `--files-from FILE` | Only the paths in FILE, one per line, relative to SRC. `-` reads stdin and `#` starts a comment: write `./#name` for a name that begins with one. Spaces around a line are dropped. Only their folders, or in S3 and Google Cloud Storage their names, are looked up, not all of SRC. A path that is not a file there is named in `failures.parquet` and counted as `vanished` in the summary, and the exit code stays 0. `sync` deletes such a path at DST, if DST has it, and then counts it only as `removed`. |
-| `--symlinks follow\|skip` | Default `follow`. Links to directories are never followed, so there are no loops. |
+| `--symlinks follow\|skip` | Default `follow`. Links to directories are never followed, so there are no loops. `delete` has no such option: it follows no link, and deletes none. |
 | `--src-opt KEY=VALUE` | An option for the source store. See [stores](stores.md). |
 
 Globs match the whole path relative to SRC, and `*` also matches `/`. So `*.parquet` finds Parquet
@@ -103,6 +111,28 @@ To see which files would go, run with `--dry-run`. The first ten are in the summ
 `first_removed`, and all of them are in `removed.parquet` in the [state
 directory](#state-directory).
 
+## Deleting
+
+`rayferry delete URI` lists everything under URI first, and deletes nothing until the listing is
+done. Then it deletes each file only as it was listed: a file written or changed since stays, and
+is named in `failures.parquet`. It takes the [filters](#choosing-files) and these options:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--max-delete N` | no cap | If more than N files would be deleted, delete none. |
+| `--dry-run` | | List and count, and delete nothing. |
+| `--max-cpus N`, `--max-connections N` | all free CPUs, no cap | As for [copying](#copying). |
+| `--state-dir PATH_OR_URI` | `~/.rayferry/<hash>` | Where the run keeps its [state](#state-directory). |
+
+Deletes are sent as copies are: in batches the store takes at once, a few at a time, at the rate the
+store is estimated to take, and slower when it says so. S3 counts each name in a batch against the
+3,500 changes a second it allows a prefix. Archived objects are deleted like any other. Links,
+whatever they lead to, and folders that can't be read stay, and are counted as `special`. Empty
+folders on a local disk stay too. URI must be a folder or a prefix, not a single file. Whatever went,
+or after a dry run or a refusal would have gone, is in `removed.parquet` in the state directory, and
+the first ten in the summary under `first_removed`. The exit code is 1 if anything failed or
+`--max-delete` stopped it.
+
 ## Output
 
 | Option | Meaning |
@@ -133,7 +163,7 @@ is in a bucket, or in a shared folder without file locks, nothing stops it: give
 |---|---|
 | `summary.json` | The last run's summary |
 | `failures.parquet` | Every path with a problem, and why: not copied (failed, vanished, kept changing, or not a regular file), or copied but not deleted as `move` or `sync` should. Only present when there is something to list. |
-| `removed.parquet` | Every path `sync` deleted at the destination. After a dry run, or when `--max-delete` stopped it, what it would have deleted. |
+| `removed.parquet` | Every path `sync` deleted at the destination, or `delete` deleted. After a dry run, or when `--max-delete` stopped it, what it would have deleted. |
 | `copied-*.parquet` | With `--manifest`: every file copied, its size, version, CRC32C if one was computed, and the time. A resumed run adds its own. A run that is killed outright can leave out the last 5 minutes. |
 | `uploads.json` | Open multipart uploads and the parts that have arrived, for resume |
 | `pending.json` | Source files a move has still to delete, and uploads still to abort |

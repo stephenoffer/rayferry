@@ -15,7 +15,7 @@ import pyarrow.parquet as pq
 import pytest
 import ray
 
-from rayferry import TransferError, transfer
+from rayferry import TransferError, delete, transfer
 from rayferry.backends.base import MiB
 from rayferry.model import Model
 
@@ -327,3 +327,33 @@ def test_a_run_told_to_stop_still_writes_its_summary(tmp_path: Path) -> None:
     summary = json.loads((tmp_path / "state" / "summary.json").read_text())
     assert (summary["status"], summary["stopped"]) == ("stopped", "terminated")
     assert "finished" not in json.loads((tmp_path / "state" / "run.json").read_text())
+
+
+def test_delete_removes_only_what_the_filters_select(tmp_path: Path) -> None:
+    """After a dry run that changes nothing, and a refusal: a limit below what it found."""
+    root, outside = tmp_path / "data", tmp_path / "outside"
+    for rel in ("a", "keep/b", "logs/x.log"):
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(rel)
+    outside.mkdir()
+    (outside / "o").write_text("not under the root")
+    (root / "linked").symlink_to(outside)
+
+    def left() -> list[str]:
+        return sorted(os.path.relpath(os.path.join(top, name), root)
+                      for top, dirs, files in os.walk(root) for name in files + dirs
+                      if not os.path.isdir(os.path.join(top, name))
+                      or os.path.islink(os.path.join(top, name)))
+
+    def remove(**kw: Any) -> dict[str, Any]:
+        return delete(str(root), exclude=["logs/*"], **kw)
+
+    trial = remove(dry_run=True)
+    assert trial["deleted"] == 2 and left() == ["a", "keep/b", "linked", "logs/x.log"]
+    refused = remove(max_delete=1)
+    assert refused["status"] == "partial" and refused["deleted"] == 0 and len(left()) == 4
+    done = remove(max_delete=2)
+    assert done["status"] == "complete" and done["deleted"] == 2 and done["special"] == 1
+    assert left() == ["linked", "logs/x.log"] and (outside / "o").exists()
+    removed = pq.read_table(os.path.join(done["state_dir"], "removed.parquet"))
+    assert sorted(removed["rel"].to_pylist()) == ["a", "keep/b"]

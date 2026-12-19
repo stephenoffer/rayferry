@@ -58,6 +58,9 @@ jobs:
           .venv/bin/python examples/report_progress.py /tmp/src /tmp/copy && diff -r /tmp/src /tmp/copy
           .venv/bin/python examples/sync_safely.py /tmp/src /tmp/dst --yes
           test -f /tmp/dst/a && test ! -e /tmp/dst/gone
+          touch -d '40 days ago' /tmp/dst/a
+          .venv/bin/python examples/delete_old_files.py /tmp/dst --yes
+          test ! -e /tmp/dst/a && test -f /tmp/dst/logs/b
       - name: Ray job
         env:
           PACKAGE: "rayferry[s3] @ git+https://github.com/${{ github.repository }}@${{ github.sha }}"

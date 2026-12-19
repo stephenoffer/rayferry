@@ -12,7 +12,7 @@ import sys
 import time
 from typing import IO, Any
 
-from rayferry import TransferError, __version__, transfer
+from rayferry import TransferError, __version__, delete, transfer
 
 GB = 1e9
 SIZES = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40, "p": 1 << 50}
@@ -75,10 +75,21 @@ def _parser() -> argparse.ArgumentParser:
         if name == "sync":
             c.add_argument("--max-delete", type=int, metavar="N",
                            help="delete nothing if the mirror would delete more than N files")
-    for c in sub.choices.values():
+    d = sub.add_parser("delete", help="delete everything under URI that the filters select")
+    d.add_argument("uri")
+    d.add_argument("--max-delete", type=int, metavar="N",
+                   help="delete nothing if there are more than N files")
+    d.add_argument("--dry-run", action="store_true", help="list and count, delete nothing")
+    d.add_argument("--state-dir", help="where run state goes (a path or URI)")
+    d.add_argument("--max-cpus", type=float,
+                   help="most Ray CPUs to hold across the cluster (default: all free)")
+    d.add_argument("--max-connections", type=int, metavar="N",
+                   help="most connections to delete with across the cluster")
+    for name, c in sub.choices.items():
         c.add_argument("--include", action="append", default=[], metavar="GLOB")
         c.add_argument("--exclude", action="append", default=[], metavar="GLOB")
-        c.add_argument("--symlinks", choices=("follow", "skip"), default="follow")
+        if name != "delete":  # which follows no link: what it leads to is not under URI
+            c.add_argument("--symlinks", choices=("follow", "skip"), default="follow")
         c.add_argument("--min-size", type=size, default=0, help="skip smaller files (64K, 1G)")
         c.add_argument("--max-size", type=size, help="skip larger files")
         c.add_argument("--min-age", type=duration, help="skip files modified more recently (15m)")
@@ -112,7 +123,8 @@ class Progress:
               f"{(p['bytes'] + p['bytes_resumed']) / GB:,.1f}/{p['bytes_planned'] / GB:,.1f} GB  "
               f"{p['bytes_per_s'] / GB:.2f} GB/s  {files_per_s:,.0f} files/s  "
               f"same {p['same']:,}  failed {p['failed']:,}"
-              + (f"  removed {p['removed']:,}" if p["removed"] else "") + eta(p, files_per_s),
+              + (f"  removed {p['removed']:,}" if p["removed"] else "")
+              + (f"  deleted {p['deleted']:,}" if p["deleted"] else "") + eta(p, files_per_s),
               file=sys.stderr, flush=True)
 
 
@@ -155,23 +167,27 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
             lines = (line.strip() for line in f.read().split("\n"))
             files = [line for line in lines if line and not line.startswith("#")]
     common: dict[str, Any] = {
-        "include": args.include, "exclude": args.exclude, "symlinks": args.symlinks,
-        "src_options": dict(args.src_opt), "min_size": args.min_size,
-        "max_size": args.max_size, "min_age": args.min_age, "max_age": args.max_age,
-        "files_from": files,
+        "include": args.include, "exclude": args.exclude, "src_options": dict(args.src_opt),
+        "min_size": args.min_size, "max_size": args.max_size, "min_age": args.min_age,
+        "max_age": args.max_age, "files_from": files,
         "progress": None if args.quiet and not args.json_progress else Progress(
             args.json_progress, out),
     }
 
     def report(summary: dict[str, Any]) -> None:
         if not args.quiet:
-            print(describe(summary), file=sys.stderr)
+            print(describe(summary, args.command), file=sys.stderr)
         print(json.dumps({"event": "summary", **summary}) if args.json_progress
               else json.dumps(summary, indent=1), file=out, flush=True)
 
     try:
-        if args.command == "scan":  # pair with an empty in-memory destination: everything counts
-            summary = transfer(args.src, "memory://rayferry-scan", dry_run=True, **common)
+        if args.command == "delete":
+            summary = delete(args.uri, max_delete=args.max_delete, dry_run=args.dry_run,
+                             state_dir=args.state_dir, max_cpus=args.max_cpus,
+                             max_connections=args.max_connections, **common)
+        elif args.command == "scan":  # pair with an empty in-memory destination: all counts
+            summary = transfer(args.src, "memory://rayferry-scan", dry_run=True,
+                               symlinks=args.symlinks, **common)
         else:
             summary = transfer(
                 args.src, args.dst, move=args.command == "move", overwrite=args.overwrite,
@@ -181,7 +197,7 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
                 abort_incomplete=args.abort_incomplete, max_cpus=args.max_cpus,
                 max_connections=args.max_connections, manifest=args.manifest,
                 mirror=args.command == "sync", max_delete=getattr(args, "max_delete", None),
-                **common)
+                symlinks=args.symlinks, **common)
     except (TransferError, ValueError, ImportError) as exc:
         if isinstance(exc, TransferError) and exc.summary:
             report(exc.summary)
@@ -197,8 +213,10 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
     return 0 if summary["status"] == "complete" else 1
 
 
-def describe(s: dict[str, Any]) -> str:
+def describe(s: dict[str, Any], command: str = "copy") -> str:
     """The summary in one line, for people; the JSON on stdout is for programs."""
+    if command == "delete":
+        return _deleted(s)
     verb = "would copy" if s.get("dry_run") else "copied"
     planned = f"{s['files_planned']:,} files, {s['bytes_planned'] / GB:,.1f} GB"
     done = (f"{s['files']:,} files, {s['bytes'] / GB:,.1f} GB in {s['seconds']:,.0f} s "
@@ -215,3 +233,13 @@ def describe(s: dict[str, Any]) -> str:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def _deleted(s: dict[str, Any]) -> str:
+    dry = s.get("dry_run")
+    line = (f"rayferry: would delete {s['deleted']:,} files" if dry else
+            f"rayferry: deleted {s['deleted']:,} files in {s['seconds']:,.0f} s")
+    rest = ", ".join(f"{s[k]:,} {name}" for k, name in (("failed", "failed"),
+                                                        ("special", "left out")) if s.get(k))
+    see = f"{s['state_dir']}/{'failures' if rest else 'removed'}.parquet"
+    return line + (f"; {rest}" if rest else "") + f"; see {see}"

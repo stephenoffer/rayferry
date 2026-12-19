@@ -107,7 +107,8 @@ class Dispatcher:
         self.model, self.verify, self.progress = model, verify, progress
         self.ledger = Ledger(state, manifest)
         self.plan = Plan(route, src, state, self.ledger, move, verify,
-                         lambda rel, size: covers(rel, size, cfg), lambda f: refused(f, cfg))
+                         lambda rel, size: covers(rel, size, cfg), lambda f: refused(f, cfg),
+                         listed=cfg.purge)
         self.nodes: dict[str, cluster.Node] = {}
         self.flights: dict[Any, Flight] = {}
         self.ep_res: dict[str, Resource] = {}
@@ -133,9 +134,9 @@ class Dispatcher:
         self.claimed = False
         self.stopping = ""
         self.lost_since = 0.0
-        # A move's deletes change its source, in the store's class of writes.
+        # A move's deletes change its source, in the store's class of writes, as a delete's do.
         for ep, side, net in ((route.src_ep, "r", route.src_net),
-                              *([(route.src_ep, "w", route.src_net)] if move else []),
+                              *([(route.src_ep, "w", route.src_net)] if move or cfg.purge else []),
                               (route.dst_ep, "w", route.dst_net)):
             self.ep_sig[(ep, side)] = Signal()
             if not net:  # a node's own disk: its estimates are the node's disk_r and disk_w
@@ -730,8 +731,9 @@ class Dispatcher:
         for node_id, info in alive.items():
             if node_id not in known and self.rejected.get(node_id, 0.0) <= now:
                 probe = cluster.start_probe(node_id)
-                ref = probe.preflight.remote(self.src.spec, self.dst.spec, not self.cfg.dry_run,
-                                             self.samples, self.cfg.move or self.cfg.mirror)
+                ref = probe.preflight.remote(
+                    self.src.spec, self.dst.spec, not (self.cfg.dry_run or self.cfg.purge),
+                    self.samples, self.cfg.move or self.cfg.mirror)
                 self.joining[ref] = (info, probe, now)
         ready = ray.wait(list(self.joining), num_returns=len(self.joining), timeout=0)[0] if (
             self.joining) else []
