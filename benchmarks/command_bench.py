@@ -25,6 +25,15 @@ class. Each run's objects cost a month of STANDARD_IA storage, at least 128 KiB 
 map: each run gzips every file --include selects of SRC into a new folder under DST, each to an
 object of its own (benchmarks/map_bench.py): rayferry map with the function, against Ray Data's
 read_binary_files and a map_batches that writes. The run counts the files left without one.
+
+convert: each run converts every file --include selects of SRC into a new folder under DST
+(benchmarks/convert_bench.py), --to parquet (JSON Lines) or webp (JPEG): rayferry convert against
+Ray Data. To Parquet the run counts the rows written, from the files' footers, and a run that
+wrote fewer than the most any run wrote has the difference left; to WebP, the images without an
+output are left.
+
+    python benchmarks/command_bench.py convert s3://in/jsonl s3://bucket/runs/cmd \
+        --include '0000*' --to parquet --methods rayferry,raydata --out results.json
 """
 
 from __future__ import annotations
@@ -41,9 +50,10 @@ from typing import Any
 
 import baselines
 import boto3
+import pyarrow.dataset as pads
 import pyarrow.fs as pafs
 import ray
-from map_bench import listed
+from map_bench import objects
 from ray import cloudpickle
 from run_bench import made_with, save
 from wipe import own_folder, wipe
@@ -107,6 +117,8 @@ def not_rewritten(uri: str) -> int:
 
 
 MAP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "map_bench.py")
+CONVERT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "convert_bench.py")
+TO = ["parquet"]  # what convert makes, from --to
 
 
 def rayferry_map(src: str, out: str, include: str) -> list[str]:
@@ -118,10 +130,26 @@ def raydata_map(src: str, out: str, include: str) -> list[str]:
     return [sys.executable, MAP, "raydata", src, out, "--include", include]
 
 
+def rayferry_convert(src: str, out: str, include: str) -> list[str]:
+    return [sys.executable, CONVERT, "rayferry", TO[0], src, out, "--include", include,
+            "--state-dir", f"/tmp/rayferry-convert-{uuid.uuid4().hex}"]
+
+
+def raydata_convert(src: str, out: str, include: str) -> list[str]:
+    return [sys.executable, CONVERT, "raydata", TO[0], src, out, "--include", include]
+
+
+def rows_in(uri: str) -> int:
+    """The rows of every Parquet file under uri, from their footers."""
+    fs, root = pafs.FileSystem.from_uri(uri)
+    return pads.dataset(root, filesystem=fs, format="parquet").count_rows()
+
+
 METHODS = {"delete": {"rayferry": rayferry, "s5cmd": s5cmd, "rclone": rclone},
            "check": {"rayferry": rayferry_check, "rclone": rclone_check},
            "rewrite": {"rayferry": rayferry_rewrite, "rclone": rclone_settier},
-           "map": {"rayferry": rayferry_map, "raydata": raydata_map}}
+           "map": {"rayferry": rayferry_map, "raydata": raydata_map},
+           "convert": {"rayferry": rayferry_convert, "raydata": raydata_convert}}
 ENV = {**os.environ, "RCLONE_S3_PROVIDER": "AWS", "RCLONE_S3_ENV_AUTH": "true",
        "RCLONE_S3_REGION": os.environ.get("AWS_REGION", "us-east-1")}
 
@@ -163,16 +191,22 @@ def fresh(command: str, method: str, src: str, dst: str, include: str) -> dict[s
             "summary": summary}
 
 
-def mapped(method: str, src: str, dst: str, include: str, made: int) -> dict[str, Any]:
-    """A function over what include selects, into a new folder: left is what has no output."""
+def mapped(command: str, method: str, src: str, dst: str, include: str, made: int,
+           size: int) -> dict[str, Any]:
+    """A function or conversion over what include selects, into a new folder: left is what has
+    no output; to Parquet, the rows written instead."""
     out = own_folder(src, dst)
+    tables = command == "convert" and TO[0] == "parquet"
     try:
-        code, seconds, summary = timed(METHODS["map"][method](src, out, include))
-        left = made - count(out)
+        code, seconds, summary = timed(METHODS[command][method](src, out, include))
+        got = rows_in(out) if tables else count(out)
     finally:
         wipe(out)
+    left = 0 if tables else made - got
     return {"method": method, "exit": code, "seconds": seconds, "objects": made, "left": left,
-            "per_s": round((made - left) / seconds) if seconds else None, "summary": summary}
+            "rows": got if tables else None,
+            "per_s": round((made - left) / seconds) if seconds else None,
+            "gb_per_s": round(size / seconds / 1e9, 2) if seconds else None, "summary": summary}
 
 
 def main() -> None:
@@ -186,8 +220,11 @@ def main() -> None:
     parser.add_argument("--timeout", type=float, default=1800.0)
     parser.add_argument("--out", required=True)
     parser.add_argument("--rayferry-args", default="", help="more arguments for rayferry: -v")
+    parser.add_argument("--to", choices=("parquet", "webp"), default="parquet",
+                        help="convert: what to make")
     args = parser.parse_args()
     EXTRA[:] = args.rayferry_args.split()
+    TO[0] = args.to
     methods, known = args.methods.split(","), METHODS[args.command]
     if unknown := set(methods) - known.keys():
         parser.error(f"unknown methods: {', '.join(sorted(unknown))}")
@@ -195,13 +232,14 @@ def main() -> None:
     cloudpickle.register_pickle_by_value(baselines)  # workers cannot import it from here
     baselines.TIMEOUT = args.timeout
     baselines.install(methods)
-    pair, made = None, 0
+    pair, made, size = None, 0, 0
     if args.command == "check":
         first = copy(args.src, args.dst, "--include", args.include)
         pair = (first, copy(first, args.dst))
         made = count(first)
-    elif args.command == "map":
-        made = len(listed(args.src, args.include))
+    elif args.command in ("map", "convert"):
+        sizes = objects(args.src, args.include)
+        made, size = len(sizes), sum(sizes.values())
     rows = []
     try:
         for rep in range(args.repeats):  # each method first in turn
@@ -211,8 +249,9 @@ def main() -> None:
                     row = {"method": method, "exit": code, "seconds": seconds, "objects": made,
                            "left": 0, "per_s": round(made / seconds) if seconds else None,
                            "summary": summary}
-                elif args.command == "map":
-                    row = mapped(method, args.src, args.dst, args.include, made)
+                elif args.command in ("map", "convert"):
+                    row = mapped(args.command, method, args.src, args.dst, args.include, made,
+                                 size)
                 else:
                     row = fresh(args.command, method, args.src, args.dst, args.include)
                 print(json.dumps({**row, "repeat": rep}), flush=True)
@@ -220,16 +259,22 @@ def main() -> None:
     finally:
         for folder in pair or ():
             wipe(folder)
+    if most := max((r.get("rows") or 0 for r in rows), default=0):
+        for r in rows:  # to Parquet: the rows a run wrote short of the most any run wrote
+            r["left"] = most - (r["rows"] or 0)
     save(args.out, {"command": args.command, "src": args.src, "include": args.include,
+                    "to": args.to if args.command == "convert" else None, "bytes": size,
                     "runs": rows, "made_with": made_with(["full"])})
-    print("| method | runs | seconds (median, range) | objects a second | left | exit |")
-    print("|---|---|---|---|---|---|")
+    print("| method | runs | seconds (median, range) | objects a second | GB a second | left "
+          "| exit |")
+    print("|---|---|---|---|---|---|---|")
     for method in methods:
         mine = [r for r in rows if r["method"] == method]
         secs = sorted(r["seconds"] for r in mine)
+        gbs = sorted(r.get("gb_per_s") or 0 for r in mine)[len(mine) // 2]
         print(f"| {method} | {len(mine)} | {secs[len(secs) // 2]:.0f} ({secs[0]:.0f}-"
               f"{secs[-1]:.0f}) | {sorted(r['per_s'] or 0 for r in mine)[len(mine) // 2]:,} | "
-              f"{max(r['left'] for r in mine):,} | {max(r['exit'] for r in mine)} |")
+              f"{gbs} | {max(r['left'] for r in mine):,} | {max(r['exit'] for r in mine)} |")
 
 
 if __name__ == "__main__":

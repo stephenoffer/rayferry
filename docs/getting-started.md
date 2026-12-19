@@ -12,7 +12,9 @@ pip install "rayferry[all] @ git+https://github.com/stephenoffer/rayferry"
 
 `all` brings in the client libraries for S3, Google Cloud Storage, Azure and SFTP. If you only use one,
 name it instead: `rayferry[s3]`, `rayferry[gcs]`, `rayferry[azure]` or `rayferry[sftp]`. Local paths
-need no extra. Other stores go through fsspec, and some need a package of their own.
+need no extra. Other stores go through fsspec, and some need a package of their own. `all` also
+brings in what `rayferry convert` needs to read Avro (`rayferry[avro]`) and to convert images
+(`rayferry[images]`).
 
 ## Make your first copy
 

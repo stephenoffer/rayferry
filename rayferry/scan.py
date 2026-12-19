@@ -23,7 +23,7 @@ import ray
 
 from rayferry.backends import open_backend
 from rayferry.backends.base import Backend, ours, shown, unsafe
-from rayferry.maps import out_name
+from rayferry.maps import kind_of, outputs
 from rayferry.meta import FileMeta, Spec
 from rayferry.pack import LIMITS, queue_of
 from rayferry.roots import confirm, leads_inside, local_root
@@ -73,7 +73,8 @@ class ScanConfig:
     checksum: bool = False  # and those alike by size and listing are read at both ends
     keep_class: str = ""  # rayferry rewrite: objects in this storage class are as asked
     restore: bool = False  # rayferry restore: archived objects are planned, the rest readable
-    outputs: tuple[str, bool] | None = None  # rayferry map: its outputs' names, as out_name
+    outputs: tuple[str, str, int] | None = None  # rayferry map: suffix, swap, split, as outputs
+    formats: tuple[str, ...] | None = None  # rayferry convert: the extensions it reads
     case_insensitive: bool = False
     dst_dirs: bool = False  # the destination's names are paths through directories
     max_key: int = 1024
@@ -234,6 +235,8 @@ def wanted(rel: str, cfg: ScanConfig) -> bool:
         return False
     if cfg.include and not any(fnmatch.fnmatchcase(rel, p) for p in cfg.include):
         return False
+    if cfg.formats is not None and kind_of(rel)[0] not in cfg.formats:
+        return False  # rayferry convert leaves what it does not read alone, as a filter does
     return not any(fnmatch.fnmatchcase(rel, p) for p in cfg.exclude)
 
 
@@ -336,9 +339,9 @@ class _Collector:
                 problem = "case-conflict" if key in lowered else ""
                 lowered.add(key)
             if not problem and cfg.outputs is not None:  # a.csv and a.json, both to a.parquet
-                out = out_name(f.rel, *cfg.outputs)
-                problem = "output-name-conflict" if out in outs else ""
-                outs.add(out)
+                made = outputs(f.rel, f.size, *cfg.outputs)
+                problem = "output-name-conflict" if outs.intersection(made) else ""
+                outs.update(made)
             if problem:
                 self.info.special.append((f.rel, problem))
             elif cfg.check and not self._to_read(f, existing.get(f.rel), cfg):
@@ -458,16 +461,23 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
 def _beside(dst: Backend, page: Page, work: Work, cfg: ScanConfig) -> list[FileMeta]:
     """The destination's side of a source page, by the cheapest means the store offers. Files
     that cannot be written there are only reported: looking for some of their names fails."""
-    rels = sorted(f.rel for f in page.files
-                  if wanted(f.rel, cfg) and not _problem(f, cfg, set()))
+    files = {f.rel: f for f in page.files if wanted(f.rel, cfg) and not _problem(f, cfg, set())}
+    rels = sorted(files)
     if not rels:
         return []
     if cfg.outputs is None:
         return _found(dst, page, work.ranged, work.lo, rels)
-    # A map's outputs, under their sources' names. They need not sort as those do.
-    named = {out_name(rel, *cfg.outputs): rel for rel in rels}
-    return [replace(f, rel=named[f.rel]) for f in _found(
-        dst, page, work.ranged, "", sorted(named)) if f.rel in named]
+    # A map's outputs, under their sources' names: a file is done once all of its outputs are
+    # there, as old as the oldest. They need not sort as their sources do.
+    made = {rel: outputs(rel, files[rel].size, *cfg.outputs) for rel in rels}
+    named = {out: rel for rel, outs in made.items() for out in outs}
+    there: dict[str, list[FileMeta]] = {}
+    for f in _found(dst, page, work.ranged, "", sorted(named)):
+        if f.rel in named:
+            there.setdefault(named[f.rel], []).append(f)
+    return [replace(got[0], rel=rel, size=sum(f.size for f in got),
+                    mtime=min(f.mtime for f in got))
+            for rel, got in there.items() if len(got) == len(made[rel])]
 
 
 def _found(dst: Backend, page: Page, ranged: bool, lo: str, rels: list[str]) -> list[FileMeta]:

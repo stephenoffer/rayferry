@@ -25,6 +25,9 @@ counts `restoring`, `already_restoring` and `same` in the summary.
 `rayferry map --lambda` does. Both take `overwrite`, the filters, `symlinks`, `dry_run`,
 `src_options`, `dst_options`, `state_dir`, `max_cpus`, `max_connections` and `progress`, and count
 the files done as `mapped`. A function raises `rayferry.TryAgain` to have a file tried again.
+`convert(src, dst, to=..., compression="", level=None, row_group_size=None, max_side=None,
+split_size=256 MiB, **options)` does what `rayferry convert` does, and takes the same options as
+`map` with a destination.
 `delete(uri, **options)` does what `rayferry delete` does: it takes `max_delete`, `dry_run`, the
 filters, `src_options`, `state_dir`, `max_cpus`, `max_connections` and `progress`, as below, and
 the summary counts what it deleted as `deleted`.

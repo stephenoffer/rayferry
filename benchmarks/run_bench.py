@@ -39,6 +39,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
@@ -259,7 +260,7 @@ def commit_of(path: str) -> str:
     return ""
 
 
-def made_with(methods: list[str]) -> dict[str, Any]:
+def made_with(methods: Sequence[str] = ()) -> dict[str, Any]:
     """What it takes to repeat these runs, or to tell why others differ."""
     versions = {"python": platform.python_version()}
     for package in ("rayferry", "ray", "pyarrow", "pandas", "boto3", "google-crc32c"):

@@ -9,6 +9,7 @@ rayferry check SRC DST [options]    compare SRC with DST: what is missing, diffe
 rayferry hash URI [options]         digest every file under URI into hashes.parquet
 rayferry map SRC [DST] --fn M:F     give every file under SRC to a Python function
 rayferry map SRC --lambda ARN       give every S3 object under SRC to an AWS Lambda function
+rayferry convert SRC DST --to FMT   convert every table, compressed file or image under SRC
 rayferry rewrite URI --set K=V      copy every object under URI onto itself, changed
 rayferry restore URI [options]      ask for the archived objects under URI to be readable
 rayferry undelete URI [options]     bring back what was deleted under URI
@@ -59,6 +60,20 @@ only the files changed since:
 
 ```bash
 rayferry map s3://ours/logs s3://ours/logs-gz --fn mytools.logs:gzip_it --suffix .gz
+```
+
+Turn a bucket of JSON Lines and CSV files, gzipped or not, into Parquet compressed with zstd.
+Big files are converted in parts side by side, a part on each core:
+
+```bash
+rayferry convert s3://ours/raw s3://ours/parquet --to parquet --compression zstd
+```
+
+Recompress gzipped logs as zstd, and shrink photos to WebP at most 1,024 pixels a side:
+
+```bash
+rayferry convert s3://ours/logs s3://ours/logs-zst --to zstd
+rayferry convert s3://ours/photos s3://ours/thumbs --to webp --max-side 1024 --level 80
 ```
 
 Run a Lambda function written for S3 Batch Operations on every object, with no manifest, job or
@@ -261,6 +276,39 @@ invocation, and its run time.
 output's name) and `result`. The summary counts those as `mapped`, files whose output is newer
 as `same`, and `failed`.
 
+## Converting
+
+`rayferry convert SRC DST --to FORMAT` is `map` with functions of its own: each file the filters
+select, and the format reads, makes one output in DST, under its name with the new extension in
+place of the old. Files it does not read are left alone, as a filter leaves them.
+
+| `--to` | Reads | Output |
+|---|---|---|
+| `parquet`, `orc`, `arrow` | Tables: CSV, TSV, JSON Lines (`.jsonl`, `.ndjson`, `.json`), Parquet, ORC, Arrow and Feather, Avro; each also gzip, bz2, xz, zstd, lz4 or brotli compressed | `a.csv.gz` to `a.parquet` |
+| `csv`, `tsv`, `jsonl` | The same tables | `a.parquet` to `a.csv`; with `--compression gzip`, `a.csv.gz` |
+| `gzip`, `bz2`, `xz`, `zstd`, `lz4`, `brotli`, `uncompressed` | Any file, compressed by one of those or not: byte for byte | `a.csv.gz` to `a.csv.zst` |
+| `jpeg`, `png`, `webp` | Images: JPEG, PNG, WebP, GIF, BMP, TIFF | `a.png` to `a.webp` |
+
+A table's first CSV line names its columns. An empty field is null, and `""` an empty string.
+A CSV value may not hold a line break, quoted or not.
+Parquet to Parquet rewrites a file with new compression or row groups.
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--compression C` | the format's own | Inside Parquet (`snappy`, `gzip`, `brotli`, `lz4`, `zstd`, `none`), ORC (`snappy`, `zlib`, `lz4`, `zstd`, `uncompressed`) or Arrow (`lz4`, `zstd`, `uncompressed`); around CSV, TSV or JSON Lines (`gzip`, `bz2`, `xz`, `zstd`, `lz4`, `brotli`). |
+| `--level N` | the codec's own | The compression's level, or an image's quality from 1 to 100 (JPEG 85, WebP 80). |
+| `--row-group-size ROWS` | pyarrow's | Rows in each Parquet row group. |
+| `--max-side PX` | | Shrink each image, in proportion, to at most this many pixels a side. Images are never made larger. An image is turned as its EXIF orientation says. |
+| `--split-size SIZE` | `256M` | CSV, TSV and JSON Lines files over this size, not compressed, are converted in parts of it, side by side: `big.jsonl` to `big.part00000.parquet`, `big.part00001.parquet` and so on. A part starts at the first line that begins inside it, and each CSV part starts with the file's first line. A line that runs more than a part's length past its end fails the file: raise the size. |
+| `--overwrite`, `--dst-opt`, `--dry-run` | | As for `map`. A file in parts is done once every part's output is there and newer than it. |
+
+Every other file is read whole: one over 1 GiB fails, as with `map`. A compressed file is not
+split, and its whole table is held in memory, often several times the file's size. Avro needs `pip install 'rayferry[avro]'`, and images `pip install 'rayferry[images]'`.
+
+Conversions are where a node's CPUs, not its network, set the pace. The model learns each
+format's cost per byte, so units are sized for the CPUs a conversion takes. `results.parquet`
+has a row for each output, and the summary counts files as `mapped`.
+
 ## Rewriting
 
 `rayferry rewrite URI --set KEY=VALUE` copies every object the filters select onto itself,
@@ -372,7 +420,7 @@ is in a bucket, or in a shared folder without file locks, nothing stops it: give
 | `summary.json` | The last run's summary |
 | `failures.parquet` | Every path with a problem, and why: not copied (failed, vanished, kept changing, or not a regular file), or copied but not deleted as `move` or `sync` should. Only present when there is something to list. |
 | `hashes.parquet` | `rayferry hash`: a row a file, with its digests |
-| `results.parquet` | `rayferry map`: a row a file done, with its output's name or what the function returned |
+| `results.parquet` | `rayferry map` and `convert`: a row a file done (a part, for a file in parts), with its output's name or what the function returned |
 | `removed.parquet` | Every path `sync` deleted at the destination, or `delete` deleted. After a dry run, or when `--max-delete` stopped it, what it would have deleted. |
 | `copied-*.parquet` | With `--manifest`: every file copied, its size, version, CRC32C if one was computed, and the time. A resumed run adds its own. A run that is killed outright can leave out the last 5 minutes. |
 | `uploads.json` | Open multipart uploads and the parts that have arrived, for resume |

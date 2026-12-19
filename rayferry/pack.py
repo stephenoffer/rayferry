@@ -45,7 +45,8 @@ PIPED_FROM = MiB  # a smaller file comes in a read or two: there is nothing to o
 
 def op_size(op: Op) -> int:
     """The bytes an op reads: its range, or its whole file. A restore reads none."""
-    if op.kind in (OpKind.PART, OpKind.COPY_PART, OpKind.CHECK, OpKind.HASH, OpKind.RESTORE):
+    if op.kind in (OpKind.PART, OpKind.COPY_PART, OpKind.CHECK, OpKind.HASH, OpKind.RESTORE) or (
+            op.kind is OpKind.MAP and op.end):  # a part of a line file that convert splits
         return op.end - op.start
     return op.file.size if op.file else 0
 

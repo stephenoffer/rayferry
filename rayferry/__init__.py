@@ -14,8 +14,8 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 __version__ = "0.1.0"
-__all__ = ["TransferError", "TryAgain", "check", "delete", "hashes", "map", "restore",
-           "rewrite", "transfer", "undelete"]
+__all__ = ["TransferError", "TryAgain", "check", "convert", "delete", "hashes", "map",
+           "restore", "rewrite", "transfer", "undelete"]
 
 from rayferry.meta import TryAgain
 
@@ -437,12 +437,85 @@ def map(
         if replace_extension and not suffix:
             raise ValueError("replace_extension needs a suffix to put in its place")
         job = MapJob(fn, endpoint(fn), tuple(sorted((args or {}).items())), suffix,
-                     replace_extension, writes=dst is not None)
+                     "ext" if replace_extension else "", writes=dst is not None)
     return _run(src, dst or "memory://rayferry-map", command="map", map_job=job,
                 overwrite=overwrite, include=include, exclude=exclude, symlinks=symlinks,
                 src_options=src_options, dst_options=dst_options, state_dir=state_dir,
                 dry_run=dry_run, progress=progress, min_size=min_size, max_size=max_size,
                 min_age=min_age, max_age=max_age, files_from=files_from, max_cpus=max_cpus,
+                max_connections=max_connections)
+
+
+SPLIT = 256 << 20  # convert's parts of a line file: each is read whole, as map reads a file
+
+
+def convert(
+    src: str,
+    dst: str,
+    *,
+    to: str,
+    compression: str = "",
+    level: int | None = None,
+    row_group_size: int | None = None,
+    max_side: int | None = None,
+    split_size: int = SPLIT,
+    overwrite: str = "if-different",
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    symlinks: str = "follow",
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    dst_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Convert every file under src that the filters select and `to` reads into dst, one
+    output a file, and return the run summary. Files it does not read are left alone.
+
+    to: a table format (parquet, orc, arrow, csv, tsv, jsonl), read from CSV, TSV, JSON Lines,
+    Parquet, ORC, Arrow or Avro, compressed or not; a compression (gzip, bz2, xz, zstd, lz4,
+    brotli, uncompressed), byte for byte, of any file; or an image format (jpeg, png, webp),
+    from JPEG, PNG, WebP, GIF, BMP or TIFF. Each output is named as its file, with the new
+    extension in place of the old: a.csv.gz to a.parquet, or to a.csv.zst.
+
+    compression: within a Parquet, ORC or Arrow file; around a CSV, TSV or JSON Lines one.
+    level: of that compression, or of the recompression; an image's quality, 1 to 100.
+    row_group_size: rows in each Parquet row group. max_side: an image's longest side, in
+    pixels, kept in proportion. Line files (CSV, TSV, JSON Lines) over split_size bytes, and not
+    compressed, are converted in parts of it side by side, to name.partNNNNN.parquet and so on.
+    Each file or part is read whole: other files over 1 GiB fail. A rerun converts only files
+    changed since their output was written.
+    """
+    from rayferry.formats import IMAGES, TABLES, check, naming, reads
+    from rayferry.meta import MapJob
+
+    to = to.lower()
+    check(to, compression, level)
+    if to in IMAGES:
+        try:
+            import PIL  # noqa: F401 -- here, before the nodes find it missing file after file
+        except ImportError as exc:
+            raise ImportError("images need Pillow: pip install 'rayferry[images]'") from exc
+    if split_size < 1 << 20:
+        raise ValueError("split_size must be at least 1 MiB")
+    suffix, swap = naming(to, compression)
+    args = {"to": to, "compression": compression, "level": "" if level is None else str(level),
+            "row_group_size": str(row_group_size or ""), "max_side": str(max_side or "")}
+    job = MapJob("rayferry.formats:convert", f"fn://rayferry.formats.{to}",
+                 tuple(sorted((k, v) for k, v in args.items() if v)), suffix, swap,
+                 writes=True, split=split_size if to in TABLES else 0)
+    return _run(src, dst, command="convert", map_job=job, formats=reads(to), overwrite=overwrite,
+                include=include, exclude=exclude, symlinks=symlinks, src_options=src_options,
+                dst_options=dst_options, state_dir=state_dir, dry_run=dry_run,
+                progress=progress, min_size=min_size, max_size=max_size, min_age=min_age,
+                max_age=max_age, files_from=files_from, max_cpus=max_cpus,
                 max_connections=max_connections)
 
 
@@ -459,7 +532,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
          max_age: float | None = None, files_from: Iterable[str] | None = None,
          max_cpus: float | None = None, mirror: bool = False, max_delete: int | None = None,
          max_connections: int | None = None, manifest: bool = False,
-         map_job: Any = None) -> dict[str, Any]:
+         map_job: Any = None, formats: tuple[str, ...] | None = None) -> dict[str, Any]:
     """transfer(), or another command: delete() lists src against an empty dst, then deletes
     it; check() and hash() write nothing but the run's state, which check keeps apart from
     copies'. hash() lists against an empty dst too."""
@@ -475,8 +548,9 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     from rayferry.state import State, default_dir, hold
 
     begun = time.monotonic()
-    purge, check, hashing, restoring, undoing, mapping = (
-        command == c for c in ("delete", "check", "hash", "restore", "undelete", "map"))
+    purge, check, hashing, restoring, undoing = (
+        command == c for c in ("delete", "check", "hash", "restore", "undelete"))
+    mapping = command in ("map", "convert")
     applying = mapping and not map_job.writes  # results alone, or a Lambda function
     reads = check or hashing or restoring or applying  # and writes nothing at the destination
     one_sided = purge or hashing or restoring or undoing or applying  # lists against nothing
@@ -558,7 +632,9 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
             overwrite=overwrite, run_start=state.start, resumed=state.resumed, skip=skip,
             reserved=reserved, single=roots.single, dry_run=dry_run, move=move,
             mirror=mirror, purge=purge, check=check, checksum=checksum, restore=restoring,
-            outputs=(map_job.suffix, map_job.swap) if mapping and map_job.writes else None,
+            outputs=(map_job.suffix, map_job.swap, map_job.split) if mapping and (
+                map_job.writes) else None,
+            formats=formats,
             keep_class=(dst_options or {}).get("storage_class", "").lower() if (
                 command == "rewrite" and set(dst_options or {}) == {"storage_class"}) else "",
             dst_dirs=target.caps.dirs, max_key=target.caps.key_limit,

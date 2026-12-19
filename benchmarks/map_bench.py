@@ -30,15 +30,21 @@ def gzip_it(data: bytes, meta: Any) -> bytes:
     return gzip.compress(data, compresslevel=6, mtime=0)
 
 
-def listed(src: str, pattern: str) -> list[str]:
-    """Every rel path under src that pattern matches, as rayferry's --include matches."""
+def objects(src: str, pattern: str) -> dict[str, int]:
+    """Every rel path under src that pattern matches, as rayferry's --include matches, and its
+    size."""
     bucket, _, prefix = src.removeprefix("s3://").partition("/")
     prefix = prefix.rstrip("/") + "/"
     fixed = pattern.split("*", 1)[0]  # the start of every match: list only that
     pages = boto3.client("s3").get_paginator("list_objects_v2").paginate(
         Bucket=bucket, Prefix=prefix + fixed)
-    rels = (o["Key"][len(prefix):] for page in pages for o in page.get("Contents", []))
-    return [rel for rel in rels if fnmatch.fnmatchcase(rel, pattern)]
+    found = (o for page in pages for o in page.get("Contents", []))
+    return {o["Key"][len(prefix):]: o["Size"] for o in found
+            if fnmatch.fnmatchcase(o["Key"][len(prefix):], pattern)}
+
+
+def listed(src: str, pattern: str) -> list[str]:
+    return list(objects(src, pattern))
 
 
 def raydata(src: str, out: str, pattern: str) -> int:

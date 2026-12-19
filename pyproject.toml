@@ -24,7 +24,9 @@ s3 = ["boto3[crt]>=1.40.61", "urllib3>=1.26"]
 gcs = ["google-cloud-storage>=3", "google-auth>=2.20", "requests>=2.31", "urllib3>=1.26"]
 azure = ["azure-storage-blob>=12.20", "azure-identity>=1.15", "requests>=2.31", "urllib3>=1.26"]
 sftp = ["paramiko>=3"]
-all = ["rayferry[s3,gcs,azure,sftp]"]
+avro = ["fastavro>=1.9"]  # rayferry convert from Avro
+images = ["Pillow>=10.1"]  # rayferry convert to JPEG, PNG or WebP
+all = ["rayferry[s3,gcs,azure,sftp,avro,images]"]
 test = ["pytest>=8", "hypothesis>=6.100"]
 bench = ["rayferry[s3]", "ray[data]"]  # for the scripts in benchmarks/
 

@@ -28,7 +28,7 @@ class Bucket(GCS):
         super().__init__(Spec("gs://b/p", (("anonymous", "true"), ("endpoint", "http://gcs"))))
         self.now, self.reply, self.gone, self.header = now, reply, gone, header
         self.sent: list[tuple[str, dict[str, str]]] = []
-        self.deleted: list[dict[str, str | None]] = []
+        self.removed: list[dict[str, str | None]] = []
 
     def head(self, rel: str) -> FileMeta | None:
         return self.now
@@ -43,7 +43,7 @@ class Bucket(GCS):
         return SimpleNamespace(headers={"x-goog-hash": hashes} if self.header else {})
 
     def delete(self, old: Any) -> dict[str, str]:
-        self.deleted.append(dict(old))
+        self.removed.append(dict(old))
         return {}
 
     def complete(self, crc: int | None = CRC, no_clobber: bool = False) -> None:
@@ -66,7 +66,7 @@ def test_an_object_already_there_is_kept() -> None:
         store = Bucket(OTHER)
         with pytest.raises(FileExistsError):
             store.complete(crc, no_clobber=True)
-        assert store.sent == [] and store.deleted == []
+        assert store.sent == [] and store.removed == []
 
 
 def test_our_own_object_is_not_in_the_way() -> None:
@@ -88,7 +88,7 @@ def test_a_damaged_object_is_deleted_only_if_it_is_ours() -> None:
     store = Bucket(None, reply=BAD)
     with pytest.raises(ChecksumMismatch):
         store.complete()
-    assert store.deleted == [{"f": "7"}]
+    assert store.removed == [{"f": "7"}]
 
     class Overwritten(Bucket):
         def _request(self, method: str, url: str, **kw: Any) -> Any:
@@ -99,10 +99,10 @@ def test_a_damaged_object_is_deleted_only_if_it_is_ours() -> None:
     store = Overwritten(None, reply=BAD)
     with pytest.raises(ChecksumMismatch):
         store.complete()
-    assert store.deleted == []
+    assert store.removed == []
     store = Overwritten(None)  # ours was right: that another replaced it is not our failure
     store.complete()
-    assert store.deleted == []
+    assert store.removed == []
 
 
 def test_a_server_that_sends_no_hash_is_asked_for_the_object() -> None:
@@ -110,7 +110,7 @@ def test_a_server_that_sends_no_hash_is_asked_for_the_object() -> None:
     store = Bucket(None, reply=BAD, header=False)
     with pytest.raises(ChecksumMismatch):
         store.complete()
-    assert store.deleted == []
+    assert store.removed == []
 
 
 def test_a_damaged_object_that_stays_is_a_failure_not_a_skip() -> None:

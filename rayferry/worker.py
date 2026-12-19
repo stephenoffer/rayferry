@@ -309,7 +309,18 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     job = cast(MapJob, x.unit.map)
     if job.remote:
         return _invoke(i, f, job, x)
-    data, _ = _read(x, f)
+    suffix = job.suffix
+    if op.end:  # a part of a line file: its lines, after the file's first if that names columns
+        data = _lines(x, f, op.start, op.end, op.end - op.start)
+        head = _lines(x, f, 0, 1, job.split) if op.start and maps.kind_of(f.rel)[0] in (
+            maps.HEADED) else b""
+        if data is None or head is None:
+            return OpResult(i, Outcome.FAILED, "a line longer than the split size: raise "
+                            f"--split-size above {job.split:,} bytes")
+        data = head + data  # no lines at all, if a long one began in an earlier part
+        suffix = f".part{op.part:05d}{suffix}"
+    else:
+        data, _ = _read(x, f)
     fn = maps.Function(job)
     try:
         got = x.meter.timed(fn, "f", f.type_key, len(data), fn, data, f)
@@ -324,7 +335,7 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     if not job.writes:
         return OpResult(i, Outcome.FAILED, "the function returned bytes, and there is no "
                         "destination to write them to")
-    rel, out = maps.out_name(f.rel, job.suffix, job.swap), bytes(got)
+    rel, out = maps.out_name(f.rel, suffix, job.swap), bytes(got)
     crc = _crc(out, x.unit.verify)
     made = replace(f, rel=rel, size=len(out), crc32c=crc, sparse=False)
     x.meter.timed(x.dst, "w", f.type_key, len(out), x.dst.write, rel, out, {}, made,
@@ -333,6 +344,31 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 
 
 RESULT_MOST = 4096  # characters of a function's result kept for results.parquet
+TAIL = 1 << 20  # a part's last line is read past its end this much at a time
+
+
+def _lines(x: Ctx, f: FileMeta, start: int, end: int, most: int) -> bytes | None:
+    """The lines of a line file that start in bytes [start, end): from the first after a line
+    break at or after start - 1, to the line break at or after end - 1, or the file's end.
+    None if the last runs on more than `most` bytes past end."""
+    data, _ = _read(x, f, max(start - 1, 0), end)
+    if start:
+        first = data.find(b"\n")
+        if first < 0:  # the line it is in began in an earlier part
+            return b""
+        data = data[first + 1:]
+    at = end
+    while data and not data.endswith(b"\n"):  # the last line goes on
+        if at >= f.size:
+            return data
+        if at >= end + most:
+            return None
+        more, _ = _read(x, f, at, min(at + TAIL, f.size, end + most))
+        cut = more.find(b"\n")
+        if cut >= 0:
+            return data + more[:cut + 1]
+        data, at = data + more, at + len(more)
+    return data
 
 
 def _invoke(i: int, f: FileMeta, job: MapJob, x: Ctx) -> OpResult:

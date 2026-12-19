@@ -16,6 +16,7 @@ import pyarrow as pa
 from rayferry.backends.base import CHANGED, MISREAD, UNVERSIONED, Backend, GiB
 from rayferry.crc import crc32c_combine
 from rayferry.ledger import Ledger, Rows
+from rayferry.maps import parts
 from rayferry.meta import (
     NO_COPY,
     RESTORING,
@@ -104,10 +105,7 @@ class Plan:
                 self.queues.push(Op(OpKind.RESTORE, f))
                 continue
             if r.job in MAPS:
-                if r.job != "lambda" and f.size > MAP_MOST:
-                    self.ledger.settled(f, "failed", TOO_BIG)
-                else:
-                    self.queues.push(Op(OpKind.MAP, f))
+                self._add_map(f)
                 continue
             if r.job != "copy":
                 self._add_read(f)
@@ -139,6 +137,22 @@ class Plan:
         kind = OpKind.CHECK if self.route.job == "check" else OpKind.HASH
         for start in starts:
             self.queues.push(Op(kind, f, start, min(start + step, f.size), algos=algos))
+
+    def _add_map(self, f: FileMeta) -> None:
+        """A file to give to a map's function: whole, or a line file in parts that run side by
+        side. A Lambda function is given an object of any size."""
+        job = self.route.map
+        assert job is not None
+        n = parts(f.rel, f.size, job.split)
+        if n:
+            self.pieces[f.rel] = ([n], [])
+            for i in range(n):
+                self.queues.push(Op(OpKind.MAP, f, i * job.split, min((i + 1) * job.split, f.size),
+                                    part=i))
+        elif self.route.job != "lambda" and f.size > MAP_MOST:
+            self.ledger.settled(f, "failed", TOO_BIG)
+        else:
+            self.queues.push(Op(OpKind.MAP, f))
 
     def _add_large(self, f: FileMeta) -> None:
         old = self.state.uploads.get(f.rel)
@@ -232,7 +246,7 @@ class Plan:
             self._deleted(op, r)
         elif op.kind is OpKind.UNDELETE:
             self._undeleted(op, r)
-        elif op.kind in (OpKind.CHECK, OpKind.HASH):
+        elif op.kind in (OpKind.CHECK, OpKind.HASH) or (op.kind is OpKind.MAP and op.end):
             self._piece(op, r)
         elif op.kind is OpKind.RESTORE:
             self._restored(op, r)
@@ -285,10 +299,12 @@ class Plan:
             if not left[0]:
                 del self.pieces[f.rel]
                 done.sort(key=lambda p: p[0])
-                (self._checked if op.kind is OpKind.CHECK else self._hashed)(f, done)
+                {OpKind.CHECK: self._checked, OpKind.HASH: self._hashed}.get(
+                    op.kind, self._mapped_parts)(f, done)
         elif o in _AGAIN or o is Outcome.FATAL:
-            if self._again(f, r.detail, op.start // CHECK_PIECE, o):
-                self.queues.push(op, front=True)
+            mapping = op.kind is OpKind.MAP  # a function that asked to try again: later
+            if self._again(f, r.detail, op.part if mapping else op.start // CHECK_PIECE, o):
+                self.queues.push(op, front=not mapping)
             else:
                 del self.pieces[f.rel]
         else:
@@ -327,6 +343,14 @@ class Plan:
                 self.queues.push(op)  # behind the rest, as Batch Operations redrives
         else:
             self.ledger.settled(f, o.value, r.detail)
+
+    def _mapped_parts(self, f: FileMeta, done: list[tuple[int, int, OpResult]]) -> None:
+        """A row a part, for a file converted in parts, once all of them are."""
+        self.results.add(*({"rel": f.rel, "size": f.size, "mtime": f.mtime, "version": f.version,
+                            "output": dict(r.attrs).get("output"), "result": None}
+                           for _, _, r in done))
+        self.ledger.counts["mapped"] += 1
+        self.ledger.finished(f)
 
     def _checked(self, f: FileMeta, done: list[tuple[int, int, OpResult]]) -> None:
         """The same if all its pieces are; else different, as the first that is says."""

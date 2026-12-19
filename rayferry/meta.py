@@ -193,9 +193,10 @@ class MapJob:
     endpoint: str  # where the model learns its cost: fn://module.function or lambda://name
     args: tuple[tuple[str, str], ...] = ()  # keyword arguments, or a Lambda's userArguments
     suffix: str = ""  # added to each output's name
-    swap: bool = False  # in place of its extension
+    swap: str = ""  # in place of its extension ("ext") or compression extension ("codec")
     writes: bool = False  # bytes it returns are written to the destination
     run: str = ""  # this run's id: the job id a Lambda function is given
+    split: int = 0  # rayferry convert: line files over so many bytes go in parts of it
 
     @property
     def remote(self) -> bool:

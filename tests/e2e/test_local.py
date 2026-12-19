@@ -1,5 +1,6 @@
 """End to end on one machine's Ray: POSIX to POSIX with awkward inputs, resume and move."""
 
+import gzip
 import hashlib
 import json
 import os
@@ -434,6 +435,61 @@ def test_map_writes_what_a_function_returns_and_redoes_only_what_changed(
     again = rayferry.map(str(src), str(dst), fn="tests.e2e.test_local:shout",
                          args={"end": "?"}, suffix=".up", replace_extension=True)
     assert (again["same"], again["mapped"], again["failed"]) == (1, 3, 1)
+
+
+def test_convert_makes_parquet_of_tables_in_parts_and_redoes_only_what_changed(
+        tmp_path: Path) -> None:
+    """CSV, gzipped JSON Lines and a JSON Lines file of three parts, to Parquet, and the rest
+    left alone; the rows come out as they went in."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    (src / "d").mkdir(parents=True)
+    rows = [{"id": i, "text": f"row {i} " + "y" * (i % 50)} for i in range(40_000)]
+    big = b"".join(json.dumps(r).encode() + b"\n" for r in rows)
+    assert 2 * MiB < len(big) <= 3 * MiB
+    (src / "big.jsonl").write_bytes(big)
+    (src / "d" / "small.jsonl.gz").write_bytes(gzip.compress(big[:1000].rpartition(b"\n")[0]))
+    (src / "t.csv").write_bytes(b"id,text\n1,a\n2,\n")
+    (src / "notes.txt").write_bytes(b"not a table")
+    (src / "bad.json").write_bytes(b"{not json\n")
+    s = rayferry.convert(str(src), str(dst), to="parquet", compression="zstd",
+                         split_size=MiB)
+    assert (s["mapped"], s["failed"], s["status"]) == (3, 1, "partial")
+    made = sorted(str(p.relative_to(dst)) for p in dst.rglob("*.parquet"))
+    assert made == ["big.part00000.parquet", "big.part00001.parquet", "big.part00002.parquet",
+                    "d/small.parquet", "t.parquet"]
+    back = [r for i in range(3) for r in pq.read_table(dst / f"big.part0000{i}.parquet")
+            .to_pylist()]
+    assert back == rows
+    assert pq.read_table(dst / "t.parquet").to_pylist() == [{"id": 1, "text": "a"},
+                                                            {"id": 2, "text": None}]
+    assert pq.ParquetFile(dst / "t.parquet").metadata.row_group(0).column(0).compression == (
+        "ZSTD")
+    out = {r["rel"]: r["output"] for r in pq.read_table(
+        os.path.join(s["state_dir"], "results.parquet")).to_pylist() if r["rel"] != "big.jsonl"}
+    assert out == {"d/small.jsonl.gz": "d/small.parquet", "t.csv": "t.parquet"}
+    # A file in parts is done once every part is there, newer than it.
+    (dst / "big.part00001.parquet").unlink()
+    later = time.time() + 60
+    os.utime(src / "t.csv", (later, later))
+    again = rayferry.convert(str(src), str(dst), to="parquet", compression="zstd",
+                             split_size=MiB)
+    assert (again["same"], again["mapped"], again["failed"]) == (1, 2, 1)
+    assert (dst / "big.part00001.parquet").exists()
+
+
+def test_convert_recompresses_byte_for_byte(tmp_path: Path) -> None:
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    src.mkdir()
+    data = {f"f{i}.log.gz": os.urandom(1000).hex().encode() * 3 for i in range(20)}
+    for rel, raw in data.items():
+        (src / rel).write_bytes(gzip.compress(raw))
+    s = rayferry.convert(str(src), str(dst), to="zstd", level=3)
+    assert (s["mapped"], s["failed"]) == (20, 0)
+    import pyarrow as pa
+
+    for rel, raw in data.items():
+        packed = (dst / rel.replace(".gz", ".zst")).read_bytes()
+        assert pa.CompressedInputStream(pa.BufferReader(packed), "zstd").read() == raw
 
 
 def test_map_of_a_function_keeps_what_it_returns(tmp_path: Path) -> None:

@@ -63,6 +63,9 @@ jobs:
           rm /tmp/src/twin
           .venv/bin/python examples/compress_files.py /tmp/src /tmp/gz
           zcat /tmp/gz/a.gz | diff - /tmp/src/a && zcat /tmp/gz/logs/b.gz | diff - /tmp/src/logs/b
+          mkdir -p /tmp/tables/d && printf 'id,name\n1,a\n2,b\n' > /tmp/tables/t.csv
+          printf '{"id": 3, "name": "c"}\n' | gzip > /tmp/tables/d/j.jsonl.gz
+          .venv/bin/python examples/tables_to_parquet.py /tmp/tables /tmp/parquet | grep '^3 rows in 2 Parquet files'
           .venv/bin/python examples/sync_safely.py /tmp/src /tmp/dst --yes
           test -f /tmp/dst/a && test ! -e /tmp/dst/gone
           touch -d '40 days ago' /tmp/dst/a

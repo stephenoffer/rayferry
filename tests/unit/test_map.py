@@ -64,15 +64,18 @@ def keys(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize(("rel", "suffix", "swap", "out"), [
-    ("d/b.csv", ".parquet", True, "d/b.parquet"),
-    ("d/b.csv.gz", ".parquet", True, "d/b.parquet"),  # and the compression with it
-    ("d/b", ".parquet", True, "d/b.parquet"),
-    ("d/.hidden", ".x", True, "d/.hidden.x"),
-    ("x.gz", ".txt", True, "x.txt"),
-    ("a.b/c", ".p", True, "a.b/c.p"),  # a dot in a folder's name is not an extension
-    ("d/b.csv", ".out", False, "d/b.csv.out"),
+    ("d/b.csv", ".parquet", "ext", "d/b.parquet"),
+    ("d/b.csv.gz", ".parquet", "ext", "d/b.parquet"),  # and the compression with it
+    ("d/b", ".parquet", "ext", "d/b.parquet"),
+    ("d/.hidden", ".x", "ext", "d/.hidden.x"),
+    ("x.gz", ".txt", "ext", "x.txt"),
+    ("a.b/c", ".p", "ext", "a.b/c.p"),  # a dot in a folder's name is not an extension
+    ("d/b.csv", ".out", "", "d/b.csv.out"),
+    ("d/b.csv.gz", ".zst", "codec", "d/b.csv.zst"),  # the compression alone
+    ("d/b.csv", ".gz", "codec", "d/b.csv.gz"),
+    ("d/b.csv.gz", "", "codec", "d/b.csv"),
 ])
-def test_output_names(rel: str, suffix: str, swap: bool, out: str) -> None:
+def test_output_names(rel: str, suffix: str, swap: str, out: str) -> None:
     assert maps.out_name(rel, suffix, swap) == out
 
 
@@ -280,22 +283,22 @@ def test_a_lambda_function_takes_an_object_of_any_size(tmp_path: Path) -> None:
 
 
 def test_a_file_is_done_while_its_output_is_newer() -> None:
-    cfg = ScanConfig("if-different", 0, outputs=(".parquet", True))
+    cfg = ScanConfig("if-different", 0, outputs=(".parquet", "ext", 0))
     out = FileMeta("a.csv", 3, mtime=200.0)  # the output, under its source's name
     assert not needs_copy(FileMeta("a.csv", 10, mtime=100.0), out, cfg)
     assert needs_copy(FileMeta("a.csv", 10, mtime=300.0), out, cfg)
     assert needs_copy(FileMeta("a.csv", 10, mtime=300.0), None, cfg)
     assert needs_copy(FileMeta("a.csv", 10, mtime=100.0), out, ScanConfig(
-        "always", 0, outputs=(".parquet", True)))
+        "always", 0, outputs=(".parquet", "ext", 0)))
     assert not needs_copy(FileMeta("a.csv", 10, mtime=300.0), out, ScanConfig(
-        "never", 0, outputs=(".parquet", True)))
+        "never", 0, outputs=(".parquet", "ext", 0)))
 
 
 def test_sources_are_paired_with_their_outputs(tmp_path: Path) -> None:
     (tmp_path / "d").mkdir()
     (tmp_path / "d" / "a.parquet").write_bytes(b"x")
     (tmp_path / "d" / "z.parquet").write_bytes(b"x")  # of no source of this page
-    cfg = ScanConfig("if-different", 0, outputs=(".parquet", True))
+    cfg = ScanConfig("if-different", 0, outputs=(".parquet", "ext", 0))
     page = SimpleNamespace(files=[FileMeta("d/a.csv.gz", 5), FileMeta("d/b.csv", 5)], at="d",
                            part=False)
     for ranged in (False, True):
@@ -307,7 +310,7 @@ def test_sources_are_paired_with_their_outputs(tmp_path: Path) -> None:
 def test_two_sources_of_one_output_are_left_out() -> None:
     c = _Collector()
     c.decide([FileMeta("a.csv", 5), FileMeta("a.json", 5), FileMeta("b.csv", 5)], [],
-             ScanConfig("if-different", 0, outputs=(".parquet", True)))
+             ScanConfig("if-different", 0, outputs=(".parquet", "ext", 0)))
     assert [f.rel for f in c.small] == ["a.csv", "b.csv"]
     assert c.info.special == [("a.json", "output-name-conflict")]
 

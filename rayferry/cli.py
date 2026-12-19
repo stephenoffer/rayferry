@@ -18,6 +18,7 @@ from rayferry import (
     TransferError,
     __version__,
     check,
+    convert,
     delete,
     hashes,
     restore,
@@ -26,6 +27,7 @@ from rayferry import (
     undelete,
 )
 from rayferry import map as map_files
+from rayferry.formats import TARGETS
 
 GB = 1e9
 SIZES = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40, "p": 1 << 50}
@@ -138,12 +140,33 @@ def _parser() -> argparse.ArgumentParser:
     m.add_argument("--dst-opt", type=pair, action="append", default=[], metavar="KEY=VALUE",
                    help="an option for the destination store")
     m.add_argument("--dry-run", action="store_true", help="list and count, run nothing")
+    v = sub.add_parser("convert", help="convert every table, compressed file or image under SRC "
+                       "into DST: one output each")
+    v.add_argument("src")
+    v.add_argument("dst")
+    v.add_argument("--to", required=True, choices=TARGETS, metavar="FORMAT",
+                   help=f"one of {', '.join(TARGETS)}")
+    v.add_argument("--compression", default="",
+                   help="inside Parquet, ORC or Arrow; around CSV, TSV or JSON Lines")
+    v.add_argument("--level", type=int, help="the compression's level; an image's quality, 1-100")
+    v.add_argument("--row-group-size", type=int, metavar="ROWS", help="rows a Parquet row group")
+    v.add_argument("--max-side", type=int, metavar="PX",
+                   help="shrink images to at most this many pixels a side, in proportion")
+    v.add_argument("--split-size", type=size, default=256 << 20, metavar="SIZE",
+                   help="convert line files over this size in parts of it, side by side "
+                        "(default: 256M)")
+    v.add_argument("--overwrite", choices=("never", "if-different", "always"),
+                   default="if-different",
+                   help="if-different: convert only files changed since their output was written")
+    v.add_argument("--dst-opt", type=pair, action="append", default=[], metavar="KEY=VALUE",
+                   help="an option for the destination store")
+    v.add_argument("--dry-run", action="store_true", help="list and count, convert nothing")
     d = sub.add_parser("delete", help="delete everything under URI that the filters select")
     d.add_argument("uri")
     d.add_argument("--max-delete", type=int, metavar="N",
                    help="delete nothing if there are more than N files")
     d.add_argument("--dry-run", action="store_true", help="list and count, delete nothing")
-    for c in (k, h, w, r, u, m, d):
+    for c in (k, h, w, r, u, m, v, d):
         c.add_argument("--state-dir", help="where run state goes (a path or URI)")
         c.add_argument("--max-cpus", type=float,
                        help="most Ray CPUs to hold across the cluster (default: all free)")
@@ -275,6 +298,13 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
                 symlinks=args.symlinks, dry_run=args.dry_run, dst_options=dict(args.dst_opt),
                 state_dir=args.state_dir, max_cpus=args.max_cpus,
                 max_connections=args.max_connections, **common)
+        elif args.command == "convert":
+            summary = convert(
+                args.src, args.dst, to=args.to, compression=args.compression, level=args.level,
+                row_group_size=args.row_group_size, max_side=args.max_side,
+                split_size=args.split_size, overwrite=args.overwrite, symlinks=args.symlinks,
+                dry_run=args.dry_run, dst_options=dict(args.dst_opt), state_dir=args.state_dir,
+                max_cpus=args.max_cpus, max_connections=args.max_connections, **common)
         elif args.command == "delete":
             summary = delete(args.uri, max_delete=args.max_delete, dry_run=args.dry_run,
                              state_dir=args.state_dir, max_cpus=args.max_cpus,
@@ -322,8 +352,8 @@ def describe(s: dict[str, Any], command: str = "copy") -> str:
                 f"rayferry: brought back {s['undeleted']:,} files in {s['seconds']:,.0f} s")
         return line + (f"; {s['failed']:,} failed: see {s['state_dir']}/failures.parquet"
                        if s.get("failed") else "")
-    if command == "map":
-        return _mapped(s)
+    if command in ("map", "convert"):
+        return _mapped(s, command)
     if command == "hash":
         line = (f"rayferry: hashed {s['hashed']:,} files ({s['bytes'] / 1e9:,.1f} GB read) in "
                 f"{s['seconds']:,.0f} s; see {s['state_dir']}/hashes.parquet")
@@ -377,11 +407,12 @@ def _checked(s: dict[str, Any]) -> str:
     return line + (f"; see {s['state_dir']}/failures.parquet" if found else "")
 
 
-def _mapped(s: dict[str, Any]) -> str:
+def _mapped(s: dict[str, Any], command: str = "map") -> str:
     if s.get("dry_run"):
-        return (f"rayferry: would map {s['files_planned']:,} files "
+        return (f"rayferry: would {command} {s['files_planned']:,} files "
                 f"({s['bytes_planned'] / GB:,.1f} GB)")
-    line = (f"rayferry: mapped {s['mapped']:,} files ({s['bytes'] / GB:,.1f} GB read) in "
+    done = "converted" if command == "convert" else "mapped"
+    line = (f"rayferry: {done} {s['mapped']:,} files ({s['bytes'] / GB:,.1f} GB read) in "
             f"{s['seconds']:,.0f} s; see {s['state_dir']}/results.parquet")
     rest = ", ".join(f"{s[k]:,} {name}" for k, name in (
         ("same", "done already"), ("failed", "failed"), ("special", "left out")) if s.get(k))

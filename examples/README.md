@@ -9,6 +9,7 @@
 | [`find_duplicates.py`](find_duplicates.py) | Hashing a bucket, then finding files with the same bytes |
 | [`cool_old_objects.py`](cool_old_objects.py) | Moving objects past an age to a cheaper storage class, in place (needs a bucket) |
 | [`compress_files.py`](compress_files.py) | A function of yours on every file: gzip each into another folder, then count each one's lines |
+| [`tables_to_parquet.py`](tables_to_parquet.py) | Converting CSV and JSON Lines, gzipped or not, to Parquet, then reading the folder back as one table |
 | [`invoke_lambda.py`](invoke_lambda.py) | An AWS Lambda function written for S3 Batch Operations, on every object under a prefix (needs a bucket and a function) |
 | [`restore_then_copy.py`](restore_then_copy.py) | Asking for archived objects back, then copying each out once it is readable (needs a bucket) |
 | [`delete_old_files.py`](delete_old_files.py) | Deleting files older than an age, after counting them and asking |

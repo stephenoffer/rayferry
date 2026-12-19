@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import math
 import threading
 import uuid
 from collections.abc import Callable
@@ -20,20 +21,50 @@ from rayferry.backends.base import classify_os, http_class
 from rayferry.meta import Classified, FileMeta, Kind, MapJob, Scope, TryAgain
 
 COMPRESSED = (".gz", ".bz2", ".xz", ".zst", ".lz4", ".br", ".snappy")  # taken off with the type
+LINED = (".csv", ".tsv", ".jsonl", ".ndjson", ".json")  # convert splits these at line ends
+HEADED = (".csv", ".tsv")  # and gives each part after the first the file's first line
 
 
-def out_name(rel: str, suffix: str, swap: bool) -> str:
-    """A file's output name: rel with suffix added; with swap, in place of its extension and any
-    compression extension after it (a.csv.gz -> a.parquet)."""
+def out_name(rel: str, suffix: str, swap: str = "") -> str:
+    """A file's output name: rel with suffix added. swap "ext": in place of its extension and
+    any compression extension after it (a.csv.gz -> a.parquet); "codec": in place of its
+    compression extension alone (a.csv.gz -> a.csv.zst)."""
     if swap:
         head, slash, name = rel.rpartition("/")
         for ext in COMPRESSED:
             if name.endswith(ext) and len(name) > len(ext):
                 name = name[:-len(ext)]
                 break
-        stem, dot, _ = name.rpartition(".")
-        rel = f"{head}{slash}{stem if dot and stem else name}"
+        if swap == "ext":
+            stem, dot, _ = name.rpartition(".")
+            name = stem if dot and stem else name
+        rel = f"{head}{slash}{name}"
     return rel + suffix
+
+
+def kind_of(rel: str) -> tuple[str, str]:
+    """A file name's format and compression extensions, lowercase: a.CSV.gz -> (".csv", ".gz")."""
+    name, codec = rel.rpartition("/")[2].lower(), ""
+    for ext in COMPRESSED:
+        if name.endswith(ext) and len(name) > len(ext):
+            name, codec = name[:-len(ext)], ext
+            break
+    stem, dot, ext = name.rpartition(".")
+    return (f".{ext}" if dot and stem else ""), codec
+
+
+def parts(rel: str, size: int, split: int) -> int:
+    """How many parts a line file over split bytes is converted in; 0 for one whole."""
+    if not split or size <= split or kind_of(rel) not in [(ext, "") for ext in LINED]:
+        return 0
+    return math.ceil(size / split)
+
+
+def outputs(rel: str, size: int, suffix: str, swap: str, split: int = 0) -> list[str]:
+    """Every output a file makes: one, or name.partNNNNN + suffix for each of its parts."""
+    n = parts(rel, size, split)
+    return [out_name(rel, f".part{i:05d}{suffix}", swap) for i in range(n)] if n else [
+        out_name(rel, suffix, swap)]
 
 
 def endpoint(fn: Any) -> str:
