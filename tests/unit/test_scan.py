@@ -291,26 +291,48 @@ class Listed:
         return sorted(f for f in found if f > after)  # as S3 and GCS: not the one holding it
 
 
-def rounds(store: Any, first: int, budget: int) -> tuple[list[str], int]:
-    """Every name a listing finds, and in how many rounds: each round lists, side by side, what
+def rounds(store: Any, first: int, budget: int, cfg: ScanConfig = CFG) -> tuple[list[Page], int]:
+    """Every page a listing finds, and in how many rounds: each round lists, side by side, what
     the one before handed back."""
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr("rayferry.scan.FIRST", first)
         patch.setattr("rayferry.scan.BUDGET", budget)
-        todo, seen, n = starts(store, CFG), list[str](), 0
+        todo, seen, n = starts(store, cfg), list[Page](), 0
         while todo:
             n, now, todo = n + 1, todo, []
             for work in now:
-                seen += [f.rel for page in pages(store, work, CFG, todo) for f in page.files]
+                seen += pages(store, work, cfg, todo)
     return seen, n
 
 
-@given(st.lists(st.lists(st.text("ab0", min_size=1, max_size=3), min_size=1, max_size=3).map(
-    "/".join), unique=True, max_size=80), st.integers(1, 6))
+def listed(found: list[Page]) -> list[str]:
+    return sorted(f.rel for page in found for f in page.files)
+
+
+folder_trees = st.lists(st.lists(st.text("ab0", min_size=1, max_size=3), min_size=1,
+                                 max_size=3).map("/".join), unique=True, max_size=80)
+
+
+@given(folder_trees, st.integers(1, 6))
 @settings(max_examples=300, deadline=None)
 def test_ranges_split_at_folders_still_list_each_key_once(names: list[str], budget: int) -> None:
-    seen, _ = rounds(Listed(names), budget, 4 * budget)
-    assert sorted(seen) == sorted(names)
+    found, _ = rounds(Listed(names), budget, 4 * budget)
+    assert listed(found) == sorted(names)
+
+
+@given(folder_trees, st.integers(1, 6))
+@settings(max_examples=300, deadline=None)
+def test_a_file_named_as_a_folder_is_reported_however_the_listing_splits(
+        names: list[str], budget: int) -> None:
+    """"a" and "a/b", on two pages: the folder was made, then "a" written over it or not, as
+    the two tasks fell. A cut at each folder, "a/" among them, put them on two pages always."""
+    cfg = replace(CFG, dst_dirs=True)
+    whole, split = _Collector(), _Collector()
+    whole.decide([meta(n) for n in names], [], cfg)
+    found, _ = rounds(Listed(names), budget, 4 * budget, cfg)
+    for page in found:
+        split.decide(page.files, [], cfg, tuple(page.dirs))
+    assert sorted(split.info.special) == sorted(whole.info.special)
 
 
 def test_keys_numbered_within_folders_are_listed_side_by_side(
@@ -320,11 +342,11 @@ def test_keys_numbered_within_folders_are_listed_side_by_side(
     copy of 47,342 files with nothing to do spent ten seconds so."""
     names = [f"{g}/{i // 20:04d}/{i:07d}.bin" for g in ("giant", "large", "small", "tiny")
              for i in range(600)]
-    seen, by_folders = rounds(Listed(names), 10, 160)
-    assert sorted(seen) == sorted(names) and by_folders <= 4
+    found, by_folders = rounds(Listed(names), 10, 160)
+    assert listed(found) == sorted(names) and by_folders <= 4
     monkeypatch.setattr(Listed, "folders_after", lambda *_: [])  # as before: no folders
-    seen, by_density = rounds(Listed(names), 10, 160)
-    assert sorted(seen) == sorted(names) and by_density >= 10
+    found, by_density = rounds(Listed(names), 10, 160)
+    assert listed(found) == sorted(names) and by_density >= 10
 
 
 def test_ten_thousand_folders_make_a_few_dozen_ranges() -> None:
@@ -336,8 +358,8 @@ def test_ten_thousand_folders_make_a_few_dozen_ranges() -> None:
     left: list[Work] = []
     list(pages(cast(Any, store), work, CFG, left))
     assert 32 <= len(left) <= 64
-    seen, _ = rounds(store, 1000, 20_000)
-    assert sorted(seen) == names
+    found, _ = rounds(store, 1000, 20_000)
+    assert listed(found) == names
 
 
 @pytest.mark.parametrize("ranged", [True, False])

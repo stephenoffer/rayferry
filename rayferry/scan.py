@@ -137,24 +137,44 @@ def pieces(first: str, last: str, hi: str | None, n: int = 16) -> list[tuple[str
     return list(zip(edges, bounds, strict=True))
 
 
-def by_folder(b: Backend, first: str, last: str, hi: str | None) -> list[tuple[str, str | None]]:
-    """(last, hi] split as pieces() splits it, and also at the folders past last under each
-    folder that holds last: one request a level. With keys numbered within folders, as in
-    tiny/0012/0012345.bin, a page shows no density past its own folder, so the last piece held
-    the rest, and one task listed it page by page while the others found nothing. The names
-    only divide the range, so whatever they are, every key is still listed once.
-
-    folders_after(rel_dir, after): the folders directly under rel_dir whose names, ending in
-    "/", sort after `after`, as many as one request returns. S3 and GCS have it."""
+def beyond(b: Backend, last: str) -> set[str]:
+    """The folders past last under each folder that holds it, one request a level, where the
+    store can name them. folders_after(rel_dir, after): the folders directly under rel_dir whose
+    names, ending in "/", sort after `after`, as many as one request returns. S3 and GCS have it."""
     found, rel_dir, ask = set[str](), parent(last), getattr(b, "folders_after", None)
     while ask is not None:
         found.update(patiently(b, ask, rel_dir, last))
         if not rel_dir:
             break
         rel_dir = parent(rel_dir)
+    return found
+
+
+def by_folder(first: str, last: str, hi: str | None,
+              found: set[str]) -> list[tuple[str, str | None]]:
+    """(last, hi] split as pieces() splits it, and also at the folders found past last. With keys
+    numbered within folders, as in tiny/0012/0012345.bin, a page shows no density past its own
+    folder, so the last piece held the rest, and one task listed it page by page while the
+    others found nothing. The names only divide the range, so whatever they are, every key is
+    still listed once."""
     edges = sorted({lo for lo, _ in pieces(first, last, hi)}
                    | set(few(sorted(f for f in found if f > last and (hi is None or f < hi)))))
     return list(zip(edges, [*edges[1:], hi], strict=True))
+
+
+def cut_off(b: Backend, files: list[FileMeta], end: str | None,
+            found: set[str] | None) -> list[str]:
+    """Files of a page with a folder of the same name past where the page ends: "a", where "a/b"
+    is listed by another page. A file and its folder on one page are told apart there, and these
+    must be too. Only a name the end begins with can be one, and few pages hold one. found: the
+    folders past the end, if they were asked for; if not, they are asked for under each name."""
+    ask = getattr(b, "folders_after", None)
+    if end is None or ask is None:
+        return []
+    near = sorted({f.rel for f in files if end.startswith(f.rel) and not f.rel.endswith("/")
+                   and end[len(f.rel):len(f.rel) + 1] <= "/"})
+    return [rel for rel in near
+            if f"{rel}/" in (found if found is not None else patiently(b, ask, parent(rel), rel))]
 
 
 def few(folders: list[str]) -> list[str]:
@@ -376,7 +396,7 @@ class _Collector:
 
 class Page(NamedTuple):
     files: list[FileMeta]
-    dirs: list[str]  # walking: the subdirectories
+    dirs: list[str]  # walking: the subdirectories; by range: files named as folders past it
     at: str = ""  # walking: the directory
     part: bool = False  # walking: only some of its files, perhaps of very many
 
@@ -419,10 +439,13 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
                      for lo, hi in zip(folders, [*folders[1:], work.hi], strict=True)]
             work = replace(work, hi=folders[0])  # what lies before the first of them
         files, more = patiently(b, b.list_range, work.lo, work.hi, work.budget)
-        if more:
+        found = beyond(b, files[-1].rel) if more else None
+        if found is not None:
             left += [Work(lo=lo, hi=hi, ranged=True, budget=more_budget)
-                     for lo, hi in by_folder(b, files[0].rel, files[-1].rel, work.hi)]
-        yield Page(files, [])
+                     for lo, hi in by_folder(files[0].rel, files[-1].rel, work.hi, found)]
+        named = cfg.dst_dirs and not cfg.single  # only where a folder and a file share a name
+        yield Page(files, cut_off(b, files, files[-1].rel if more else work.hi, found) if named
+                   else [])
         return
     stack, listed, deadline = list(work.dirs), 0, time.monotonic() + 10.0
     rest = work.rest
