@@ -183,7 +183,7 @@ def test_write_head_read_list(store: Backend) -> None:
     assert store.head("dir/missing") is None
 
 
-@every()
+@every("multipart")  # a copy's preflight tries a multipart upload
 def test_a_file_from_a_disk_is_stored_as_the_type_its_name_says(store: Backend,
                                                                  tmp_path: Path) -> None:
     """Uploads from a disk carried no type, so S3 served every one as binary/octet-stream, and so
