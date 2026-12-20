@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import os
 import uuid
 from collections import deque
@@ -27,6 +28,7 @@ LOSSY = 0.02  # more retransmits than this above a path's usual share mean conge
 
 log = logging.getLogger("rayferry")
 PREFLIGHT_TIMEOUT = 120.0
+WARM = 32  # most worker processes started on a node before there is work for them
 
 
 def connect() -> str:
@@ -62,6 +64,28 @@ def alive_nodes(only: str = "") -> dict[str, NodeInfo]:
             out[n["NodeID"]] = NodeInfo(n["NodeID"], float(res["CPU"]), float(res.get("memory", 0)),
                                         n.get("NodeManagerAddress", ""))
     return out
+
+
+@ray.remote(num_cpus=0)
+def _ready(*specs: Spec) -> None:
+    """Load what a listing or a unit loads first. A task that finds no idle worker process waits
+    for Ray to start one, about 0.8 s, and Ray gives a job's idle ones to any of its tasks."""
+    with contextlib.suppress(Exception):  # the work itself reports what is wrong
+        from rayferry import scan, worker  # noqa: F401
+        from rayferry.backends import open_backend
+
+        for spec in specs:
+            open_backend(spec)
+
+
+def warm(nodes: dict[str, NodeInfo], *specs: Spec, cap: float | None = None) -> None:
+    """Have each node start worker processes while preflight runs, one a CPU up to WARM (and
+    to cap, the CPUs the run may hold), without waiting for them."""
+    for node_id, info in nodes.items():
+        n = min(int(info.cpu), WARM, math.ceil(cap) if cap else WARM)
+        for _ in range(n):
+            _ready.options(scheduling_strategy=NodeAffinitySchedulingStrategy(
+                node_id, soft=True)).remote(*specs)
 
 
 def start_probe(node_id: str) -> Any:

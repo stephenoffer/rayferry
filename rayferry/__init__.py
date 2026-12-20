@@ -873,6 +873,8 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     elif mapping:
         map_job = replace(map_job, run=os.urandom(8).hex())
     src_spec, dst_spec = Spec(roots.src, src_opts), Spec(roots.dst, dst_opts)
+    if not dry_run:
+        cluster.warm(cluster.alive_nodes(only), src_spec, dst_spec, cap=max_cpus)
     source, target = open_backend(src_spec), open_backend(dst_spec)
     where = Spec(_normalize(state_dir) if state_dir else default_dir(src_spec, dst_spec) + (
         "-check" if check else ""))
