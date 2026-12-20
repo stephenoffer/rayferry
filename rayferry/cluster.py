@@ -17,7 +17,7 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 import rayferry
 from rayferry.backends.base import GiB
 from rayferry.control import Breaker, Resource, Signal
-from rayferry.meta import Seen, Spec
+from rayferry.meta import WORKER_LOGS, Seen, Spec
 from rayferry.probe import MANY, Counters, NodeProbe, Preflight
 from rayferry.roots import local_root, sample
 
@@ -35,12 +35,13 @@ def connect() -> str:
         return "existing"
     # A Ray Job ships its own code (working_dir); elsewhere, ship this package to the workers.
     env = None if "RAY_JOB_CONFIG_JSON_ENV_VAR" in os.environ else {"py_modules": [rayferry]}
+    shown = os.environ.get(WORKER_LOGS) == "1"  # off by default: a million files, a million lines
     try:
-        ray.init(address="auto", runtime_env=env, log_to_driver=False)
+        ray.init(address="auto", runtime_env=env, log_to_driver=shown)
         return "cluster"
     except ConnectionError:
         log.info("no Ray cluster found; starting Ray on this machine")
-        ray.init(log_to_driver=False)
+        ray.init(log_to_driver=shown)
         return "local"
 
 

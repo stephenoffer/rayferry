@@ -32,6 +32,7 @@ from rayferry import (
 )
 from rayferry import map as map_files
 from rayferry.formats import TARGETS
+from rayferry.meta import WORKER_LOGS
 
 GB = 1e9
 SIZES = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40, "p": 1 << 50}
@@ -246,8 +247,10 @@ def _parser() -> argparse.ArgumentParser:
         c.add_argument("--json-progress", action="store_true",
                        help="one line of JSON per second on stdout, and the summary as the last")
         c.add_argument("-q", "--quiet", action="store_true", help="no progress lines")
-        c.add_argument("-v", "--verbose", action="store_true",
-                       help="log at INFO level as the run goes, not only warnings")
+        c.add_argument("-v", "--verbose", action="count", default=0,
+                       help="log what the controller does every 30 seconds and each estimate it "
+                       "lowers; -vv also shows what the Ray workers print and log")
+        c.add_argument("--log-file", metavar="PATH", help="also append the log to PATH")
     return p
 
 
@@ -304,8 +307,14 @@ def main(argv: list[str] | None = None) -> int:
 
 def _main(argv: list[str] | None, out: IO[str]) -> int:
     args = _parser().parse_args(argv)
-    logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
-                        format="%(asctime)s %(levelname)s %(message)s")
+    shape = "%(asctime)s %(levelname)s %(message)s"
+    logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format=shape)
+    if args.log_file:  # not through basicConfig: it does nothing once the log has a handler
+        to_file = logging.FileHandler(args.log_file)
+        to_file.setFormatter(logging.Formatter(shape))
+        logging.getLogger().addHandler(to_file)
+    if args.verbose > 1:
+        os.environ[WORKER_LOGS] = "1"
     files = None
     if args.files_from:
         with args.files_from as f:
