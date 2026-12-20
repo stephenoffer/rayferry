@@ -6,6 +6,7 @@ import base64
 import contextlib
 import errno
 import hashlib
+import mimetypes
 import os
 import re
 import socket
@@ -282,6 +283,13 @@ def join(prefix: str, rel: str) -> str:
 
 _OURS = re.compile(  # 0.1 put the file's own name in front
     r"\.(?:.+\.)?rayferry-(?:(?:old-)?[0-9a-f]{12,16}\.tmp|(?:mark|probe)-[0-9a-f]{12})", re.DOTALL)
+
+
+def named_type(rel: str) -> dict[str, str]:
+    """The Content-Type a file's name implies, for a store that keeps none. Object stores serve a
+    file as its type: uploaded from a disk without one, every file was binary/octet-stream."""
+    kind = mimetypes.guess_type(rel)[0]
+    return {"content_type": kind} if kind else {}
 
 
 def ours(name: str) -> bool:

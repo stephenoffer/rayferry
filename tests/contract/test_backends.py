@@ -21,7 +21,7 @@ from pathlib import Path
 import google_crc32c
 import pytest
 
-from rayferry import TransferError, transfer, undelete
+from rayferry import TransferError, pack, transfer, undelete
 from rayferry.backends import open_backend
 from rayferry.backends.base import CHANGED, Backend, MiB
 from rayferry.meta import FileMeta, Kind, Spec
@@ -181,6 +181,23 @@ def test_write_head_read_list(store: Backend) -> None:
     assert [(f.rel, f.size) for f in files] == [("dir/a.txt", len(data))]
     assert "dir" in store.list_dir("")[1]
     assert store.head("dir/missing") is None
+
+
+@every()
+def test_a_file_from_a_disk_is_stored_as_the_type_its_name_says(store: Backend,
+                                                                 tmp_path: Path) -> None:
+    """Uploads from a disk carried no type, so S3 served every one as binary/octet-stream, and so
+    were the files that pack, convert and map write."""
+    src = tmp_path / "site"
+    src.mkdir()
+    (src / "index.html").write_text("<p>hello</p>")
+    there = dict(store.spec.options)
+    transfer(str(src), store.spec.uri, dst_options=there, state_dir=str(tmp_path / "state"))
+    assert store.read("index.html", 0, None, None)[1].get("content_type") == "text/html"
+    pack(str(src), f"{store.spec.uri}/packed", name="site", dst_options=there,
+         state_dir=str(tmp_path / "packing"))
+    tar = store.read("packed/site-000000.tar", 0, None, None)[1]
+    assert tar.get("content_type") == "application/x-tar"
 
 
 @every()

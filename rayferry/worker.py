@@ -21,7 +21,7 @@ import ray
 
 from rayferry import maps, shards
 from rayferry.backends import open_backend
-from rayferry.backends.base import MISREAD, Backend, Pipes, SourceChanged
+from rayferry.backends.base import MISREAD, Backend, Pipes, SourceChanged, named_type
 from rayferry.meta import (
     BATCHED,
     NO_COPY,
@@ -342,7 +342,7 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     rel, out = maps.out_name(f.rel, suffix, job.swap), bytes(got)
     crc = _crc(out, x.unit.verify)
     made = replace(f, rel=rel, size=len(out), crc32c=crc, sparse=False)
-    x.meter.timed(x.dst, "w", f.type_key, len(out), x.dst.write, rel, out, {}, made,
+    x.meter.timed(x.dst, "w", f.type_key, len(out), x.dst.write, rel, out, named_type(rel), made,
                   x.unit.no_clobber, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", rel),))
 
@@ -367,8 +367,8 @@ def _gather(i: int, op: Op, out: FileMeta, x: Ctx, job: MapJob) -> OpResult:
     crc = _crc(body, x.unit.verify)
     _folders(x, [out.rel])
     made = replace(out, size=len(body), crc32c=crc, version=None, sparse=False)
-    x.meter.timed(x.dst, "w", out.type_key, len(body), x.dst.write, out.rel, body, {}, made,
-                  False, crc)
+    x.meter.timed(x.dst, "w", out.type_key, len(body), x.dst.write, out.rel, body,
+                  named_type(out.rel), made, False, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", out.rel),))
 
 

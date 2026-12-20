@@ -31,6 +31,7 @@ from rayferry.backends.base import (
     delete_each,
     hidden,
     join,
+    named_type,
     option,
     split_uri,
 )
@@ -327,7 +328,7 @@ class Posix:
             data = _pread(fd, start, stop - start)
             if _version(os.fstat(fd)) != _version(before):
                 raise SourceChanged(rel)
-            return data, {}
+            return data, named_type(rel)
         finally:
             os.close(fd)
 
@@ -337,7 +338,8 @@ class Posix:
         st = os.stat(self.path(rel))  # a file that is missing or has changed says so now
         if version and _version(st) != version:
             raise SourceChanged(rel)
-        return self._pieces(rel, start, st.st_size if end is None else end, _version(st)), {}
+        stop = st.st_size if end is None else end
+        return self._pieces(rel, start, stop, _version(st)), named_type(rel)
 
     def _pieces(self, rel: str, start: int, stop: int, version: str) -> Iterator[bytes]:
         fd = os.open(self.path(rel), os.O_RDONLY)  # only once read: one never read leaks none
