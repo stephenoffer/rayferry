@@ -8,7 +8,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import pyarrow.parquet as pq
 import pytest
@@ -130,13 +130,17 @@ def test_a_result_missing_is_what_the_function_said_or_a_temporary_failure() -> 
 
 
 class LambdaService(BaseHTTPRequestHandler):
-    """Lambda's Invoke API, as boto3 speaks it: a function that answers by the object's key."""
+    """Lambda's Invoke API, as boto3 speaks it: a function that answers by the object's key.
+    `keys` are those it was invoked for."""
+
+    keys: ClassVar[list[str]] = []
 
     def do_POST(self) -> None:
         assert self.path.startswith("/2015-03-31/functions/") and self.path.endswith(
             "/invocations")
         event = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         key = event["tasks"][0]["s3Key"]
+        self.keys.append(key)
         status, headers, body = 200, {}, task_result("Succeeded", f"saw {key}")(event)
         if key == "p/boom":
             headers = {"X-Amz-Function-Error": "Unhandled"}
@@ -157,7 +161,9 @@ class LambdaService(BaseHTTPRequestHandler):
 
 def test_lambda_is_invoked_over_its_own_api(monkeypatch: pytest.MonkeyPatch) -> None:
     """boto3 itself, against a stand-in for the service: what it sends, and how its function
-    errors and throttles come back."""
+    errors and throttles come back. Each is invoked once: rayferry owns retries, and botocore's
+    max_attempts of 1 had invoked a throttled function a second time."""
+    LambdaService.keys = []
     server = ThreadingHTTPServer(("127.0.0.1", 0), LambdaService)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -169,6 +175,7 @@ def test_lambda_is_invoked_over_its_own_api(monkeypatch: pytest.MonkeyPatch) -> 
         with pytest.raises(ClientError) as busy:
             fn.invoke("b", "p/busy", {}, "r")
         assert fn.classify(busy.value).kind is Kind.THROTTLED
+        assert LambdaService.keys == ["p/a b", "p/boom", "p/busy"]
     finally:
         server.shutdown()
 

@@ -13,6 +13,7 @@ import pytest
 import requests
 from azure.storage.blob import BlobClient, StandardBlobTier
 from botocore.awsrequest import AWSResponse
+from botocore.exceptions import ClientError
 from botocore.response import StreamingBody
 from botocore.stub import Stubber
 from google.auth.credentials import AnonymousCredentials
@@ -25,7 +26,7 @@ from rayferry.backends.base import Backend, b64crc
 from rayferry.backends.gcs import GCS
 from rayferry.backends.posixfs import Posix
 from rayferry.backends.s3 import S3
-from rayferry.meta import FileMeta, Spec
+from rayferry.meta import FileMeta, Kind, Spec
 from rayferry.pipe import Pipe
 
 REGION = ("region", "us-east-1")
@@ -369,6 +370,52 @@ def test_a_piped_upload_is_sent_as_it_is_read_unsigned_and_checked(
     headers, body = piped_put(monkeypatch, data, google_crc32c.value(data), True)
     assert body == data and headers["x-amz-content-sha256"] == "UNSIGNED-PAYLOAD"
     assert headers["x-amz-checksum-crc32c"] == b64crc(google_crc32c.value(data))
+
+
+def slowed(monkeypatch: pytest.MonkeyPatch) -> tuple[S3, list[Any]]:
+    """A bucket whose every upload S3 asks to slow down, once it has the body; and the
+    requests it got."""
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "k")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "s")
+    store, got = bucket("b"), list[Any]()
+
+    def answer(request: Any, **_: Any) -> AWSResponse:
+        got.append(request)
+        if hasattr(request.body, "read"):
+            request.body.read()
+        error = b"<Error><Code>SlowDown</Code><Message>Reduce your request rate.</Message></Error>"
+        return AWSResponse(request.url, 503, {},
+                           SimpleNamespace(stream=lambda *a, **k: iter([error])))
+
+    store.client.meta.events.register("before-send.s3.PutObject", answer)
+    return store, got
+
+
+def test_a_throttle_comes_back_from_the_one_request_sent(monkeypatch: pytest.MonkeyPatch,
+                                                         ) -> None:
+    """Rayferry owns retries, and slows the whole cluster for a throttle. botocore's
+    max_attempts counts retries: set to 1, it sent each request again after its own wait, and
+    a throttle that the second one met as well was all Rayferry heard."""
+    store, got = slowed(monkeypatch)
+    with pytest.raises(ClientError) as err:
+        store.write("f", b"data", {}, F, False, None)
+    assert len(got) == 1 and store.classify(err.value).kind is Kind.THROTTLED
+
+
+def test_a_throttled_piped_upload_says_it_was_throttled(monkeypatch: pytest.MonkeyPatch,
+                                                        ) -> None:
+    """botocore's second try of a piped upload could not rewind its body. On eight nodes
+    hundreds of uploads that S3 had asked to slow down failed as UnseekableStreamError, which
+    counts against the node: breakers paused nodes, and each file was read and sent again."""
+    store, got = slowed(monkeypatch)
+    data = b"piped" * 1000
+    pipe = Pipe(len(data), crc=True)
+    pipe.put(data)
+    pipe.end()
+    with pytest.raises(ClientError) as err:
+        store.write_from("f", pipe, {}, F, False, google_crc32c.value(data))
+    assert len(got) == 1 and store.classify(err.value).kind is Kind.THROTTLED
 
 
 def test_a_piped_upload_works_out_its_checksum_as_it_goes(monkeypatch: pytest.MonkeyPatch,
