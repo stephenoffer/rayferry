@@ -119,11 +119,11 @@ def test_a_local_destinations_write_speed_is_measured(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(("cpus", "cap", "started"), [
-    ((8, 64), None, {"a": 8, "b": cluster.WARM}),  # one a CPU, up to WARM
-    ((8, 64), 2.5, {"a": 3, "b": 3}),  # and no more than the run may hold
+    ((8, 64), None, (8, cluster.WARM)),  # one a CPU, up to WARM
+    ((8, 64), 2.5, (3, 3)),  # and no more than the run may hold
 ])
 def test_each_node_starts_a_worker_a_cpu_before_preflight_ends(
-        cpus: tuple[int, int], cap: float | None, started: dict[str, int],
+        cpus: tuple[int, int], cap: float | None, started: tuple[int, int],
         monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[str] = []
 
@@ -133,6 +133,7 @@ def test_each_node_starts_a_worker_a_cpu_before_preflight_ends(
             return type("Call", (), {"remote": lambda _, *specs: calls.append(node)})()
 
     monkeypatch.setattr(cluster, "_ready", Ready())
-    nodes = {n: cluster.NodeInfo(n, c, 1e11, "") for n, c in zip("ab", cpus, strict=True)}
+    ids = ("a" * 56, "b" * 56)  # as Ray's node IDs: 28 bytes, in hex
+    nodes = {n: cluster.NodeInfo(n, c, 1e11, "") for n, c in zip(ids, cpus, strict=True)}
     cluster.warm(nodes, cap=cap)
-    assert {n: calls.count(n) for n in nodes} == started
+    assert tuple(calls.count(n) for n in ids) == started
