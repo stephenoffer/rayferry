@@ -563,6 +563,16 @@ class S3:
         return (isinstance(src, S3) and bool(src.bucket_region and self.bucket_region)
                 and src.bucket_region != self.bucket_region)
 
+    def region_to_tell(self) -> str | None:
+        """The bucket's region, for clients elsewhere to be made with, where none was given and
+        the bucket is on AWS. A client that does not know it sends its first request to the
+        default region, and S3 answers with the bucket's; botocore sends the request there
+        again, which a piped upload cannot be. On eight nodes 783 uploads a run failed so: each
+        was read again, and the failures paused nodes."""
+        if option(self.spec, "region") or not self.aws or self.bucket.startswith("arn:"):
+            return None  # an access point's ARN names its region
+        return self.bucket_region
+
     @functools.cached_property
     def bucket_region(self) -> str | None:
         """Where the bucket is, as S3 says in its answer to a HEAD of it, a refusal included.
