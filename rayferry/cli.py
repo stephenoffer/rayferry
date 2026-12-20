@@ -177,7 +177,7 @@ def _parser() -> argparse.ArgumentParser:
         c.add_argument("--overwrite", choices=("never", "if-different", "always"),
                        default="if-different",
                        help="if-different: write only outputs that are missing or older than "
-                            "one of their files")
+                            "one of their files (compact: whose files changed)")
         c.add_argument("--dst-opt", type=pair, action="append", default=[], metavar="KEY=VALUE",
                        help="an option for the destination store")
         c.add_argument("--dry-run", action="store_true", help="list and count, write nothing")

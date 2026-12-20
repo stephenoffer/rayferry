@@ -24,7 +24,7 @@ import ray
 from rayferry.backends import open_backend
 from rayferry.backends.base import Backend, ours, shown, unsafe
 from rayferry.maps import kind_of, outputs
-from rayferry.meta import FileMeta, Spec
+from rayferry.meta import FileMeta, Spec, past
 from rayferry.packer import LIMITS, queue_of
 from rayferry.roots import confirm, leads_inside, local_root
 from rayferry.worker import patiently
@@ -428,21 +428,12 @@ def _spans(cfg: ScanConfig) -> list[tuple[str, str | None]]:
     spans: list[tuple[str, str | None]] = []
     lo = ""
     for b in kept:
-        hi = _past(b)
+        hi = past(b)
         spans.append((max(_before(b), lo), hi))
         if hi is None:
             break
         lo = hi  # where the last one ended: no key is listed twice
     return spans
-
-
-def _past(prefix: str) -> str | None:
-    """A key after every key that begins with prefix, and before every other key after them."""
-    head = prefix.rstrip(chr(0x10FFFF))
-    if not head:
-        return None
-    nxt = ord(head[-1]) + 1
-    return head[:-1] + chr(0xE000 if 0xD800 <= nxt <= 0xDFFF else nxt)  # no surrogate halves
 
 
 def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],

@@ -597,9 +597,11 @@ def compact(
     10,000 files, in the same folder of dst, and return the run summary. Parquet files become
     Parquet, compressed as compression says (snappy if not); their columns must match. Line
     files (CSV, TSV, JSON Lines, text and logs) of one kind and compression become one of
-    them, a CSV's first line once. Outputs are named name-00000 with their files' extensions.
-    Other files are left out: max_size picks the small ones. replace deletes each file from src
-    once its output is written, as a move does; outputs are then named name-<16 hexadecimal
+    them, a CSV's first line once. Outputs are named name-00000-<8 hexadecimal digits of their
+    files> with their files' extensions: a rerun writes only those whose files changed, then
+    deletes the outputs they replace, so every row is in one output. Other files are left
+    out: max_size picks the small ones. replace deletes each file from src once its output is
+    written, as a move does; outputs are then named name-<16 hexadecimal
     digits of their files' names, sizes and times>, so a later run never writes over them.
     """
     from rayferry.formats import check

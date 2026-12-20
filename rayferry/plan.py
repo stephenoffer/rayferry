@@ -187,7 +187,8 @@ class Plan:
                            mtime=max(m.mtime for m in g.members))  # what it reads, and when
             if g.offsets:
                 self.layout[g.rel] = g
-            self.queues.push(Op(OpKind.MAP, out, members=g.members))
+            self.queues.push(Op(OpKind.MAP, out, members=g.members,
+                                attrs=(("last", "1"),) if g.last else ()))
         self.gathered = []
 
     def _add_large(self, f: FileMeta) -> None:

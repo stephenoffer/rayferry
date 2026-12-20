@@ -109,6 +109,15 @@ class FileMeta:
     special: str = ""  # non-empty: not copied, and why (fifo, archived, name-too-long, ...)
 
 
+def past(prefix: str) -> str | None:
+    """A key after every key that begins with prefix, and before every other key after them."""
+    head = prefix.rstrip(chr(0x10FFFF))
+    if not head:
+        return None
+    nxt = ord(head[-1]) + 1
+    return head[:-1] + chr(0xE000 if 0xD800 <= nxt <= 0xDFFF else nxt)  # no surrogate halves
+
+
 _TEXT = ("json", "xml", "csv", "yaml", "javascript", "x-sh", "toml", "sql")
 _ARCHIVE = ("zip", "gzip", "x-tar", "x-bzip2", "x-7z-compressed", "zstd", "x-xz", "x-rar")
 _COLUMNAR = (".parquet", ".orc", ".arrow", ".feather", ".avro", ".npy", ".npz", ".safetensors")
