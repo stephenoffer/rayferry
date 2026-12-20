@@ -175,7 +175,7 @@ def test_lambda_is_invoked_over_its_own_api(monkeypatch: pytest.MonkeyPatch) -> 
         with pytest.raises(ClientError) as busy:
             fn.invoke("b", "p/busy", {}, "r")
         assert fn.classify(busy.value).kind is Kind.THROTTLED
-        assert LambdaService.keys == ["p/a b", "p/boom", "p/busy"]
+        assert LambdaService.keys == ["p/a%20b", "p/boom", "p/busy"]  # quoted, as sent
     finally:
         server.shutdown()
 
