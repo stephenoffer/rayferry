@@ -182,3 +182,12 @@ def test_python_m_runs_main_once_everything_is_defined() -> None:
     last = tree.body[-1]
     assert isinstance(last, ast.If) and "__main__" in ast.unparse(last.test)
 
+
+
+def test_every_option_says_what_it_does() -> None:
+    """--overwrite, --verify, --server-side, --include, --exclude and --symlinks said nothing
+    in --help, and the choices alone don't say what each does or which is the default."""
+    sub = next(a for a in cli._parser()._actions if isinstance(a, argparse._SubParsersAction))
+    silent = [f"{name} {a.option_strings[0]}" for name, p in sub.choices.items()
+              for a in p._actions if a.option_strings and not a.help]
+    assert silent == []
