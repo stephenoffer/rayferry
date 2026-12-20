@@ -12,95 +12,139 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Apache-2.0"></a>
 </p>
 
-**Move 11 TB between buckets in 51 seconds.**
+**Bulk data jobs in minutes, not overnight.**
 
-Your cluster shouldn't sit idle while it waits for data. Rayferry puts every machine in your Ray
-cluster to work on the files in your buckets: copying them, converting them, checking them and
-staging them onto every node. There is nothing to tune. It works out what each file will cost from
-its size and type, fills every machine to fit, and learns as it goes.
+Moving a data lake to another cloud. Turning raw JSON into Parquet. Joining the small files that
+slow down every query. Proving a backup is complete before you delete the original. Each of these
+touches every file you have. Copy tools do it from one machine, which can take hours while the rest
+of your cluster sits idle, and the alternative is a Spark or Ray Data job you write and tune
+yourself.
 
-Even on one machine, it copied 11 TB between S3 buckets 6 times as fast as s3p and 16 times as fast
-as rclone. s5cmd copied none of those files. And it isn't only copies: on eight machines, Rayferry
-turned 172 GB of JSON Lines into Parquet in 48 seconds. Ray Data, on the same eight, hadn't
-finished after 40 minutes.
+Rayferry runs them on every machine in your Ray cluster at once. If you use Ray, you already have
+everything it needs: install it with pip and point it at a bucket. It works out how much each
+machine and each store can take, so there is nothing to tune.
 
-| **51 s** | **6.1x** | **8.2x** | **$0.06** |
-|:-:|:-:|:-:|:-:|
-| for 11 TB between S3 buckets, on eight machines | as fast as s3p, the fastest other tool we tried, on one machine | as fast as Ray Data at turning 100,000 JPEGs into WebP | [of machine time](docs/benchmarks.md#what-it-costs) to copy 1.1 TB. AWS DataSync charges about $14 |
+```bash
+pip install "rayferry[all] @ git+https://github.com/stephenoffer/rayferry"
+
+rayferry copy s3://old-lake gs://new-lake
+```
+
+No cluster? It runs on the machine you're on. Stopped halfway? Run the same command again and it
+picks up where it left off.
+
+## What it does for you
+
+### Move a data lake in minutes, not a weekend
+
+A migration to a new account, region or cloud, or a fresh backup, means copying every object you
+have. With its defaults, the AWS CLI had copied 35 of 640 files, 11 TB in all, when we stopped it
+after 30 minutes.
+
+```bash
+rayferry copy s3://old-lake s3://new-lake
+```
+
+Rayferry copied the same 11 TB in 77 seconds on one machine, and in 51 seconds on eight. From S3 to
+Google Cloud Storage it was 5.4 times as fast as rclone. Copying 1.1 TB took $0.06 of machine time,
+where AWS DataSync charges about $14.
+
+### Turn raw files into tables and training sets
+
+Events land as JSON Lines and CSV, and images as JPEG. Before anyone can query or train on them,
+someone writes a Spark or Ray Data job to convert them, sizes a cluster for it, and watches it run.
+
+```bash
+rayferry convert s3://raw/events s3://lake/events --to parquet
+```
+
+On eight machines, Rayferry turned 172 GB of JSON Lines into Parquet in 48 seconds. Ray Data, on
+the same eight, hadn't finished after 40 minutes. It re-encoded 100,000 JPEGs as WebP 8.2 times as
+fast as Ray Data. `rayferry pack` writes WebDataset shards for training, and `rayferry map` runs your
+own Python function on every file.
+
+### Fix the small-files problem
+
+Streaming jobs and partitioned writes leave folders of thousands of tiny Parquet and log files.
+Every query has to list and open each one, and every request costs.
+
+```bash
+rayferry compact s3://lake/events s3://lake/events-compacted --max-size 64M
+```
+
+On one machine, Rayferry joined 20,000 Parquet files holding 160 million rows into 10 files in 19
+seconds, 5.3 times as fast as Ray Data, and kept each partition's folder apart. With `--replace`,
+the small files are deleted once their rows are safely in the new ones.
+
+### Cut the storage bill
+
+Data nobody reads still sits in the most expensive storage class. Moving millions of objects to a
+cheaper one means setting up an S3 Batch Operations job, or a script that runs for hours.
+
+```bash
+rayferry rewrite s3://lake/2024 --set storage_class=STANDARD_IA
+```
+
+Rayferry moved 100,000 objects to Infrequent Access in 40 seconds. rclone had done a quarter of
+them when we stopped it at 30 minutes. `rayferry delete` with `--min-age 365d` clears out old
+data, and with `--max-delete` it deletes nothing if more would go than you said. `rayferry restore`
+brings archived objects back.
+
+### Prove a copy is complete before you delete the original
+
+A migration sign-off, a backup test and an audit all ask the same question: did every file arrive
+intact? Answering it means reading everything, at both ends.
+
+```bash
+rayferry check s3://lake gs://lake-backup --checksum
+```
+
+Rayferry reads both sides, compares a CRC32C of every byte, and lists what is missing, different or
+extra, with an exit code your pipeline can act on. On 100,000 files it was 1.4 times as fast as
+`rclone check`. `rayferry hash` writes a SHA-256 of every file to a Parquet manifest, 1.9 times as
+fast as rclone.
+
+### And more
+
+- `rayferry stage` puts a model or dataset on every node's own disk, and a rerun copies only what
+  a node lacks.
+- `rayferry map --lambda` runs an AWS Lambda function written for S3 Batch Operations on every
+  object, with no Batch Operations job to set up.
+- `rayferry sync` mirrors a folder, and `--dry-run` shows what it would delete first.
+- `rayferry unpack` turns tar and zip archives back into files, and `undelete` brings back deleted
+  objects where the store keeps them.
+
+[The command line](docs/cli.md) has every command and option. [The examples](examples/) show most
+of them, and nearly all run on a laptop with no cloud account.
+
+## Why it's this fast
+
+- **Every machine works.** Most tools for these jobs run on one machine. Rayferry spreads one job
+  across your whole Ray cluster: eight machines moved 11 TB at 1.7 Tbit/s.
+- **The bytes stay in the store.** When both ends are in S3, or both in Google Cloud Storage, the
+  store makes each copy itself, so your network carries requests instead of data.
+- **It sizes the work from your files.** From each file's size and type, Rayferry predicts what it
+  will ask of every network card, disk, CPU and store, then packs the work to fit. There's no
+  `--transfers` or `--concurrency` to guess.
+- **It learns as it runs.** It measures what each machine and store really delivers, corrects its
+  predictions with every task that finishes, and backs off as soon as a store says to slow down.
+
+## The numbers
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bench-faster-dark.svg">
   <img src="assets/bench-faster-light.svg" width="800" alt="How many times as fast Rayferry was as the fastest other tool we tried, on one machine. 11 TB between S3 buckets: 6.1 times. 100,000 files from S3 to Google Cloud Storage: 5.4 times. Google Cloud Storage to S3: 3.6 times. 1.1 TB between S3 buckets: 2.6 times. 50 GB inside Google Cloud Storage: 1.9 times. A million files between S3 buckets: 1.7 times. 50 GB between two AWS regions: 1.1 times.">
 </picture>
 
-Each bar is one race on one machine, against the fastest other tool we tried in it. We raced s3p,
-s5cmd, rclone, s3sync, JuiceFS and the AWS CLI, and counted the files after every copy, so no tool
-could win by leaving some behind. [All the results](docs/benchmarks.md), including the races
-Rayferry lost.
-
-## Try it
-
-```bash
-pip install "rayferry[all] @ git+https://github.com/stephenoffer/rayferry"
-
-rayferry copy s3://my-data/train gs://my-backup/train
-```
-
-No cluster? It runs on the machine you're on. On a Ray cluster, the same command uses every node.
-Stopped halfway? Run it again and it picks up where it left off.
-
-## Why it's fast
-
-- **Every machine works.** Most copy tools run on one machine. Rayferry spreads one job across your
-  whole Ray cluster: eight machines moved 11 TB at 1.7 Tbit/s.
-- **The bytes stay in the store.** When both ends are in S3, or both in Google Cloud Storage, the
-  store makes each copy itself, and your network carries requests instead of data. Files over 5 GB
-  go in parts, all at once.
-- **No knobs.** There's no `--transfers`, `--concurrency` or part size to guess. Rayferry predicts
-  from each file's size and type what it will ask of every network card, disk, CPU and store, then
-  packs the work to fit.
-- **It learns as it runs.** It measures what each machine and store really delivers, corrects its
-  predictions with every task that finishes, and backs off as soon as a store says to slow down.
-- **A million small files and a 50 GB file in the same run.** Small files are limited by requests,
-  large ones by bandwidth. Rayferry runs both kinds side by side, so neither limit sits idle.
-
-## Every bulk job, not just copies
-
-Converting, compacting, checking, hashing, changing storage classes and staging data are all the
-same kind of job as a copy: millions of files, and a cluster that should be busy with every one of
-them. Rayferry runs them all on the same engine. In these races it beat the tool you would
-usually reach for:
-
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bench-jobs-dark.svg">
   <img src="assets/bench-jobs-light.svg" width="800" alt="How many times as fast Rayferry was as the usual tool at other bulk jobs. JPEG to WebP, 100,000 images: 8.2 times Ray Data. Gzip 100,000 small files: 7.5 times Ray Data. Compact 20,000 Parquet files: 5.3 times Ray Data. Gzip 1,000 files of 168 MB: 4.1 times Ray Data. SHA-256 of 100,000 small files: 1.9 times rclone. Check 100,000 small files: 1.4 times rclone. Pack 100,000 images into shards: 1.2 times Ray Data.">
 </picture>
 
-Two more races can't be drawn on it, because the other tool never finished. Rayferry turned 172
-GB of JSON Lines into Parquet in 48 seconds, and Ray Data hadn't finished after 40 minutes. It
-moved 100,000 objects to another storage class in 40 seconds, and rclone had done a quarter of them
-when we stopped it at 30 minutes.
-[Every race](docs/benchmarks.md#other-bulk-jobs), including the ones it lost.
-
-```bash
-rayferry convert s3://logs/json s3://logs/parquet --to parquet  # CSV, JSON Lines, ORC, Avro too
-rayferry check s3://data/train gs://backup/train --checksum    # every byte, at both ends
-rayferry stage s3://models/llama /mnt/local_storage/llama       # onto every node's own disk
-rayferry map s3://raw s3://cooked --fn mylib.jobs:clean          # your function, on every file
-```
-
-| Instead of | Run |
-|---|---|
-| A Ray Data script to turn CSV, JSON Lines, ORC or Avro into Parquet, or to resize and re-encode images | `rayferry convert` |
-| A nightly job that compacts small Parquet or log files | `rayferry compact` |
-| `rclone check` and `rclone hashsum` | `rayferry check` and `rayferry hash` |
-| An S3 Batch Operations job to change storage classes, metadata or tags, or to run a Lambda function on every object | `rayferry rewrite`, and `rayferry map --lambda` with the same function |
-| A script that packs training files into WebDataset shards | `rayferry pack`, and `unpack` to get them back out |
-| A loop that runs a copy on every node of the cluster | `rayferry stage` |
-| A restore job for archived objects, or a script that brings deleted ones back | `rayferry restore` and `rayferry undelete` |
-
-[The command line](docs/cli.md) has every command. [The examples](examples/) show most of them,
-and nearly all run on a laptop with no cloud account.
+Each bar is one race against the fastest other tool we tried in it: s3p, s5cmd, rclone, s3sync,
+JuiceFS, the AWS CLI or Ray Data. We counted the files after every run, so no tool could win by
+leaving some behind. [All the results](docs/benchmarks.md), with every tool's settings, include the
+races Rayferry lost.
 
 ## How it works
 
@@ -132,7 +176,7 @@ import rayferry
 summary = rayferry.transfer("s3://my-data/train", "/mnt/nvme/train", max_cpus=64)
 print(summary["files"], "files in", summary["seconds"], "seconds")
 
-rayferry.convert("s3://logs/json", "s3://logs/parquet", to="parquet")
+rayferry.convert("s3://raw/events", "s3://lake/events", to="parquet")
 ```
 
 ## Learn more
