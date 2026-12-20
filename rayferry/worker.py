@@ -23,6 +23,7 @@ from rayferry import maps, shards
 from rayferry.backends import open_backend
 from rayferry.backends.base import MISREAD, Backend, Pipes, SourceChanged
 from rayferry.meta import (
+    AGAIN,
     BATCHED,
     NO_COPY,
     STILL_THERE,
@@ -666,6 +667,13 @@ def _delete(i: int, op: Op, x: Ctx) -> OpResult:
             break
         except PhaseError as err:  # partly done: try again with only what is left
             left, c = getattr(err.__cause__, "left", None), err.classified
+            if left is not None and c.kind is Kind.THROTTLED and c.scope is not Scope.RUN:
+                # Back to the dispatcher, which paces them once it has heard. Retried here,
+                # 13 units held their keys for 18 s while S3's estimate fell from 3,500 keys a
+                # second to 840, and 100,000 deletes took 171 s.
+                x.meter.failed(err)
+                kept |= getattr(err.__cause__, "kept", {}) | dict.fromkeys(left, AGAIN)
+                break
             delay = None if left is None or c.scope is Scope.RUN else retry_delay(
                 attempt, started, c)
             if delay is None:

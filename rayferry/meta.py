@@ -252,6 +252,9 @@ STILL_THERE = "the source has it, or may"  # a mirror's delete, not done: not a 
 # An earlier attempt's delete, not done: the version it copied is no longer at the destination.
 # Not a failure either: a run that lists that version still at the source copies it again.
 NO_COPY = "kept: its copy is not at the destination"
+# A delete the store throttled: not done, and handed back to be sent again at the pace the
+# dispatcher sets once it has heard. Recorded as a failure only if it never got through.
+AGAIN = "throttled by the store: not deleted yet"
 RESTORING = "already being restored"  # an archived object someone had asked for already
 
 
