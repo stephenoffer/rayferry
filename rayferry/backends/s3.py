@@ -225,7 +225,9 @@ class S3:
         pool = int(option(spec, "max_pool") or POOL)
         config = Config(
             max_pool_connections=pool,
-            retries={"max_attempts": 1, "mode": "standard"},  # rayferry owns retries
+            # Rayferry owns retries. botocore's max_attempts counts retries, so 1 gave a second
+            # try that hid throttles, and that failed on a piped body, which cannot be rewound.
+            retries={"total_max_attempts": 1, "mode": "standard"},
             connect_timeout=10,
             read_timeout=float(option(spec, "read_timeout", "120") or 120),
             tcp_keepalive=True,
