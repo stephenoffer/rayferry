@@ -138,10 +138,11 @@ class Lambda:
         import boto3  # rayferry[s3]
         from botocore.config import Config
 
-        # An invocation may run for 15 minutes; rayferry owns retries.
+        # An invocation may run for 15 minutes; rayferry owns retries, so one attempt each
+        # (botocore's max_attempts counts retries: 1 would invoke a function twice).
         self.client = boto3.client("lambda", region_name=region, config=Config(
             read_timeout=910, connect_timeout=10, max_pool_connections=128,  # a unit's threads
-            retries={"max_attempts": 1, "mode": "standard"}))
+            retries={"total_max_attempts": 1, "mode": "standard"}))
 
     def invoke(self, bucket: str, key: str, args: dict[str, str], job: str) -> tuple[str, str]:
         """(resultCode, resultString) for one object."""
