@@ -36,7 +36,7 @@ rayferry copy /mnt/data az://container/data \
 
 | Option | Meaning |
 |---|---|
-| `profile`, `region` | Named AWS profile, and region |
+| `profile`, `region` | Named AWS profile, and region. Without a region, Rayferry asks S3 where the bucket is and tells every node. |
 | `role_arn`, `external_id` | Act as this role, taken with the credentials the node has |
 | `bucket_owner` | Account the bucket must belong to. Any other is refused. |
 | `endpoint_url` | Address of an S3-compatible store |
