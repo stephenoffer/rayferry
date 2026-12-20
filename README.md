@@ -17,8 +17,7 @@
 Moving a data lake to another cloud. Turning raw JSON into Parquet. Joining the small files that
 slow down every query. Proving a backup is complete before you delete the original. Each of these
 touches every file you have. Copy tools do it from one machine, which can take hours while the rest
-of your cluster sits idle, and the alternative is a Spark or Ray Data job you write and tune
-yourself.
+of your cluster sits idle, and the alternative is a batch job you write, size and tune yourself.
 
 Rayferry runs them on every machine in your Ray cluster at once. If you use Ray, you already have
 everything it needs: install it with pip and point it at a bucket. It works out how much each
@@ -52,16 +51,16 @@ where AWS DataSync charges about $14.
 ### Turn raw files into tables and training sets
 
 Events land as JSON Lines and CSV, and images as JPEG. Before anyone can query or train on them,
-someone writes a Spark or Ray Data job to convert them, sizes a cluster for it, and watches it run.
+they have to be converted, which usually means writing a job for it and sizing a cluster to run it.
 
 ```bash
 rayferry convert s3://raw/events s3://lake/events --to parquet
 ```
 
-On eight machines, Rayferry turned 172 GB of JSON Lines into Parquet in 48 seconds. Ray Data, on
-the same eight, hadn't finished after 40 minutes. It re-encoded 100,000 JPEGs as WebP 8.2 times as
-fast as Ray Data. `rayferry pack` writes WebDataset shards for training, and `rayferry map` runs your
-own Python function on every file.
+On eight machines, Rayferry turned 172 GB of JSON Lines into Parquet in 48 seconds, and re-encoded
+100,000 JPEGs as WebP in 37 seconds. A large JSON Lines or CSV file is cut into parts converted
+side by side, so one 17 GB file keeps many machines busy. `rayferry pack` writes WebDataset shards for training, and
+`rayferry map` runs your own Python function on every file.
 
 ### Fix the small-files problem
 
@@ -73,7 +72,7 @@ rayferry compact s3://lake/events s3://lake/events-compacted --max-size 64M
 ```
 
 On one machine, Rayferry joined 20,000 Parquet files holding 160 million rows into 10 files in 19
-seconds, 5.3 times as fast as Ray Data, and kept each partition's folder apart. With `--replace`,
+seconds, and kept each partition's folder apart. With `--replace`,
 the small files are deleted once their rows are safely in the new ones.
 
 ### Cut the storage bill
@@ -136,15 +135,18 @@ of them, and nearly all run on a laptop with no cloud account.
   <img src="assets/bench-faster-light.svg" width="800" alt="How many times as fast Rayferry was as the fastest other tool we tried, on one machine. 11 TB between S3 buckets: 6.1 times. 100,000 files from S3 to Google Cloud Storage: 5.4 times. Google Cloud Storage to S3: 3.6 times. 1.1 TB between S3 buckets: 2.6 times. 50 GB inside Google Cloud Storage: 1.9 times. A million files between S3 buckets: 1.7 times. 50 GB between two AWS regions: 1.1 times.">
 </picture>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="assets/bench-jobs-dark.svg">
-  <img src="assets/bench-jobs-light.svg" width="800" alt="How many times as fast Rayferry was as the usual tool at other bulk jobs. JPEG to WebP, 100,000 images: 8.2 times Ray Data. Gzip 100,000 small files: 7.5 times Ray Data. Compact 20,000 Parquet files: 5.3 times Ray Data. Gzip 1,000 files of 168 MB: 4.1 times Ray Data. SHA-256 of 100,000 small files: 1.9 times rclone. Check 100,000 small files: 1.4 times rclone. Pack 100,000 images into shards: 1.2 times Ray Data.">
-</picture>
+Each bar is one copy on one machine, against the fastest other tool we tried in it: s3p, s5cmd,
+rclone, s3sync, JuiceFS or the AWS CLI. We counted the files after every copy, so no tool could win
+by leaving some behind. [All the results](docs/benchmarks.md), with every tool's settings and the
+other jobs' races, include the races Rayferry lost.
 
-Each bar is one race against the fastest other tool we tried in it: s3p, s5cmd, rclone, s3sync,
-JuiceFS, the AWS CLI or Ray Data. We counted the files after every run, so no tool could win by
-leaving some behind. [All the results](docs/benchmarks.md), with every tool's settings, include the
-races Rayferry lost.
+## Rayferry and Ray Data
+
+Rayferry is built on Ray, and it works alongside Ray Data rather than in place of it. Rayferry
+works on whole files: it moves them, converts them one at a time, joins small ones and checks them.
+Ray Data works on the rows inside them: transforms, joins, batch inference on GPUs, and streaming
+data into training. A common pipeline uses both. Rayferry lands the raw files where the cluster is
+and turns them into Parquet, and Ray Data reads that Parquet into training or inference.
 
 ## How it works
 

@@ -5,10 +5,10 @@ On one machine it copied the same 11 TB in 77 seconds. The fastest other tool we
 468, rclone took 1,201, and s5cmd can't copy files that large inside S3. Copying 1.1 TB this way
 cost [$0.06 of machine time](#what-it-costs), where AWS DataSync charges about $14.
 
-Its other commands raced the tool you would usually reach for. On eight machines it turned 100,000
-JPEGs into WebP 8.2 times as fast as Ray Data, and 172 GB of JSON Lines into Parquet in 48 seconds,
-where Ray Data hadn't finished in 40 minutes. On one machine it compacted 20,000 Parquet files 5.3
-times as fast as Ray Data. [Other bulk jobs](#other-bulk-jobs) has those races.
+Its other commands run jobs on whole files that teams otherwise script: converting, compacting,
+hashing, checking and changing storage classes. On eight machines it turned 172 GB of JSON Lines
+into Parquet in 48 seconds, and 100,000 JPEGs into WebP in 37. [Other bulk jobs](#other-bulk-jobs)
+has every race, and the tools we compared it with.
 
 Each time is the median of several runs, with the range after it. Within each set of files the tools
 took turns on the same machines, and we compared every copy with its source afterward, so a tool
@@ -289,16 +289,14 @@ seconds went to starting up and comparing the two listings.
 
 ## Other bulk jobs
 
-Rayferry's other commands raced the tool you would usually reach for, inside S3 in us-west-2. The
+Rayferry's other commands raced another way of doing the same job, inside S3 in us-west-2: rclone
+where it has the command, and otherwise a Ray Data pipeline that reads each file whole and writes
+it back. That is not the work Ray Data is built for. It is made for the rows inside files:
+transforms, joins, batch inference and feeding training, none of which Rayferry does. These races
+measure whole-file jobs written as pipelines, not Ray Data at its own work. The
 tools took turns on the same machines, and after each run we counted what it had done: the objects
 left, the outputs written, or the rows in them. The times are the median of two runs, or of three
 for deleting and hashing, with the range after it.
-
-<!-- chart jobs: Other bulk jobs: times faster than the usual tool | On one machine or eight, two or three runs each. Longer is better. -->
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-jobs-dark.svg">
-  <img src="../assets/bench-jobs-light.svg" width="800" alt="How many times as fast Rayferry was as the usual tool at other bulk jobs. JPEG to WebP, 100,000 images: 8.2 times Ray Data. Gzip 100,000 small files: 7.5 times Ray Data. Compact 20,000 Parquet files: 5.3 times Ray Data. Gzip 1,000 files of 168 MB: 4.1 times Ray Data. SHA-256 of 100,000 small files: 1.9 times rclone. Check 100,000 small files: 1.4 times rclone. Pack 100,000 images into shards: 1.2 times Ray Data.">
-</picture>
 
 | Job | Rayferry | Fastest other tool | Their time | Times faster |
 |---|---|---|---|---|
@@ -475,8 +473,10 @@ part of every job on 100,000 small files above.
 
 Rayferry is for copies inside a store, on one machine or many, for files over 5 GB, and for sets
 that mix a million small files with huge ones, without working out settings for each. Of the other
-jobs, it is for those that work on what is in the files, such as converting, compacting, running a
-function and hashing, and for checks and changes of storage class over many objects.
+jobs, it is for those done a whole file at a time, such as converting, compacting, running a
+function and hashing, and for checks and changes of storage class over many objects. For work on
+the rows inside files, such as transforms across files, joins, batch inference and feeding
+training, use Ray Data, which can read what Rayferry wrote.
 
 ## How we measured
 
