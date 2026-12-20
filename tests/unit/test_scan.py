@@ -358,6 +358,15 @@ def test_keys_numbered_within_folders_are_listed_side_by_side(
     assert listed(found) == sorted(names) and by_density >= 10
 
 
+def test_a_folder_of_exactly_one_budget_is_listed_by_one_task() -> None:
+    """Folders of 1,000 files, as the first budget is: each filled its budget, could not tell it
+    had ended, and split the rest into tasks that found nothing, 430 tasks where 62 had done."""
+    names = [f"g{g}/{f:02d}/{i:03d}" for g in range(3) for f in range(4) for i in range(10)]
+    found, _ = rounds(Listed(names), 10, 160)
+    assert listed(found) == names
+    assert len(found) == 1 + 3 + 12  # the root, each group and each folder: one page each
+
+
 def test_ten_thousand_folders_make_a_few_dozen_ranges() -> None:
     """One task a folder would make ten thousand tasks of a key each, where a range across
     many folders lists a thousand keys a request."""

@@ -435,7 +435,9 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
         return
     if work.ranged:
         if folders := ([] if cfg.single else folder_first(b, work, work.hi)):
-            left += [Work(lo=lo, hi=hi, ranged=True, budget=work.budget)
+            # Handed back, so with more budget: a folder of exactly one budget of keys filled it,
+            # could not tell it had ended, and split what was left into tasks that found nothing.
+            left += [Work(lo=lo, hi=hi, ranged=True, budget=more_budget)
                      for lo, hi in zip(folders, [*folders[1:], work.hi], strict=True)]
             work = replace(work, hi=folders[0])  # what lies before the first of them
         files, more = patiently(b, b.list_range, work.lo, work.hi, work.budget)
