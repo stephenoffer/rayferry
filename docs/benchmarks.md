@@ -1,11 +1,14 @@
 # Benchmarks
 
-Rayferry copied 11 TB from one S3 bucket to another in 51 seconds on eight machines. On one machine
-it copied the same 11 TB in 77 seconds, where the fastest other tool we tried, s3p, took 468.
+Rayferry copied 11 TB from one S3 bucket to another in 51 seconds on eight machines, 1.7 Tbit/s.
+On one machine it copied the same 11 TB in 77 seconds. The fastest other tool we tried, s3p, took
+468, rclone took 1,201, and s5cmd can't copy files that large inside S3. Copying 1.1 TB this way
+cost [$0.06 of machine time](#what-it-costs), where AWS DataSync charges about $14.
 
 Its other commands raced the tool you would usually reach for. On eight machines it turned 100,000
 JPEGs into WebP 8.2 times as fast as Ray Data, and 172 GB of JSON Lines into Parquet in 48 seconds,
-where Ray Data hadn't finished in 40 minutes. [Other bulk jobs](#other-bulk-jobs) has those races.
+where Ray Data hadn't finished in 40 minutes. On one machine it compacted 20,000 Parquet files 5.3
+times as fast as Ray Data. [Other bulk jobs](#other-bulk-jobs) has those races.
 
 Each time is the median of several runs, with the range after it. Within each set of files the tools
 took turns on the same machines, and we compared every copy with its source afterward, so a tool
