@@ -65,6 +65,13 @@ def _roots(src: str, dst: str, src_kind: str, folder: bool = False) -> Roots:
     return Roots(src, dst, single)
 
 
+def _with_region(store: Any, opts: tuple[tuple[str, Any], ...]) -> tuple[tuple[str, Any], ...]:
+    """opts, with the S3 bucket's region where none was given: the workers' clients are made
+    from them, and the region in the driver's environment is not in theirs."""
+    region = getattr(store, "region_to_tell", lambda: None)()
+    return tuple(sorted({**dict(opts), "region": region}.items())) if region else opts
+
+
 def _overlaps(source: Any, target: Any, own: dict[str, Any], mirror: bool, itself: bool = False,
               ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """What to leave out of the source, and where in the destination nothing may be written:
@@ -897,6 +904,8 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         map_job = replace(map_job, fn=ray.put(map_job.fn), run=os.urandom(8).hex())
     elif mapping:
         map_job = replace(map_job, run=os.urandom(8).hex())
+    given = dst_opts  # what shapes an upload: a region found here does not, so none is redone
+    src_opts, dst_opts = _with_region(source, src_opts), _with_region(target, dst_opts)
     src_spec, dst_spec = Spec(roots.src, src_opts), Spec(roots.dst, dst_opts)
     source, target = open_backend(src_spec), open_backend(dst_spec)
     where = Spec(_normalize(state_dir) if state_dir else default_dir(src_spec, dst_spec) + (
@@ -916,7 +925,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     try:
         state = State(where, redact(roots.src), redact(roots.dst),
                       {"overwrite": overwrite, "verify": verify, "move": move}, dry_run,
-                      (source.endpoint, target.endpoint), dst_spec.options)
+                      (source.endpoint, target.endpoint), given)
         model = Model()
         if learned := state.read_json("profile.json", vital=False):
             model.load_json(learned)

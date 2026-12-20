@@ -8,6 +8,7 @@ from azure.core.exceptions import ServiceRequestError
 from botocore import UNSIGNED
 from botocore.stub import Stubber
 
+from rayferry import _with_region
 from rayferry.backends import open_backend
 from rayferry.backends.azure import Azure
 from rayferry.backends.s3 import S3
@@ -53,6 +54,24 @@ def test_buckets_in_two_regions_are_streamed_between_unless_told_otherwise() -> 
     assert not make_route(west, near, False, "never").copy
     assert make_route(west, near, False, "auto").copy
     assert make_route(east, unknown, False, "auto").copy  # where nothing says, S3 copies
+
+
+def test_workers_are_told_where_a_bucket_is() -> None:
+    """Their clients are made from the options, and the driver's AWS_REGION is not in their
+    environment. A client that did not know the region sent its first request to us-east-1,
+    and botocore sent it again to the bucket's: a piped upload cannot be, and on eight nodes
+    783 uploads a run failed so. The driver asks once; a region given, or a store not on AWS,
+    is not asked about."""
+    assert _with_region(placed("w", "us-west-2"), (("a", "b"),)) == (
+        ("a", "b"), ("region", "us-west-2"))
+    assert _with_region(placed("e", "us-east-1", refused=True), ()) == (("region", "us-east-1"),)
+    assert _with_region(placed("u", None), (("a", "b"),)) == (("a", "b"),)  # nothing says
+    given = S3(Spec("s3://g/x", (("region", "eu-west-1"),)))
+    other = S3(Spec("s3://m/x", (("endpoint_url", "http://minio.test:9000"),)))
+    point = S3(Spec("s3://arn:aws:s3:us-west-2:123456789012:accesspoint/mine/a"))
+    for store in (given, other, point):
+        assert store.region_to_tell() is None and "bucket_region" not in vars(store)
+    assert _with_region(given, given.spec.options) == given.spec.options
 
 
 @pytest.mark.parametrize(("uri", "bucket", "prefix"), [
