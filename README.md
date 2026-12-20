@@ -13,7 +13,9 @@ because most copy tools work from a single machine. Moving bytes from one bucket
 about the dullest job a cluster has. It shouldn't be the one holding everything else up.
 
 Rayferry puts every machine in your Ray cluster to work on the copy. Eight machines moved 11 TB
-between S3 buckets in 51 seconds, with no settings to tune first.
+between S3 buckets in 51 seconds, with no settings to tune first. It runs the other bulk jobs over
+a store's files the same way: checking and hashing them, converting their format, compacting small
+ones, and staging data onto every node.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bench-faster-dark.svg">
@@ -43,6 +45,32 @@ This is a copy from S3 to Google Cloud Storage. When both ends are in the same s
 do the copying itself, and the bytes never reach your nodes. [More on how it
 works](docs/how-it-works.md).
 
+## More than copies
+
+Copying is one bulk job over a store's files. Rayferry runs the others the same way: it works out
+from each file's size and type what the job will ask of every machine and store, keeps them all
+busy within that, and learns as it goes.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/bench-jobs-dark.svg">
+  <img src="assets/bench-jobs-light.svg" width="800" alt="How many times as fast Rayferry was as the usual tool at other bulk jobs. JPEG to WebP, 100,000 images: 8.2 times Ray Data. Gzip 100,000 small files: 7.5 times Ray Data. Compact 20,000 Parquet files: 5.3 times Ray Data. Gzip 1,000 files of 168 MB: 4.1 times Ray Data. SHA-256 of 100,000 small files: 1.9 times rclone. Check 100,000 small files: 1.4 times rclone. Pack 100,000 images into shards: 1.2 times Ray Data.">
+</picture>
+
+These are the races it won against the tool you'd usually reach for. s5cmd was faster at putting
+files on every machine's disk, and rclone at deleting: [every race](docs/benchmarks.md#other-bulk-jobs).
+
+```bash
+rayferry check s3://data/train gs://backup/train --checksum    # every byte, at both ends
+rayferry convert s3://logs/json s3://logs/parquet --to parquet  # CSV, JSON Lines, ORC, Avro too
+rayferry stage s3://models/llama /mnt/local_storage/llama       # onto every node's own disk
+rayferry map s3://raw s3://cooked --fn mylib.jobs:clean          # your function, on every file
+```
+
+The others: `hash`, `delete`, `rewrite` (storage class, metadata, tags), `restore` and `undelete`,
+`map --lambda` for an AWS Lambda function written for S3 Batch Operations, `pack` and `unpack` for
+WebDataset shards, and `compact` for small Parquet and log files. [The command
+line](docs/cli.md) has them all.
+
 ## What it does
 
 - Copies, moves and mirrors data between S3, Google Cloud Storage, Azure Blob Storage, local disks,
@@ -51,6 +79,9 @@ works](docs/how-it-works.md).
 - Watches your network, disks and CPUs while it runs, and sizes the work to what they can take.
 - Never leaves a half-written file under its final name. `--verify checksum` adds a CRC32C check.
 - Shares the cluster: `--max-cpus` leaves the rest for your other jobs.
+- Checks, hashes, deletes, rewrites and restores objects, runs your function or an AWS Lambda
+  on every file, converts formats, packs and compacts, and stages data onto every node, all
+  sized and paced the way it copies.
 
 ## From Python
 

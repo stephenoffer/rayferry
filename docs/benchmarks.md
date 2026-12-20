@@ -3,13 +3,18 @@
 Rayferry copied 11 TB from one S3 bucket to another in 51 seconds on eight machines. On one machine
 it copied the same 11 TB in 77 seconds, where the fastest other tool we tried, s3p, took 468.
 
+Its other commands raced the tool you would usually reach for. On eight machines it turned 100,000
+JPEGs into WebP 8.2 times as fast as Ray Data, and 172 GB of JSON Lines into Parquet in 48 seconds,
+where Ray Data hadn't finished in 40 minutes. [Other bulk jobs](#other-bulk-jobs) has those races.
+
 Each time is the median of several runs, with the range after it. Within each set of files the tools
 took turns on the same machines, and we compared every copy with its source afterward, so a tool
 that left files behind shows it. The slowest tools ran once each, in a later job on the same kind
 of machine, and were stopped if they hadn't finished in 30 or 60 minutes. Rayferry's times are for
 commit `9116e57`, for `d67d719` in most of the races added on 18 December, for `de797cc` from S3
 to a local disk, and for `f2ccb64` when every byte passed through the machine inside Google Cloud
-Storage. [How we measured](#how-we-measured) has the versions, settings and machines.
+Storage. The other bulk jobs ran on 19 December. [How we measured](#how-we-measured) has the
+versions, settings and machines.
 
 ## At a glance
 
@@ -279,6 +284,163 @@ more times. By then nothing was left to copy, so these times are for comparing t
 s5cmd left one file out in all four of its runs. Rayferry sent no copies in these runs: its 18
 seconds went to starting up and comparing the two listings.
 
+## Other bulk jobs
+
+Rayferry's other commands raced the tool you would usually reach for, inside S3 in us-west-2. The
+tools took turns on the same machines, and after each run we counted what it had done: the objects
+left, the outputs written, or the rows in them. The times are the median of two runs, or of three
+for deleting and hashing, with the range after it.
+
+<!-- chart jobs: Other bulk jobs: times faster than the usual tool | On one machine or eight, two or three runs each. Longer is better. -->
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-jobs-dark.svg">
+  <img src="../assets/bench-jobs-light.svg" width="800" alt="How many times as fast Rayferry was as the usual tool at other bulk jobs. JPEG to WebP, 100,000 images: 8.2 times Ray Data. Gzip 100,000 small files: 7.5 times Ray Data. Compact 20,000 Parquet files: 5.3 times Ray Data. Gzip 1,000 files of 168 MB: 4.1 times Ray Data. SHA-256 of 100,000 small files: 1.9 times rclone. Check 100,000 small files: 1.4 times rclone. Pack 100,000 images into shards: 1.2 times Ray Data.">
+</picture>
+
+| Job | Rayferry | Fastest other tool | Their time | Times faster |
+|---|---|---|---|---|
+| JPEG to WebP, 100,000 images | 37 s | Ray Data | 302 s | 8.2 |
+| Gzip 100,000 small files | 43 s | Ray Data | 319 s | 7.5 |
+| Compact 20,000 Parquet files | 19 s | Ray Data | 102 s | 5.3 |
+| Gzip 1,000 files of 168 MB | 51 s | Ray Data | 205 s | 4.1 |
+| SHA-256 of 100,000 small files | 25 s | rclone | 48 s | 1.9 |
+| Check 100,000 small files | 62 s | rclone | 90 s | 1.4 |
+| Pack 100,000 images into shards | 52 s | Ray Data | 64 s | 1.2 |
+
+Two more races don't fit the chart. Moving 100,000 objects to another storage class took Rayferry
+40 seconds; rclone had done a quarter of them when we stopped it at 30 minutes. And Ray Data hadn't
+finished turning 172 GB of JSON Lines into Parquet after 40 minutes, where Rayferry took 48
+seconds. The sections below have every race, including the ones Rayferry didn't win.
+
+### Changing the storage class
+
+Each object moved to STANDARD_IA with a copy onto itself that S3 makes, on one m6id.8xlarge. A
+fresh copy of the objects before each run.
+
+| Objects | Tool | How | Seconds | Left |
+|---|---|---|---|---|
+| 100,000 small ones, 3.3 GB | **Rayferry** | `rewrite --set storage_class=STANDARD_IA` | 40 (38-41) | none |
+| | rclone 1.76.1 | `settier`, 64 transfers | stopped at 30 min | about 75,000 |
+| 1,000 of 168 MB, 168 GB | **Rayferry** | the same | 10 (9-10) | none |
+| | rclone 1.76.1 | the same | stopped at 30 min | 67 and 92 |
+
+### Checking a copy
+
+Two copies of the same objects, read whole at both ends and compared, on one m6id.8xlarge.
+
+| Objects | Tool | How | Seconds | Rayferry is |
+|---|---|---|---|---|
+| 100,000 small ones | **Rayferry** | `check --checksum` | 62 (61-63) | |
+| | rclone 1.76.1 | `check --download`, 64 checkers | 90 (88-92) | 1.4x faster |
+| 1,000 of 168 MB | rclone 1.76.1 | the same | 222 (220-223) | 3% slower |
+| | **Rayferry** | the same | 228 (227-229) | |
+
+Both tools found the copies alike. On the large objects both read 336 GB at about 1.5 GB/s, which
+is all the machine's network takes.
+
+### Deleting
+
+100,000 small objects, 3.3 GB, copied fresh before each run, on one m6id.8xlarge. Three runs each,
+and every tool deleted every object.
+
+| Tool | How | Seconds | Rayferry is |
+|---|---|---|---|
+| rclone 1.76.1 | `delete --fast-list`, 64 checkers | 40 (39-40) | 1.6x slower |
+| **Rayferry** | `delete` | 65 (63-105) | |
+| s5cmd 2.3.0 | `rm`, 256 workers | 108 (56-118) | 1.7x faster |
+
+rclone deleted one object a request, 64 at once, and S3 didn't throttle it at 2,500 a second.
+Rayferry and s5cmd send up to 1,000 a request. Rayferry deletes each object only as the version it
+listed, so one written again since then stays, and S3 answered some of those deletes with SlowDown
+from about 2,000 a second. Rayferry's first run, with nothing learned yet, took 105 seconds.
+
+### Hashing every file
+
+The SHA-256 of every byte, with each file's name, on one m6id.8xlarge. Rayferry wrote them to a
+Parquet file; rclone printed them. Three runs each.
+
+| Objects | Tool | How | Seconds | Rayferry is |
+|---|---|---|---|---|
+| 100,000 small ones, 3.3 GB | **Rayferry** | `hash --algo sha256` | 25 (25-25) | |
+| | rclone 1.76.1 | `hashsum sha256 --download`, 64 checkers | 48 (46-48) | 1.9x faster |
+| 1,000 of 168 MB, 168 GB | rclone 1.76.1 | the same | 110 (109-111) | 5% slower |
+| | **Rayferry** | the same | 116 (116-119) | |
+
+On the large objects rclone read at 1.5 GB/s, all the machine's network takes, and Rayferry at 1.45.
+Listing the 100,000 small ones took 10 of Rayferry's 25 seconds: see [When to use something
+else](#when-to-use-something-else).
+
+### Running a function on every file
+
+Each file gzipped with Python's `gzip` at level 6, into another folder, on eight m6id.8xlarge.
+Ray Data read the files with `read_binary_files` and wrote each output from a `map_batches` of 16
+files, with the same function.
+
+| Files | Tool | Seconds | Rayferry is |
+|---|---|---|---|
+| 100,000 small ones, 3.3 GB | **Rayferry** `map --fn` | 43 (42-43) | |
+| | Ray Data | 319 (267-370) | 7.5x faster |
+| 1,000 of 168 MB, 168 GB | **Rayferry** `map --fn` | 51 (50-52) | |
+| | Ray Data | 205 (202-209) | 4.1x faster |
+
+Both wrote every file.
+
+### Converting formats
+
+On eight m6id.8xlarge. JSON Lines to Parquet: ten of the 17.2 GB files of the 11 TB set, 172 GB.
+Rayferry cuts each file into parts of 256 MiB and converts them side by side, into 640 Parquet
+files. Ray Data's `read_json` reads each file whole in one task, so no more than ten of the 256 CPUs
+read, and `write_parquet` wrote what they read. Images: the 100,000 ImageNet test JPEGs, 13.7 GB,
+to WebP of at most 512 pixels a side at quality 80, with the same function in Ray Data's
+`map_batches`.
+
+| Job | Tool | Seconds | Rayferry is |
+|---|---|---|---|
+| JSON Lines to Parquet, 172 GB | **Rayferry** `convert --to parquet` | 48 (48-49) | |
+| | Ray Data | stopped at 40 min, with 80% and 90% of the rows written | over 50x faster |
+| JPEG to WebP, 100,000 images | **Rayferry** `convert --to webp` | 37 (35-39) | |
+| | Ray Data | 302 (245-359) | 8.2x faster |
+
+Both wrote all 100,000 images, the same 3.5 GB.
+
+### Packing and compacting
+
+Packing: the 100,000 ImageNet test JPEGs, 13.7 GB, into WebDataset shards of about 1 GB, on eight
+m6id.8xlarge. Ray Data read them with `read_binary_files` and wrote them with `write_webdataset`.
+Compacting: 20,000 Parquet files of 8,000 rows, 160 million rows in ten folders, into files of
+about 1 GB, on one m6id.8xlarge. Ray Data read them with `read_parquet` and wrote them with
+`write_parquet`.
+
+| Job | Tool | Seconds | Rayferry is |
+|---|---|---|---|
+| Pack | **Rayferry** `pack` | 52 (38-65) | |
+| | Ray Data | 64 (63-65) | 1.2x faster |
+| Compact | **Rayferry** `compact` | 19 (19-19) | |
+| | Ray Data | 102 (101-103) | 5.3x faster |
+
+Both packed every file and kept every row. Rayferry's first pack took 65 seconds and its second 38,
+with Ray Data's two runs between them; each of its 13 tasks reads its shard's files 16 at a time.
+Rayferry wrote 10 Parquet files, one or more in each folder; Ray Data wrote 7 for the whole set,
+which doesn't keep the folders apart.
+
+### Copying onto every machine
+
+The same files onto the NVMe disk of each of eight m6id.8xlarge. `rayferry stage` runs a copy on
+each machine. s5cmd ran on every machine at once, handed the list of files to copy, so it didn't
+list them. Two runs each, and every machine got every file.
+
+| Files on each machine | Tool | How | Seconds | Rayferry is |
+|---|---|---|---|---|
+| 10,000 small ones, 0.3 GB | s5cmd 2.3.0 | `run` of the list, 256 workers, on each | 2 (2-3) | 4.4x slower |
+| | **Rayferry** | `stage` | 11 (11-11) | |
+| 1,000 of 168 MB, 168 GB | s5cmd 2.3.0 | the same | 115 (111-118) | 1.3x slower |
+| | **Rayferry** | the same | 154 (153-156) | |
+
+On the small files each machine's own copy took Rayferry about 6 seconds, and starting the job on
+all eight the rest. On the large ones s5cmd wrote 1.4 to 1.5 GB/s to each disk, about all the
+network takes, and Rayferry 1.1 GB/s, as in the copy [from S3 to a local
+disk](#from-s3-to-a-local-disk).
+
 ## What it costs
 
 | For 1.1 TB within one AWS region | You pay for | Price |
@@ -300,8 +462,18 @@ one machine, JuiceFS was, though it doesn't wait for the disk, and from a local 
 was. For a few small files the other tools were all quicker, and for a sync that finds nothing to
 copy s3sync, JuiceFS and s5cmd were, with s3sync among the quickest in both.
 
+Among the other jobs, s5cmd on every machine put files on their disks faster than `rayferry stage`:
+4.4 times as fast for 10,000 small files on each, and 1.3 times for 168 GB on each. rclone deleted
+100,000 small objects 1.6 times as fast, one object a request without a condition, where S3
+throttled Rayferry's deletes of the version each had when listed. On large files rclone hashed and
+checked a few percent faster; both were held by the network. And under a tree of folders Rayferry
+lists S3 about one page at a time: 100,000 keys in 100 folders took it 10 to 12 seconds, a large
+part of every job on 100,000 small files above.
+
 Rayferry is for copies inside a store, on one machine or many, for files over 5 GB, and for sets
-that mix a million small files with huge ones, without working out settings for each.
+that mix a million small files with huge ones, without working out settings for each. Of the other
+jobs, it is for those that work on what is in the files, such as converting, compacting, running a
+function and hashing, and for checks and changes of storage class over many objects.
 
 ## How we measured
 
@@ -330,6 +502,14 @@ the main branch with #30. Rayferry streamed between regions in a second job, at 
 n2-standard-32 with an n2-standard-8 driver, in us-central1, and the small copies and syncs ran on
 the m6id.8xlarge, like the local disk. The copy from S3 to a local disk was timed again on 18
 December, at commit `de797cc`, which adds #25 to the code of `d67d719`.
+
+The other bulk jobs ran on 19 December on m6id.8xlarge machines, one or eight. The eight had an
+m6i.2xlarge head that ran no work, and every tool ran on all eight. Rayferry was at commit `26f70b2`
+for changing the storage class and checking, `3b7f865` for compacting, `fd9a458` for running a
+function, converting and packing, `aaf7af4` for hashing, and `5353895` for deleting and staging.
+The others were Ray Data from Ray 2.61.0, rclone 1.76.1 and s5cmd 2.3.0. The objects came from the
+1.2 TB and 11 TB sets, and from the ImageNet test images in the public bucket
+`s3://ray-example-data`. Jobs that change or delete objects worked on a fresh copy each run.
 
 ## Run them yourself
 

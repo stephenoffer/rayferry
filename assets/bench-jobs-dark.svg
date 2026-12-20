@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 0 804 408" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" role="img">
+<title>Other bulk jobs: times faster than the usual tool</title>
+<text x="0" y="22" font-size="19" font-weight="600" fill="#F2F4F7">Other bulk jobs: times faster than the usual tool</text>
+<text x="0" y="46" font-size="14" fill="#9AA3B2">On one machine or eight, two or three runs each. Longer is better.</text>
+<text x="316" y="87" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="600">JPEG to WebP, 100,000 images</text>
+<text x="316" y="104" font-size="12" text-anchor="end" fill="#9AA3B2">37 s vs Ray Data, 302 s</text>
+<path fill="#FF6F33" d="M330 81h402.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-402.0z"/>
+<text x="744.0" y="95" font-size="14" fill="#F2F4F7" font-weight="600">8.2x</text>
+<text x="316" y="133" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="600">Gzip 100,000 small files</text>
+<text x="316" y="150" font-size="12" text-anchor="end" fill="#9AA3B2">43 s vs Ray Data, 319 s</text>
+<path fill="#FF6F33" d="M330 127h367.3a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-367.3z"/>
+<text x="709.3" y="141" font-size="14" fill="#F2F4F7" font-weight="600">7.5x</text>
+<text x="316" y="179" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="600">Compact 20,000 Parquet files</text>
+<text x="316" y="196" font-size="12" text-anchor="end" fill="#9AA3B2">19 s vs Ray Data, 102 s</text>
+<path fill="#FF6F33" d="M330 173h258.4a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-258.4z"/>
+<text x="600.4" y="187" font-size="14" fill="#F2F4F7" font-weight="600">5.3x</text>
+<text x="316" y="225" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="600">Gzip 1,000 files of 168 MB</text>
+<text x="316" y="242" font-size="12" text-anchor="end" fill="#9AA3B2">51 s vs Ray Data, 205 s</text>
+<path fill="#FF6F33" d="M330 219h199.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-199.0z"/>
+<text x="541.0" y="233" font-size="14" fill="#F2F4F7" font-weight="600">4.1x</text>
+<text x="316" y="271" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="600">SHA-256 of 100,000 small files</text>
+<text x="316" y="288" font-size="12" text-anchor="end" fill="#9AA3B2">25 s vs rclone, 48 s</text>
+<path fill="#FF6F33" d="M330 265h90.1a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-90.1z"/>
+<text x="432.1" y="279" font-size="14" fill="#F2F4F7" font-weight="600">1.9x</text>
+<text x="316" y="317" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="600">Check 100,000 small files</text>
+<text x="316" y="334" font-size="12" text-anchor="end" fill="#9AA3B2">62 s vs rclone, 90 s</text>
+<path fill="#FF6F33" d="M330 311h65.3a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-65.3z"/>
+<text x="407.3" y="325" font-size="14" fill="#F2F4F7" font-weight="600">1.4x</text>
+<text x="316" y="363" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="600">Pack 100,000 images into shards</text>
+<text x="316" y="380" font-size="12" text-anchor="end" fill="#9AA3B2">52 s vs Ray Data, 64 s</text>
+<path fill="#FF6F33" d="M330 357h55.4a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-55.4z"/>
+<text x="397.4" y="371" font-size="14" fill="#F2F4F7" font-weight="600">1.2x</text>
+<path stroke="#3A414D" d="M329.5 74V400"/>
+</svg>

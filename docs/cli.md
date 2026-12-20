@@ -142,7 +142,7 @@ These work with every command, including `scan`, `check`, `hash`, `rewrite` and 
 
 | Option | Meaning |
 |---|---|
-| `--include GLOB` | Only paths that match. Repeat it to allow several patterns. |
+| `--include GLOB` | Only paths that match. Repeat it to allow several patterns. Only what begins with the text before the first `*`, `?` or `[` is listed. |
 | `--exclude GLOB` | Skip paths that match. Repeatable, and it wins over `--include`. |
 | `--min-size SIZE`, `--max-size SIZE` | Only files in this range. Units are binary: `512`, `64K`, `1.5G`, `10MiB`. |
 | `--min-age AGE`, `--max-age AGE` | Only files last modified at least, or at most, this long ago: `30s`, `15m`, `2h`, `7d`, `1w`. |

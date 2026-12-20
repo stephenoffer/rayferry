@@ -20,9 +20,12 @@ whole. What it hands back is listed with four times as many names a task, up to 
 first files are copied.
 
 S3 and Google Cloud Storage are split by key range, so a flat folder with a million files lists in
-parallel. Other stores are walked directory by directory. When only the source is split this way,
-its files are looked up at the destination by name, so a huge folder there isn't listed to find a few
-of them.
+parallel. With `--include 'logs/2025-*'` only the keys that begin with `logs/2025-` are listed. A
+tree of folders splits less well: on S3, 100,000 keys in 100 folders took 10 to 12 seconds to list,
+about as long as one page after another. When only the source is split this way, its files are
+looked up at the destination by name, so a huge folder there isn't listed to find a few of them.
+Other stores are walked directory by directory, and skip the folders an `--include` pattern can't
+reach.
 
 A directory with more than 100,000 entries on a filesystem is split by name between several tasks. In
 Azure and S3 Express such a folder is listed in parts, one after another. One task still lists the
@@ -103,11 +106,14 @@ estimate of their own, and `sync` deletes through the same batches as copies. Un
 they shared one cost, and a delete of 1,000 names was counted as a single read.
 
 A task of deletes takes the names a quarter of its store's estimate deletes in about a second, and
-splits a batch to do so: one thread deleting 1,000 names at a time asks S3 for some 1,800 a second.
-Sized by threads alone, one task took every name waiting and ran for ten seconds while the others
-found none to take. A move still deletes a source only once the task that copied it reports, so
-what the last tasks copied is deleted after them: in a simulated move of 100,000 small files, about
-5 seconds after the copies ended.
+splits a batch when that is fewer than it holds. S3 took about 1.5 seconds to answer a delete of
+anything from 250 to 1,000 names, each deleted only as the version listed. Sized by threads alone,
+one task took every name waiting and ran for ten seconds while the others found none to take.
+Names the store throttles go back to the dispatcher, to be sent at the rate it allows once it has
+heard. Retried inside the task, they held it for up to 18 seconds while the estimate fell. A move
+still deletes a source only once the task that copied it reports, so what the last tasks copied is
+deleted after them: in a simulated move of 100,000 small files, about 29,000 deletes were still
+waiting when the copies ended.
 
 Capacity is adjusted once a second. An estimate that is holding work back
 goes up while requests keep their speed, and a store's only while it finishes about as many requests
