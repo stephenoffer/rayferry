@@ -309,14 +309,23 @@ def listed(found: list[Page]) -> list[str]:
     return sorted(f.rel for page in found for f in page.files)
 
 
-folder_trees = st.lists(st.lists(st.text("ab0", min_size=1, max_size=3), min_size=1,
+# "-" sorts before "/": "a-1" lies between "a" and "a/x", so a page can end between them.
+folder_trees = st.lists(st.lists(st.text("ab-0", min_size=1, max_size=3), min_size=1,
                                  max_size=3).map("/".join), unique=True, max_size=80)
 
 
-@given(folder_trees, st.integers(1, 6))
+class Truncated(Listed):
+    """A store's folders come a page at a time, and the listing reads only the first."""
+
+    def folders_after(self, rel_dir: str, after: str) -> list[str]:
+        return super().folders_after(rel_dir, after)[:2]
+
+
+@given(folder_trees, st.integers(1, 6), st.booleans())
 @settings(max_examples=300, deadline=None)
-def test_ranges_split_at_folders_still_list_each_key_once(names: list[str], budget: int) -> None:
-    found, _ = rounds(Listed(names), budget, 4 * budget)
+def test_ranges_split_at_folders_still_list_each_key_once(names: list[str], budget: int,
+                                                          truncated: bool) -> None:
+    found, _ = rounds((Truncated if truncated else Listed)(names), budget, 4 * budget)
     assert listed(found) == sorted(names)
 
 
