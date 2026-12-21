@@ -352,7 +352,10 @@ three rounds of each in turn, and every run deleted every object.
 
 Rayferry deletes as it lists, unless `--max-delete` has it count everything first, so that it can
 refuse the whole job. Its listing took about 10 seconds here, and 17 to 20 the way `--max-delete`
-lists. Each object is deleted only as the version listed, so one written again since then stays.
+listed then, two listings a machine. Since then that runs sixteen a machine, as the run's own
+listing does while nothing else runs: in three more rounds that day, taking turns, `--max-delete`
+took 52 seconds (48-53) where two a machine took 65 (61-72), and listed in 5 to 6 seconds instead of
+16 to 18. Each object is deleted only as the version listed, so one written again since then stays.
 Until 20 December Rayferry sent up to 1,000 a request, as s5cmd does, and S3 answered those batches
 with SlowDown from about 2,000 a second, with the versions or without: that day, listing first,
 batches took 164 seconds (72-166) and single deletes 79 (59-79). One object a request, as rclone

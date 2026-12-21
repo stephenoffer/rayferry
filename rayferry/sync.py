@@ -27,7 +27,7 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from rayferry.backends import open_backend
 from rayferry.backends.base import UNVERSIONED, Backend, join, redact, shown, unsafe
-from rayferry.listing import RELIST
+from rayferry.listing import RELIST, WIDE
 from rayferry.meta import FileMeta, Op, OpKind, Spec
 from rayferry.roots import RootLost, confirm, local_root, sample
 from rayferry.scan import (
@@ -162,7 +162,10 @@ def _listed(src: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Table, Found]:
 def _everywhere(disp: Any, task: Any, todo: list[Any], args: tuple[Any, ...],
                 ) -> Iterator[tuple[Any, Any]]:
     """Run a task on each item of todo, which may grow meanwhile, on the nodes that passed
-    preflight, and again elsewhere if that fails. Yields its refs and its last result."""
+    preflight, and again elsewhere if that fails. Yields its refs and its last result. WIDE at
+    once on each node, as the run's own listing has while nothing waits to be copied: nothing
+    else runs meanwhile. Two a node listed 100,000 keys to delete in 16 to 18 seconds, and
+    sixteen in 5 to 6."""
     running: dict[Any, tuple[Any, Any, Any]] = {}
     tries: dict[Any, int] = {}
     turn = 0
@@ -171,7 +174,7 @@ def _everywhere(disp: Any, task: Any, todo: list[Any], args: tuple[Any, ...],
             nodes = [n for n in disp.nodes.values() if n.alive]
             if not nodes:
                 raise RootLost("no usable nodes are left")
-            while todo and len(running) + 1 <= min(2 * len(nodes), disp.max_cpus or math.inf):
+            while todo and len(running) + 1 <= min(WIDE * len(nodes), disp.max_cpus or math.inf):
                 item, node, turn = todo.pop(), nodes[turn % len(nodes)], turn + 1
                 refs = task.options(max_retries=0, scheduling_strategy=(
                     NodeAffinitySchedulingStrategy(node.id, soft=False))).remote(*args, item)
