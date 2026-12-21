@@ -11,7 +11,7 @@ from typing import Any, cast
 import pytest
 from ray.exceptions import NodeDiedError, RayTaskError, TaskCancelledError, WorkerCrashedError
 
-from rayferry import _preflight, _start_probes, cluster, dispatch
+from rayferry import _list_first, _preflight, _start_probes, cluster, dispatch, scan
 from rayferry.cluster import Node
 from rayferry.control import Resource, Signal
 from rayferry.dispatch import Dispatcher, Flight
@@ -538,6 +538,21 @@ def test_preflight_asks_the_probes_started_before_it(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(cluster, "start_probe", lambda node: pytest.fail("a second probe"))
     assert list(_preflight(None, None, True, started=started)) == ["a", "b"]
     assert len(nodes.asked) == 2
+
+
+def test_the_first_page_is_listed_by_a_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its process runs already, where a task waited up to 3 s for one. Without one, a task."""
+    asked: list[tuple[Any, ...]] = []
+
+    def remote(by: str) -> Any:
+        return lambda *args: asked.append((by, *args)) or [f"{by} table", f"{by} info"]
+
+    probe = SimpleNamespace(scan=SimpleNamespace(
+        options=lambda num_returns: SimpleNamespace(remote=remote(f"probe/{num_returns}"))))
+    monkeypatch.setattr(scan, "scan_task", SimpleNamespace(remote=remote("task")))
+    assert _list_first({"a": probe}, "s", "d", "w", "c") == ["probe/2 table", "probe/2 info"]
+    assert _list_first({}, "s", "d", "w", "c") == ["task table", "task info"]
+    assert asked == [("probe/2", "s", "d", "w", "c"), ("task", "s", "d", "w", "c")]
 
 
 def test_a_node_that_joins_and_never_answers_is_given_up(monkeypatch: pytest.MonkeyPatch) -> None:
