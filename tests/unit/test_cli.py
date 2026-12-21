@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from rayferry import TransferError, cli
+from rayferry import TransferError, cli, config
 from rayferry.cli import describe, duration, eta, size
 
 
@@ -254,3 +254,42 @@ def test_zsh_and_fish_completion(capfd: pytest.CaptureFixture[str]) -> None:
     assert "complete -c rayferry -n __fish_use_subcommand -a 'scan copy move sync" in fish
     assert ("complete -c rayferry -n '__fish_seen_subcommand_from completion' -xa "
             "'bash zsh fish'") in fish
+
+
+def test_a_named_store_expands_and_given_options_win(tmp_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "config.toml").write_text(
+        '[stores.lake]\nuri = "s3://data-lake/events/"\nregion = "us-west-2"\n'
+        'profile = "prod"\nanonymous = false\n')
+    monkeypatch.setenv("RAYFERRY_CONFIG", str(tmp_path / "config.toml"))
+    got: dict[str, Any] = {}
+
+    def fake(src: str, dst: str, **kw: Any) -> dict[str, Any]:
+        got.update(src=src, dst=dst, **kw)
+        return {"files": 0, "bytes": 0, "seconds": 1.0, "bytes_per_s": 0.0, "failed": 0,
+                "files_planned": 0, "bytes_planned": 0, "state_dir": "/tmp/st",
+                "status": "complete"}
+
+    monkeypatch.setattr(cli, "transfer", fake)
+    assert cli.main(["copy", "lake:2025/01", "s3://other/x", "-q",
+                     "--src-opt", "region=eu-west-1"]) == 0
+    assert (got["src"], got["dst"]) == ("s3://data-lake/events/2025/01", "s3://other/x")
+    assert got["src_options"] == {"region": "eu-west-1", "profile": "prod", "anonymous": "false"}
+    assert got["dst_options"] == {}
+
+
+def test_a_named_store_without_a_uri_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                capfd: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "config.toml").write_text('[stores.lake]\nregion = "us-west-2"\n')
+    monkeypatch.setenv("RAYFERRY_CONFIG", str(tmp_path / "config.toml"))
+    assert cli.main(["copy", "lake:a", "/b", "-q"]) == 2
+    assert "[stores.lake] needs a uri" in capfd.readouterr().err
+
+
+def test_only_a_configured_name_followed_by_a_path_is_a_store() -> None:
+    named = {"lake": {"uri": "s3://b/p"}}
+    assert config.resolve("lake:", named) == ("s3://b/p", {})
+    assert config.resolve("lake:/", named) == ("s3://b/p/", {})  # a folder stays one
+    assert config.resolve("s3://b/p", named) == ("s3://b/p", {})
+    assert config.resolve("ocean:x", named) == ("ocean:x", {})
+    assert config.resolve("/data/lake:x", named) == ("/data/lake:x", {})

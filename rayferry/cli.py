@@ -19,6 +19,7 @@ from rayferry import (
     __version__,
     check,
     compact,
+    config,
     convert,
     delete,
     hashes,
@@ -343,6 +344,13 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
               else json.dumps(summary, indent=1), file=out, flush=True)
 
     try:
+        named = config.stores()
+        for side in ("src", "dst"):  # NAME:PATH, a store named in the config file
+            if (where := getattr(args, side, None)) is not None:
+                uri, options = config.resolve(where, named)
+                setattr(args, side, uri)
+                if hasattr(args, f"{side}_opt"):  # those given here win
+                    setattr(args, f"{side}_opt", [*options.items(), *getattr(args, f"{side}_opt")])
         if args.command == "check":
             summary = check(args.src, args.dst, checksum=args.checksum, symlinks=args.symlinks,
                             dst_options=dict(args.dst_opt), state_dir=args.state_dir,
