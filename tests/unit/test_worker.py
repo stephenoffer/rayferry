@@ -26,6 +26,8 @@ from rayferry.meta import (
 )
 from rayferry.worker import Ctx, Meter, Pace, PhaseError, TokenBucket, patiently
 
+STORE = SimpleNamespace(dirs=False)  # an object store's capabilities, as these tests need them
+
 
 def test_a_units_first_wave_starts_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
     """Ten threads at four op starts a second: all ten start now, as the unit's predicted
@@ -107,7 +109,7 @@ def partly_deleting(kind: Kind) -> tuple[Ctx, list[dict[str, str | None]]]:
             raise partly(TimeoutError("busy"), {"b": "2"}, {"c": "changed"})
         return {}
 
-    src = SimpleNamespace(endpoint="s3://s", delete=delete,
+    src = SimpleNamespace(caps=STORE, endpoint="s3://s", delete=delete,
                           classify=lambda exc: Classified(kind, Scope.ENDPOINT))
     return Ctx(cast(Any, None), cast(Any, src), cast(Any, src), Meter(), Pace(math.inf)), asked
 
@@ -137,9 +139,9 @@ def test_what_a_store_throttled_goes_back_to_be_paced() -> None:
 def test_a_part_that_comes_back_short_is_not_written() -> None:
     """Stores that answer with fewer bytes than asked made a file with a hole in its middle."""
     written: list[bytes] = []
-    src = SimpleNamespace(endpoint="s3://s", read=lambda *_: (b"half", {}),
+    src = SimpleNamespace(caps=STORE, endpoint="s3://s", read=lambda *_: (b"half", {}),
                           classify=lambda exc: Classified(Kind.TRANSIENT))
-    dst = SimpleNamespace(endpoint="s3://d", mpu_part=lambda *a: written.append(a[4]))
+    dst = SimpleNamespace(caps=STORE, endpoint="s3://d", mpu_part=lambda *a: written.append(a[4]))
     x = Ctx(cast(Any, SimpleNamespace(verify=False)), cast(Any, src), cast(Any, dst), Meter(),
             Pace(math.inf))
     f = FileMeta("f", 100, version="v")
@@ -153,10 +155,10 @@ def failing(kind: Kind, retry_after: float | None = None, scope: Scope = Scope.O
     def read(*_: Any) -> None:
         raise OSError("no")
 
-    src = SimpleNamespace(endpoint="s3://s", read=read,
+    src = SimpleNamespace(caps=STORE, endpoint="s3://s", read=read,
                           classify=lambda exc: Classified(kind, scope, retry_after))
     unit = SimpleNamespace(verify=False, no_clobber=False, move=False)
-    return Ctx(cast(Any, unit), cast(Any, src), cast(Any, SimpleNamespace(endpoint="s3://d")),
+    return Ctx(cast(Any, unit), cast(Any, src), cast(Any, SimpleNamespace(caps=STORE, endpoint="s3://d")),
                Meter(), Pace(math.inf))
 
 
@@ -200,9 +202,9 @@ def test_a_read_that_crawls_is_given_up_and_writes_nothing(
             let_go.wait(30)
         return b"12345", {}
 
-    src = SimpleNamespace(endpoint="s3://s", read=read,
+    src = SimpleNamespace(caps=STORE, endpoint="s3://s", read=read,
                           classify=lambda exc: Classified(Kind.TRANSIENT))
-    dst = SimpleNamespace(endpoint="s3://d", write=lambda rel, *_: written.append(rel))
+    dst = SimpleNamespace(caps=STORE, endpoint="s3://d", write=lambda rel, *_: written.append(rel))
     unit = SimpleNamespace(verify=False, no_clobber=False, move=False, threads=2)
     x = Ctx(cast(Any, unit), cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
 
@@ -234,9 +236,9 @@ def test_an_op_that_still_runs_is_never_reported_lost(monkeypatch: pytest.Monkey
             waits[rel].wait(30)
         return b"12345", {}
 
-    src = SimpleNamespace(endpoint="s3://s", read=read,
+    src = SimpleNamespace(caps=STORE, endpoint="s3://s", read=read,
                           classify=lambda exc: Classified(Kind.TRANSIENT))
-    dst = SimpleNamespace(endpoint="s3://d",
+    dst = SimpleNamespace(caps=STORE, endpoint="s3://d",
                           write=lambda rel, *_: over.wait(30) if rel == "long" else None)
     unit = SimpleNamespace(verify=False, no_clobber=False, move=False, threads=2)
     x = Ctx(cast(Any, unit), cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
@@ -256,8 +258,8 @@ def test_a_copy_that_did_not_find_its_source_looks_for_it(handler: Any, there: b
         raise FileNotFoundError("CannotVerifyCopySource")
 
     f = FileMeta("f", 5, version="v")
-    src = SimpleNamespace(endpoint="az://s", head=lambda rel: f if there else None)
-    dst = SimpleNamespace(endpoint="az://d", copy=copy, rename_from=copy,
+    src = SimpleNamespace(caps=STORE, endpoint="az://s", head=lambda rel: f if there else None)
+    dst = SimpleNamespace(caps=STORE, endpoint="az://d", copy=copy, rename_from=copy,
                           classify=lambda exc: Classified(Kind.NOT_FOUND))
     x = Ctx(cast(Any, SimpleNamespace(no_clobber=False)), cast(Any, src), cast(Any, dst), Meter(),
             Pace(math.inf))
@@ -282,9 +284,10 @@ def test_what_the_destination_says_is_not_taken_for_the_source() -> None:
 
 def test_no_upload_is_opened_for_a_file_that_shrank() -> None:
     f = FileMeta("f", 1 << 30, version="v1")
-    src = SimpleNamespace(endpoint="s3://s", head=lambda rel: FileMeta(rel, 5, version="v2"))
+    src = SimpleNamespace(caps=STORE, endpoint="s3://s",
+                          head=lambda rel: FileMeta(rel, 5, version="v2"))
     x = Ctx(cast(Any, SimpleNamespace(verify=False)), cast(Any, src),
-            cast(Any, SimpleNamespace(endpoint="s3://d")), Meter(), Pace(math.inf))
+            cast(Any, SimpleNamespace(caps=STORE, endpoint="s3://d")), Meter(), Pace(math.inf))
     r = worker._start(0, Op(OpKind.START, f), f, x)
     assert (r.outcome, r.etag, r.meta) == (Outcome.DONE, None, FileMeta("f", 5, version="v2"))
 
@@ -298,7 +301,7 @@ def test_a_folder_that_cannot_be_synced_does_not_lose_what_was_done(
     def flush() -> None:
         raise OSError("no")
 
-    b = SimpleNamespace(endpoint="file:///d", flush=flush,
+    b = SimpleNamespace(caps=STORE, endpoint="file:///d", flush=flush,
                         classify=lambda exc: Classified(Kind.PERMANENT))
     ops = [Op(kind) for kind in (OpKind.FILE, OpKind.RENAME, OpKind.PART, OpKind.FINALIZE)]
     results = [OpResult(i, Outcome.DONE) for i in range(4)]
@@ -315,8 +318,8 @@ def test_an_empty_object_keeps_its_attributes() -> None:
         reads.append(rel)
         return b"", {"content_type": "text/csv"}
 
-    src = SimpleNamespace(endpoint="s3://s", network=True, read=read)
-    dst = SimpleNamespace(endpoint="s3://d", network=True,
+    src = SimpleNamespace(caps=STORE, endpoint="s3://s", network=True, read=read)
+    dst = SimpleNamespace(caps=STORE, endpoint="s3://d", network=True,
                           write=lambda rel, data, attrs, *_: written.update({rel: attrs}))
     unit = cast(Any, SimpleNamespace(verify=False, no_clobber=False, move=False))
     x = Ctx(unit, cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
@@ -335,9 +338,9 @@ def test_a_move_puts_a_copy_in_place_only_while_its_source_is_that_version(
     over a newer copy, whose source the move had deleted."""
     written: list[str] = []
     f = FileMeta("f", 0, version="v")
-    src = SimpleNamespace(endpoint="file:///s", network=False,
+    src = SimpleNamespace(caps=STORE, endpoint="file:///s", network=False,
                           head=lambda rel: None if now is None else FileMeta(rel, 0, version=now))
-    dst = SimpleNamespace(endpoint="file:///d", network=False,
+    dst = SimpleNamespace(caps=STORE, endpoint="file:///d", network=False,
                           write=lambda rel, *_: written.append(rel))
     unit = cast(Any, SimpleNamespace(verify=False, no_clobber=False, move=True))
     x = Ctx(unit, cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
@@ -352,10 +355,12 @@ def test_a_move_puts_a_copy_in_place_only_while_its_source_is_that_version(
 
 def test_a_stream_that_was_misread_is_not_put_in_place() -> None:
     ends = list[str]()
-    src = SimpleNamespace(endpoint="gs://s", network=True, read=lambda *_: (b"12345", {}))
+    src = SimpleNamespace(caps=STORE, endpoint="gs://s", network=True,
+                          read=lambda *_: (b"12345", {}))
     writer = SimpleNamespace(write=lambda data: None, commit=lambda no_clobber: ends.append("in"),
                              abort=lambda: ends.append("gone"))
-    dst = SimpleNamespace(endpoint="sftp://d", network=True, open_write=lambda *_: writer)
+    dst = SimpleNamespace(caps=STORE, endpoint="sftp://d", network=True,
+                          open_write=lambda *_: writer)
     unit = cast(Any, SimpleNamespace(verify=True, no_clobber=False, move=False))
     x = Ctx(unit, cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
     right = google_crc32c.value(b"12345")
