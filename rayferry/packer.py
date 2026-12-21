@@ -494,9 +494,11 @@ def within(k: int, one: OpCost, seconds: float, rates: dict[str, float] | None) 
 
 def files_candidate(queues: Queues, q: int, route: Route, model: Model, target: float,
                     mem_budget: float, proc_cap: float, most: int = COPY_THREADS,
-                    rates: dict[str, float] | None = None) -> Candidate:
+                    rates: dict[str, float] | None = None, fewest: float = 1.0) -> Candidate:
     """A whole-file unit from queue q, costed from the queue's average file: O(1). rates: the
-    requests a second one unit may ask of each store's estimate."""
+    requests a second one unit may ask of each store's estimate. fewest: the least share of
+    its threads a unit of ops slower than the target keeps, where the node has slots for that
+    many more units."""
     count, head = queues.count[q], queues.files[q][0]
     meta, size = head.file, queues.bytes[q] // count
     # A check's or a hash's bytes are its range: without one the sample was free, and the first
@@ -506,8 +508,12 @@ def files_candidate(queues: Queues, q: int, route: Route, model: Model, target: 
     seconds = one[0] * model.unit_scale(q)
     k = within(threads_for(one, count, mem_budget, proc_cap, most), one, seconds, rates)
     # Whole waves only: a unit lasts as long as its slowest thread, so a ragged last wave
-    # leaves the other threads idle. Ops slower than the target run one wave.
+    # leaves the other threads idle. Ops slower than the target run one wave, of fewer: a unit
+    # of 21 checks of large files, each slow where the cards were full, ran 24 s, sent 15 s
+    # before the end, and with others like it on a few of 8 nodes, half the cards were idle.
     waves = max(1, int(target / max(seconds, 1e-6)))
+    if seconds > target:
+        k = max(1, min(k, math.ceil(k * max(target / seconds, fewest))))
     n = min(waves * k, count, MAX_FILES)
     cost = Cost()
     cost.add(one, n)

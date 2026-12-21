@@ -250,7 +250,12 @@ class Dispatcher:
         if self.capped:
             proc = min(proc, self.ep_res[self.capped].cap)
         rates = self._rates()
-        out += [files_candidate(q, i, route, model, target, budget, proc, most, rates)
+        # Near the end, units of slow ops hold fewer, half as many as the node's slots could
+        # fill it with: one sent late runs to the end, and ones on a few nodes leave the others
+        # idle. Not copies inside a store, which wait on it alone: fewer at once copy less.
+        fewest = min(1.0, 2 * node.shares() / max(node.cpu, 1.0)) if (
+            target < TARGET and not (route.copy and not route.copy_bytes)) else 1.0
+        out += [files_candidate(q, i, route, model, target, budget, proc, most, rates, fewest)
                 for i in range(len(LIMITS)) if q.count[i]]
         cand = range_candidate(q, self._range_kind(), route, model, self._target(parts=True),
                                budget, proc, most, rates)
