@@ -110,8 +110,10 @@ file inside the source is reported and left where it is, because that file is mo
 
 Content type, encoding and user metadata are kept between object stores, also for empty files, and
 S3 object tags [if you ask](stores.md#s3). A file from a disk is stored with the content type its
-name implies, as `index.html` is `text/html`, and so is what `pack`, `unpack`, `convert` and `map` write. A
-name without a known extension sets none. Between filesystems, the modification time is kept to the
+name implies, as `index.html` is `text/html`, and so is what `pack`, `unpack`, `convert` and `map`
+write. A name without a known extension sets none, and so does a compressed one such as
+`rows.csv.gz`, whose bytes are gzip's. The names are looked up in Python's own table, so every
+node gives the same answer, with `.webp` added. Between filesystems, the modification time is kept to the
 nanosecond, and so are the permission bits, without setuid and setgid.
 
 ## Limits

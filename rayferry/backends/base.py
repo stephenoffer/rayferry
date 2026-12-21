@@ -11,7 +11,7 @@ import os
 import re
 import socket
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from typing import Protocol
@@ -285,11 +285,24 @@ _OURS = re.compile(  # 0.1 put the file's own name in front
     r"\.(?:.+\.)?rayferry-(?:(?:old-)?[0-9a-f]{12,16}\.tmp|(?:mark|probe)-[0-9a-f]{12})", re.DOTALL)
 
 
+_TYPES = mimetypes.MimeTypes()  # Python's own table, not the machine's: the same on every node
+_TYPES.add_type("image/webp", ".webp")  # rayferry convert writes it; Python 3.12 has none
+
+
 def named_type(rel: str) -> dict[str, str]:
-    """The Content-Type a file's name implies, for a store that keeps none. Object stores serve a
-    file as its type: uploaded from a disk without one, every file was binary/octet-stream."""
-    kind = mimetypes.guess_type(rel)[0]
-    return {"content_type": kind} if kind else {}
+    """The Content-Type a file's name implies. Object stores serve a file as its type: uploaded
+    from a disk, which keeps none, every file was binary/octet-stream. None for a compressed
+    name (a.csv.gz): its bytes are gzip's, not a table's."""
+    kind, encoding = _TYPES.guess_type(rel)
+    return {"content_type": kind} if kind and not encoding else {}
+
+
+def typed(rel: str, *attrs: Attrs | Iterable[tuple[str, str]]) -> dict[str, str]:
+    """The attributes to write a file with: the source's, over the type its name implies."""
+    out = named_type(rel)
+    for layer in attrs:
+        out.update(dict(layer))
+    return out
 
 
 def ours(name: str) -> bool:

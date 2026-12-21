@@ -24,7 +24,6 @@ from rayferry.backends.base import (
     delete_aside,
     delete_each,
     hidden,
-    named_type,
     secret,
     split_uri,
 )
@@ -266,7 +265,7 @@ class Fsspec:
             raise SourceChanged(f"{rel}: expected {end - start} bytes, got {len(data)}")
         if version and _version(self._info(self.path(rel))) != version:
             raise SourceChanged(rel)  # fsspec cannot pin a read to a version: look afterwards
-        return data, named_type(rel)
+        return data, {}
 
     def write(
         self, rel: str, data: bytes, attrs: Attrs, meta: FileMeta, no_clobber: bool,
