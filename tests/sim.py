@@ -758,9 +758,11 @@ def simulated(world: World) -> Iterator[FakeRay]:
         yield fake
 
 
-def run(sc: Scenario, state_dir: str, dt: float = 0.02, piped: bool = True) -> Record:
+def run(sc: Scenario, state_dir: str, dt: float = 0.02, piped: bool = True,
+        seed: int = 1) -> Record:
     """piped: whether the worker hands reads to writes as they arrive, as it does between
-    stores that can (S3 over HTTPS, with awscrt where it is to send a CRC32C, and disks)."""
+    stores that can (S3 over HTTPS, with awscrt where it is to send a CRC32C, and disks).
+    seed: the world's chance, in connections' speeds and requests' times."""
     src, dst = backend(sc.src, sc.stores[sc.src]), backend(sc.dst, sc.stores[sc.dst])
     local, work = sc.stores[sc.dst].local, sc.work
     job = {"pack": "map", "compact": "map"}.get(work.job, work.job)
@@ -768,7 +770,7 @@ def run(sc: Scenario, state_dir: str, dt: float = 0.02, piped: bool = True) -> R
                   piped and not sc.copy, job=job, algos=work.algos,
                   restore=(1, "Standard") if job == "restore" else (0, ""), map=map_job(work))
     world = World(sc.machines, sc.stores, sc.src, sc.dst, dt=dt, limit=sc.limit,
-                  piped=route.piped, work=work)
+                  piped=route.piped, work=work, seed=seed)
     cfg = ScanConfig(overwrite="if-different", run_start=0.0, dst_dirs=local, purge=sc.purge,
                      check=job == "check")
     handler = _Cuts(world)

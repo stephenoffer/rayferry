@@ -229,14 +229,14 @@ def matrix() -> list[Case]:
     return out
 
 
-def measure(case: Case) -> dict[str, object]:
+def measure(case: Case, seed: int = 1) -> dict[str, object]:
     _, args, kw = case
     sc = scenario(*args, **kw)  # type: ignore[arg-type]
     least, what = bound(sc)
     began = time.perf_counter()
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            out = sim.run(sc, tmp)
+            out = sim.run(sc, tmp, seed=seed)
         seconds, status, throttles = out.seconds, out.summary["status"], out.throttles
         units = out.summary["units"]
     except sim.Overtime as exc:
@@ -275,12 +275,22 @@ def main(argv: list[str]) -> None:
     if "--jobs" in argv:
         at = argv.index("--jobs")
         jobs, argv = int(argv[at + 1]), argv[:at] + argv[at + 2:]
+    seeds = 1  # --seeds n: each case n times, each in a world of its own chance, and the mean
+    if "--seeds" in argv:
+        at = argv.index("--seeds")
+        seeds, argv = int(argv[at + 1]), argv[:at] + argv[at + 2:]
     cases = [c for c in matrix() if not argv or any(a in c[0] for a in argv)]
     with multiprocessing.get_context("fork").Pool(jobs, maxtasksperchild=1) as pool:
-        rows = []
-        for row in pool.imap_unordered(measure, cases):
-            rows.append(row)
+        runs: dict[str, list[dict[str, object]]] = {}
+        for row in pool.starmap(measure, [(c, s) for c in cases for s in range(1, seeds + 1)]):
+            runs.setdefault(str(row["name"]), []).append(row)
             print("RESULT " + json.dumps(row), flush=True)
+    rows = []
+    for each in runs.values():
+        row = dict(each[0])
+        for k in ("seconds", "utilization", "after_start"):
+            row[k] = sum(float(r[k]) for r in each) / len(each)  # type: ignore[arg-type]
+        rows.append(row)
     rows.sort(key=lambda r: r["utilization"])  # type: ignore[arg-type,return-value]
     print(f"{'scenario':38} {'files':>8} {'GB':>7} {'least':>6} {'took':>7} {'util':>5} "
           f"{'w/o start':>9}  binding")
