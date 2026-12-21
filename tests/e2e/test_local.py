@@ -20,6 +20,7 @@ import rayferry
 from rayferry import TransferError, check, delete, hashes, transfer
 from rayferry.backends.base import MiB
 from rayferry.model import Model
+from rayferry.packer import LIMITS
 
 
 def digest(root: Path) -> dict[str, str]:
@@ -325,6 +326,25 @@ def test_a_folder_that_cannot_be_read_makes_the_run_partial(tmp_path: Path) -> N
     assert summary["status"] == "partial" and summary["files"] == 1 and summary["failed"] == 0
     [copied] = (tmp_path / "state").glob("copied-*.parquet")
     assert [r["rel"] for r in pq.read_table(copied).to_pylist()] == ["a"]
+
+
+def test_a_dry_run_with_a_manifest_lists_what_it_would_copy(tmp_path: Path) -> None:
+    """A dry run reported counts only: which files it would send, a reader had to guess."""
+    src, dst, state = tmp_path / "src", tmp_path / "dst", tmp_path / "state"
+    (src / "d").mkdir(parents=True)
+    dst.mkdir()
+    (src / "a").write_text("a")
+    (src / "d" / "b").write_text("b")
+    with open(src / "big", "wb") as f:  # listed apart from the small files
+        f.truncate(LIMITS[-1])
+    (src / "same").write_text("s")
+    (dst / "same").write_text("s")  # there already, and written later
+    s = transfer(str(src), str(dst), dry_run=True, manifest=True, state_dir=str(state))
+    assert (s["files"], s["files_planned"]) == (0, 3)
+    rows = [r for part in sorted(state.glob("planned-*.parquet"))
+            for r in pq.read_table(part).to_pylist()]
+    assert sorted(r["rel"] for r in rows) == ["a", "big", "d/b"]
+    assert not list(state.glob("copied-*")) and sorted(p.name for p in dst.iterdir()) == ["same"]
 
 
 def test_a_run_told_to_stop_still_writes_its_summary(tmp_path: Path) -> None:

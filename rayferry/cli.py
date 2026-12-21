@@ -99,7 +99,8 @@ def _parser() -> argparse.ArgumentParser:
         c.add_argument("--max-connections", type=int, metavar="N",
                        help="most connections to copy with across the cluster")
         c.add_argument("--manifest", action="store_true",
-                       help="list every file copied in copied-*.parquet in the state directory")
+                       help="list every file copied in copied-*.parquet in the state directory, "
+                       "or with --dry-run every file it would copy, in planned-*.parquet")
         if name == "sync":
             c.add_argument("--max-delete", type=int, metavar="N",
                            help="delete nothing if the mirror would delete more than N files")

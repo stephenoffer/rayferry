@@ -127,7 +127,8 @@ def transfer(
     seconds ago, and (with files_from) at the paths listed relative to src are copied.
     max_cpus caps the Ray CPUs held across the cluster, to leave the rest to other work, and
     max_connections the threads that copy, each with a connection to a store.
-    manifest writes every file copied to copied-*.parquet in the state directory.
+    manifest writes every file copied to copied-*.parquet in the state directory, or in a dry
+    run every file it would copy, to planned-*.parquet.
     progress is called about once a second, and once more at the end.
     The summary's status is complete, or partial if files failed or could not be copied.
     Re-running the same command resumes: the paired listing skips finished files and open

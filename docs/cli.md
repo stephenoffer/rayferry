@@ -162,14 +162,14 @@ These work with `copy`, `move` and `sync`.
 | `--overwrite if-different\|if-size-differs\|never\|always` | `if-different` | See below. |
 | `--verify size\|checksum` | `size` | `checksum` computes a CRC32C of every byte Rayferry reads. [What each store does with it](stores.md#checksums). |
 | `--server-side auto\|never\|always` | `auto` | `auto` copies inside the store when both ends allow it, except between two S3 regions, where streaming was faster. `always` copies inside the store whenever it can. `never` sends every byte through the cluster. |
-| `--dry-run` | | List both sides and report counts and the first ten problems. Nothing is written, except that `sync` [lists what it would delete](#what-sync-deletes). |
+| `--dry-run` | | List both sides and report counts and the first ten problems. Nothing is written, except that `sync` [lists what it would delete](#what-sync-deletes), and `--manifest` lists what it would copy. |
 | `--max-cpus N` | all free CPUs | The most Ray CPUs to hold across the cluster, listing included. At least 1. |
 | `--max-gbps N` | no cap | The most bandwidth into the destination, in Gbit/s. Copies made inside an object store aren't limited: they don't use your network. |
 | `--max-connections N` | no cap | The most connections to copy with, across the cluster. Two things aren't counted. Listing opens up to 16 for each task. Deleting from a store other than AWS, and resuming a `move`, open up to 16 for each connection that is counted. |
 | `--max-delete N` | no cap | `sync` only. If more than N files would be deleted, delete none. |
 | `--state-dir PATH_OR_URI` | `~/.rayferry/<hash>` | Where the run keeps its [state](#state-directory). |
 | `--profile FILE` | | Load what an earlier run learned about speeds from FILE, and save the update there. |
-| `--manifest` | | List every file copied in `copied-*.parquet`, in the state directory. |
+| `--manifest` | | List every file copied in `copied-*.parquet`, in the state directory. With `--dry-run`, list every file the run would copy, in `planned-*.parquet`, with its size. |
 | `--abort-incomplete` | | If the run stops early, abort open multipart uploads instead of keeping them for resume. |
 | `--dst-opt KEY=VALUE` | | An option for the destination store. |
 
