@@ -110,6 +110,14 @@ def test_overwrite_never_keeps_existing(source: Path, tmp_path: Path) -> None:
     assert (dst / "empty").exists()
 
 
+def test_a_copy_without_fsync_is_the_same_copy(source: Path, tmp_path: Path) -> None:
+    dst = tmp_path / "fast"
+    s = transfer(str(source), str(dst), dst_options={"fsync": "false"}, verify="checksum")
+    assert s["failed"] == 0 and s["files"] > 1500
+    for rel in ("big.bin", "mid.bin", "uni/héllo wörld ✓ 文件.bin"):  # in parts, and whole
+        assert (dst / rel).read_bytes() == (source / rel).read_bytes()
+
+
 def test_move_deletes_only_what_was_copied(tmp_path: Path) -> None:
     src, dst = tmp_path / "msrc", tmp_path / "mdst"
     src.mkdir()
