@@ -193,11 +193,15 @@ class Plan:
                 q.push(Op(OpKind.MAP, out, members=g.members,
                           attrs=(("last", "1"),) if g.last else ()))
             self.gathered = []
-        waits = sum(q.bytes) + OP_BYTES * sum(q.count) + self.waiting_bytes + sum(
-            large.remaining for large in q.open.values())
-        if not self.ordered and waits < self.ledger.remaining() - waits:
+        if not self.ordered and self.unsent() < 0.5 * self.ledger.remaining():
             q.longest_first()
             self.ordered = True
+
+    def unsent(self) -> float:
+        """The work not yet sent, weighed as the ledger weighs what is not done."""
+        q = self.queues
+        return sum(q.bytes) + OP_BYTES * sum(q.count) + self.waiting_bytes + sum(
+            large.remaining for large in q.open.values())
 
     def _add_large(self, f: FileMeta) -> None:
         old = self.state.uploads.get(f.rel)

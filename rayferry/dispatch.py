@@ -70,7 +70,7 @@ from rayferry.state import State
 from rayferry.worker import run_unit
 
 log = logging.getLogger("rayferry")
-TARGET = 5.0  # seconds per unit; shrinks to 0.5 s over the last 10% of the work
+TARGET = 5.0  # seconds per unit, shorter at the end: see _target
 # Requests a second to start from, (reads, writes). S3's are what it documents one key prefix to
 # serve at least; it is asked for less when it answers SlowDown, and for more while it does not.
 # A Lambda function runs 1,000 at once by default: a thousand a second of runs near a second.
@@ -202,12 +202,18 @@ class Dispatcher:
 
     # -- choosing and sending units ----------------------------------------------------------
 
-    def _target(self) -> float:
+    def _target(self, parts: bool = False) -> float:
+        """Seconds a unit is to take. Whole files' units are shorter as less waits for a node
+        than runs, and the last ones sent end close together. Parts are alike, and shorter
+        parts each wait as long for the store: theirs shrink over the last 10% of the work."""
         if not self.explore_until or time.monotonic() < self.explore_until:
             return 1.0  # the model is a guess until units report: keep early ones short
         if self.listing.busy:
             return TARGET
-        return min(TARGET, max(0.5, TARGET * self.ledger.remaining_fraction() / 0.1))
+        if parts:
+            return min(TARGET, max(0.5, TARGET * self.ledger.remaining_fraction() / 0.1))
+        runs = self.ledger.remaining() - self.plan.unsent()
+        return min(TARGET, max(0.5, TARGET * self.plan.unsent() / max(runs, 1.0)))
 
     def _most_threads(self) -> int:
         """Threads one unit may have. A node runs no more units than it has CPUs, and a copy
@@ -246,8 +252,8 @@ class Dispatcher:
         rates = self._rates()
         out += [files_candidate(q, i, route, model, target, budget, proc, most, rates)
                 for i in range(len(LIMITS)) if q.count[i]]
-        cand = range_candidate(q, self._range_kind(), route, model, target, budget, proc, most,
-                               rates)
+        cand = range_candidate(q, self._range_kind(), route, model, self._target(parts=True),
+                               budget, proc, most, rates)
         if cand is None and plan.streams:
             cand = candidate(RANGE, cost_of([plan.streams[0]], route, model), 1, route, model)
         return [*out, cand] if cand else out

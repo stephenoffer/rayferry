@@ -381,6 +381,24 @@ def test_early_units_are_short() -> None:
     assert d._target() == dispatch.TARGET
 
 
+@pytest.mark.parametrize(("unsent", "target", "parts"), [
+    (60.0, dispatch.TARGET, dispatch.TARGET),  # more waits than runs
+    (20.0, dispatch.TARGET / 4, dispatch.TARGET),  # 20 wait, 80 run
+    (1.0, 0.5, dispatch.TARGET * 0.5),  # 1 waits, 99 run, and 5% of the work is not done
+])
+def test_the_last_units_sent_are_shorter(unsent: float, target: float, parts: float) -> None:
+    """A function's last units of large files ran 20 s, sent with half the work not done, with
+    eight nodes idle for most of that. Parts are alike, and shorter ones each wait as long
+    for the store: theirs shrink over the last 10% of the work."""
+    d, _ = learner()
+    d.explore_until, d.listing = -1.0, SimpleNamespace(busy=False)
+    d.plan = SimpleNamespace(unsent=lambda: unsent)
+    d.ledger = SimpleNamespace(remaining=lambda: 100.0, remaining_fraction=lambda: 0.05 if (
+        unsent == 1.0) else 1.0)
+    assert d._target() == pytest.approx(target)
+    assert d._target(parts=True) == pytest.approx(parts)
+
+
 def learner() -> tuple[Any, Node]:
     d = cast(Any, object.__new__(Dispatcher))
     d.model, d.ep_sig, d.throttled, d.cut_at = Model(), {}, set(), {}
