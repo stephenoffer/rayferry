@@ -5,6 +5,8 @@ import ast
 import json
 import logging
 import os
+import shlex
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -217,3 +219,32 @@ def test_vv_shows_the_workers_output_and_log_file_keeps_the_log(
             h.close()
     assert os.environ["RAYFERRY_WORKER_LOGS"] == "1"
     assert "WARNING a node is slow" in log.read_text()
+
+
+def test_bash_completion_completes_commands_options_and_their_choices(
+        tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["completion", "bash"]) == 0
+    script = tmp_path / "rayferry.bash"
+    script.write_text(capfd.readouterr().out)
+
+    def complete(*words: str) -> list[str]:
+        line = " ".join(shlex.quote(w) for w in ("rayferry", *words))
+        run = subprocess.run(["bash", "-c", f'source "$0"; COMP_WORDS=({line}); '
+                              f'COMP_CWORD={len(words)}; _rayferry; echo "${{COMPREPLY[*]}}"',
+                              str(script)], capture_output=True, text=True, check=True)
+        return run.stdout.split()
+
+    assert {"copy", "compact", "convert"} <= set(complete("co"))
+    assert complete("copy", "--overw") == ["--overwrite"]
+    assert complete("copy", "--overwrite", "") == ["never", "if-different", "always"]
+    assert complete("sync", "--max-del") == ["--max-delete"]
+
+
+def test_zsh_and_fish_completion(capfd: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["completion", "zsh"]) == 0
+    assert capfd.readouterr().out.startswith("autoload -U +X bashcompinit && bashcompinit\n")
+    assert cli.main(["completion", "fish"]) == 0
+    fish = capfd.readouterr().out
+    assert ("complete -c rayferry -n '__fish_seen_subcommand_from copy' -l overwrite -xa "
+            "'never if-different always'") in fish
+    assert "complete -c rayferry -n __fish_use_subcommand -a 'scan copy move sync" in fish

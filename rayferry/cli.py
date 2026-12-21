@@ -31,6 +31,7 @@ from rayferry import (
     unpack,
 )
 from rayferry import map as map_files
+from rayferry.completion import SHELLS, script
 from rayferry.formats import TARGETS
 from rayferry.meta import WORKER_LOGS
 
@@ -252,6 +253,9 @@ def _parser() -> argparse.ArgumentParser:
                        help="log what the controller does every 30 seconds and each estimate it "
                        "lowers; -vv also shows what the Ray workers print and log")
         c.add_argument("--log-file", metavar="PATH", help="also append the log to PATH")
+    done = sub.add_parser("completion", help="print shell completion: eval \"$(rayferry "
+                          "completion bash)\", or zsh, or rayferry completion fish | source")
+    done.add_argument("shell", choices=SHELLS)
     return p
 
 
@@ -308,6 +312,9 @@ def main(argv: list[str] | None = None) -> int:
 
 def _main(argv: list[str] | None, out: IO[str]) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "completion":  # none of the options below are its
+        out.write(script(_parser(), args.shell))
+        return 0
     shape = "%(asctime)s %(levelname)s %(message)s"
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format=shape)
     if args.log_file:  # not through basicConfig: it does nothing once the log has a handler
