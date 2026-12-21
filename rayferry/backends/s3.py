@@ -11,6 +11,7 @@ import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import datetime
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
@@ -35,6 +36,7 @@ from botocore.exceptions import (
     UnseekableStreamError,
 )
 from botocore.exceptions import ConnectionError as BotoConnectionError
+from botocore.utils import parse_timestamp
 
 from rayferry.backends.base import (
     CHANGED,
@@ -133,15 +135,29 @@ def _headers(attrs: Attrs) -> dict[str, Any]:
     return out
 
 
+def _timestamp(value: Any) -> datetime:
+    """A time in a response, as botocore reads it. A listing gives each key's in ISO 8601, which
+    botocore reads with dateutil: 0.16 ms a key, half of the CPU a listing took. Other forms,
+    such as a header's date, are botocore's to read."""
+    if isinstance(value, str) and value[4:5] == "-" and value[:4].isdigit():
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            pass
+    return parse_timestamp(value)
+
+
 def _patient_session() -> botocore.session.Session:
     """A botocore session that asks EC2's metadata service for credentials five times, 5 s
     each, not once for 1 s: many worker processes starting together make it slow. The AWS_*
-    environment variables for these settings still win."""
+    environment variables for these settings still win. Its clients read times faster."""
     session = botocore.session.Session()
     for name, env in (("metadata_service_num_attempts", "AWS_METADATA_SERVICE_NUM_ATTEMPTS"),
                       ("metadata_service_timeout", "AWS_METADATA_SERVICE_TIMEOUT")):
         if env not in os.environ:
             session.set_config_variable(name, 5)
+    session.get_component("response_parser_factory").set_parser_defaults(
+        timestamp_parser=_timestamp)
     return session
 
 
