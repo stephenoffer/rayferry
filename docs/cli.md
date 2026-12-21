@@ -10,6 +10,7 @@ rayferry check SRC DST [options]    compare SRC with DST: what is missing, diffe
 rayferry hash URI [options]         digest every file under URI into hashes.parquet
 rayferry map SRC [DST] --fn M:F     give every file under SRC to a Python function
 rayferry map SRC --lambda ARN       give every S3 object under SRC to an AWS Lambda function
+rayferry map SRC --lambda M:F       or run that function's handler on the cluster itself
 rayferry convert SRC DST --to FMT   convert every table, compressed file or image under SRC
 rayferry pack SRC DST [options]     pack every file under SRC into tar shards, as WebDataset reads
 rayferry unpack SRC DST [options]   write every file of every tar or zip archive under SRC
@@ -107,6 +108,12 @@ report bucket:
 
 ```bash
 rayferry map s3://ours/images --lambda arn:aws:lambda:us-east-1:123456789012:function:thumbnail
+```
+
+Or run the same function's handler on the cluster's own machines, with no Lambda function at all:
+
+```bash
+rayferry map s3://ours/images --lambda thumbnail:lambda_handler
 ```
 
 Move logs older than 90 days to a cheaper storage class, in place:
@@ -321,6 +328,31 @@ isn't there, or that the credentials may not invoke, stops the run. A rerun invo
 again: give it `--files-from` with the failed ones to redo only those. Lambda bills each
 invocation, and its run time.
 
+#### Running the handler on the cluster
+
+`rayferry map SRC --lambda MODULE:FUNCTION` runs the function's handler on the cluster's own
+machines instead, with no Lambda function, Batch Operations job or IAM role to set up. Every node
+must be able to import it, as for `--fn`: preflight checks before any object is given to it. It
+gets the same event, and a context with Lambda's fields except `memory_limit_in_mb`. Its 15
+minutes count from the call, but nothing stops it then. Its answers are taken as in the table
+above, with two more:
+
+- An error with HTTP status 429 or 503 that it meets and raises, such as S3's `SlowDown`, is
+  waited out, and the run slows down for it.
+- `rayferry.TryAgain`, raised, has the object tried again later.
+
+It runs where Rayferry runs, which changes three things for code written for Lambda:
+
+- It reads and writes with each node's credentials and environment variables, not a Lambda
+  role's. Set `AWS_REGION` and anything else it reads on the nodes.
+- Many calls run at once in each process, as with `--fn`. What it keeps between calls must be
+  safe to share between threads: boto3's clients are, its resources and sessions aren't.
+- Calls on a node share its `/tmp`, so a file it writes there needs a name of its own.
+
+Nothing is billed for invocations, and the run goes as fast as the cluster and the stores the
+handler uses allow. [`examples/batch_handler.py`](../examples/batch_handler.py) is a handler
+written this way.
+
 `results.parquet` has a row for each file done: `rel`, `size`, `mtime`, `version`, `output` (the
 output's name) and `result`. The summary counts those as `mapped`, files whose output is newer
 as `same`, and `failed`.
@@ -383,7 +415,8 @@ it is written. Archives are read whole: one over 1 GiB fails. A rerun unpacks ev
 again.
 
 `rayferry compact SRC DST` joins the files of each folder that are of one kind into fewer,
-in the same folder of DST, named `part-00000` and on with their extensions:
+in the same folder of DST. Each is named for its place and for the files in it, such as
+`part-00000-1f2e3d4c.parquet`: the 8 hexadecimal digits change if any of its files does.
 
 | Files | Joined |
 |---|---|
@@ -392,9 +425,11 @@ in the same folder of DST, named `part-00000` and on with their extensions:
 | JSON Lines, text (`.txt`), logs (`.log`) | One after another, compressed as they were, each ending with a line break. |
 
 Other files are left out: copy them with `rayferry copy`. `--max-size 64M` picks out the
-small files, the ones worth joining. A rerun writes only outputs that are missing or older than
-one of their files by more than a second. A file added with a time older than its group's output, as `cp -p` and
-`rsync -t` keep, is not noticed: run with `--overwrite always` after such a copy.
+small files, the ones worth joining. A rerun writes only the outputs whose files changed, whatever
+the files' times. A file added in the middle of a folder moves the files after it into other
+outputs, and those are written again too. Once an output is written, the one it replaces is
+deleted, and so are outputs numbered past the last, after files were deleted from SRC: every row
+is in one output. Only names of that pattern, for this `--name` and kind of file, are deleted.
 
 With `--replace`, each file is deleted once its output is written, and outputs are named for
 the files in them: `part-` and 16 hexadecimal digits that change if any of those files does.
@@ -406,7 +441,7 @@ output's files when run again with the same `--state-dir`, without joining them 
 |---|---|---|
 | `--target-size SIZE` | `1G` | End an output once it holds this much. At most `1G`. |
 | `--name NAME` | `shard`, `part` | What outputs are called before their number. |
-| `--overwrite if-different\|always\|never` | `if-different` | `always` writes every output again; `never` leaves any that is there. |
+| `--overwrite if-different\|always\|never` | `if-different` | `always` writes every output again; `never` leaves any that is there, and, for `compact`, any of its number. |
 | `--replace` | | `compact`: delete each file from SRC once its output is written, as `move` does. |
 | `--compression C`, `--level N` | | `compact`: for the Parquet files it writes. |
 | `--dst-opt`, `--dry-run` | | As for `map`. |
@@ -475,26 +510,28 @@ many millions of versions it takes minutes.
 
 ## Deleting
 
-`rayferry delete URI` lists everything under URI first, and deletes nothing until the listing is
-done. Then it deletes each file only as it was listed: a file written or changed since stays, and
-is named in `failures.parquet`. It takes the [filters](#choosing-files) and these options:
+`rayferry delete URI` deletes everything under URI that the [filters](#choosing-files) select, as
+it lists it. With `--max-delete` or `--dry-run` the whole listing comes first, and nothing is
+deleted until it is done. Each file is deleted only as it was listed: a file written or changed
+since stays, and is named in `failures.parquet`. It takes these options:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--max-delete N` | no cap | If more than N files would be deleted, delete none. |
+| `--max-delete N` | no cap | List everything first, and if more than N files would be deleted, delete none. |
 | `--dry-run` | | List and count, and delete nothing. |
 | `--max-cpus N`, `--max-connections N` | all free CPUs, no cap | As for [copying](#copying). |
 | `--state-dir PATH_OR_URI` | `~/.rayferry/<hash>` | Where the run keeps its [state](#state-directory). |
 
-Deletes are sent as copies are: in batches the store takes at once, a few at a time, at the rate the
-store is estimated to take, and slower when it says so. S3 counts each name in a batch against the
-3,500 changes a second it allows a prefix. Archived objects are deleted like any other. Links,
-whatever they lead to, and folders that can't be read stay, and are counted as `special`. Empty
-folders on a local disk stay too. URI must be a folder or a prefix, not a single file. Whatever went,
-or after a dry run or a refusal would have gone, is in `removed.parquet` in the state directory, and
-the first ten in the summary under `first_removed`. The exit code is 1 if anything failed or
-`--max-delete` stopped it. Where the store keeps what is deleted, [`undelete`](#undeleting)
-brings it back.
+Deletes are sent as copies are: a few tasks at a time, at the rate the store is estimated to take,
+and slower when it says so. On AWS each object is a request of its own, 64 at once a task, since S3
+throttled batches of 1,000 far sooner; other stores with S3's API get batches. S3 allows a prefix
+about 3,500 changes a second, and counts each object deleted as one. Archived objects are deleted
+like any other. Links, whatever they lead to, and folders that can't be read stay, and are counted
+as `special`. Empty folders on a local disk stay too. URI must be a folder or a prefix, not a
+single file. Whatever went, or after a dry run or a refusal would have gone, is in
+`removed.parquet` in the state directory, and the first ten in the summary under `first_removed`.
+The exit code is 1 if anything failed, a folder couldn't be read, or `--max-delete` stopped it.
+Where the store keeps what is deleted, [`undelete`](#undeleting) brings it back.
 
 ## Output
 

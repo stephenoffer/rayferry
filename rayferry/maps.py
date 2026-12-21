@@ -1,4 +1,5 @@
-"""rayferry map: a function of the user's on every file, or an AWS Lambda function on every object.
+"""rayferry map: a function of the user's on every file, or an AWS Lambda function on every object,
+on Lambda or with its handler run here.
 
 A map's function takes a file's bytes and its FileMeta. What it returns decides the rest: bytes
 are written to the destination as the file's output; None writes nothing; anything else is kept,
@@ -12,6 +13,7 @@ import importlib
 import json
 import math
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -114,12 +116,12 @@ class Function:
 def unloadable(fn: str) -> str:
     """Why fn, "module:function", cannot be loaded here, or "". Every node's preflight asks."""
     if ":" not in fn:
-        return f"--fn {fn!r} must be module:function"
+        return f"{fn!r} must be module:function"
     try:
         found = load(fn)
     except Exception as exc:
-        return f"cannot load --fn {fn}: {type(exc).__name__}: {exc}"[:300]
-    return "" if callable(found) else f"--fn {fn} is not a function"
+        return f"cannot load {fn}: {type(exc).__name__}: {exc}"[:300]
+    return "" if callable(found) else f"{fn} is not a function"
 
 
 class Lambda:
@@ -145,21 +147,12 @@ class Lambda:
 
     def invoke(self, bucket: str, key: str, args: dict[str, str], job: str) -> tuple[str, str]:
         """(resultCode, resultString) for one object."""
-        task = {"taskId": uuid.uuid4().hex, "s3Bucket": bucket,
-                "s3BucketArn": f"arn:aws:s3:::{bucket}", "s3Key": quote(key, safe="/"),
-                "s3VersionId": None}
-        event = {"invocationSchemaVersion": "2.0", "invocationId": uuid.uuid4().hex,
-                 "job": {"id": job, "userArguments": args}, "tasks": [task]}
+        event = batch_event(bucket, key, args, job)
         resp = self.client.invoke(FunctionName=self.arn, Payload=json.dumps(event).encode())
         body = resp["Payload"].read()
         if resp.get("FunctionError"):
             raise FunctionFailed(_error(body))
-        out = json.loads(body or b"null") or {}
-        result = next((r for r in out.get("results") or () if r.get("taskId") == task["taskId"]),
-                      None)
-        if result is None:
-            return str(out.get("treatMissingKeysAs") or "TemporaryFailure"), "no result"
-        return str(result.get("resultCode")), str(result.get("resultString") or "")
+        return task_result(json.loads(body or b"null"), event)
 
     def classify(self, exc: BaseException) -> Classified:
         if isinstance(exc, FunctionFailed):
@@ -174,6 +167,74 @@ class Lambda:
             status = int(response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) or 0)
             return http_class(status) if status else Classified(Kind.TRANSIENT)
         return classify_os(exc)
+
+
+def batch_event(bucket: str, key: str, args: dict[str, str], job: str) -> dict[str, Any]:
+    """The event S3 Batch Operations sends for one object: schema 2.0, one task, the key
+    URL-encoded. The task also has s3BucketArn, as schema 1.0 has it."""
+    task = {"taskId": uuid.uuid4().hex, "s3Bucket": bucket,
+            "s3BucketArn": f"arn:aws:s3:::{bucket}", "s3Key": quote(key, safe="/"),
+            "s3VersionId": None}
+    return {"invocationSchemaVersion": "2.0", "invocationId": uuid.uuid4().hex,
+            "job": {"id": job, "userArguments": args}, "tasks": [task]}
+
+
+def task_result(out: Any, event: dict[str, Any]) -> tuple[str, str]:
+    """(resultCode, resultString) a function's response gives the event's task: with no result
+    for it, what the response's treatMissingKeysAs says, by default TemporaryFailure."""
+    out = out if isinstance(out, dict) else {}
+    task = event["tasks"][0]["taskId"]
+    result = next((r for r in out.get("results") or () if isinstance(r, dict) and (
+        r.get("taskId") == task)), None)
+    if result is None:
+        return str(out.get("treatMissingKeysAs") or "TemporaryFailure"), "no result"
+    return str(result.get("resultCode")), str(result.get("resultString") or "")
+
+
+class Handler:
+    """A Lambda function's handler, run here in the unit's thread rather than on Lambda: given
+    the event Lambda would give it, and a context with Lambda's fields but memory_limit_in_mb.
+    It reads and writes with this node's credentials and environment. Like a map's --fn, it
+    runs many at once in a process and on a node: what it keeps between calls must be safe for
+    threads (boto3's clients are), and files it writes under /tmp need names of their own."""
+
+    def __init__(self, job: MapJob) -> None:
+        self.fn, self.endpoint = load(job.fn), job.endpoint
+
+    def invoke(self, bucket: str, key: str, args: dict[str, str], job: str) -> tuple[str, str]:
+        """(resultCode, resultString) for one object."""
+        event = batch_event(bucket, key, args, job)
+        context = Context(self.endpoint.removeprefix("fn://"), event["invocationId"])
+        return task_result(self.fn(event, context), event)
+
+    @staticmethod
+    def classify(exc: BaseException) -> Classified:
+        """TryAgain, or a store's throttle the handler met (HTTP 429 or 503, as S3's SlowDown
+        is), is tried again; anything else it raises fails the object, as on Lambda."""
+        if isinstance(exc, TryAgain):
+            return Classified(Kind.TRANSIENT)
+        response = getattr(exc, "response", None)  # botocore's ClientError
+        if isinstance(response, dict):
+            status = int(response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0) or 0)
+            if status in (429, 503):
+                return http_class(status)
+        return Classified(Kind.PERMANENT)
+
+
+class Context:
+    """What Lambda gives a handler as its context, as far as it means anything off Lambda. Its
+    15 minutes, the most a Lambda function runs, count from the call: nothing stops it then."""
+
+    function_version = "$LATEST"
+    invoked_function_arn = log_group_name = log_stream_name = ""
+    identity = client_context = None
+
+    def __init__(self, function_name: str, request_id: str) -> None:
+        self.function_name, self.aws_request_id = function_name, request_id
+        self.deadline = time.monotonic() + 900
+
+    def get_remaining_time_in_millis(self) -> int:
+        return max(0, int((self.deadline - time.monotonic()) * 1000))
 
 
 class FunctionFailed(Exception):

@@ -271,7 +271,8 @@ class Dispatcher:
         cpus = self._left()
         if self.max_cpus and self.plan.waits():
             cpus = min(cpus, self._for_listing() - len(self.listing.running))
-        self.listing.step([n for n in self.nodes.values() if n.alive], cpus)
+        self.listing.step([n for n in self.nodes.values() if n.alive], cpus,
+                          wide=not self.plan.waits())
 
     def _num_cpus(self, cand: Candidate, node: cluster.Node) -> float:
         """The unit's share of the node, but no more than we may ever hold there."""
@@ -399,7 +400,9 @@ class Dispatcher:
         self.plan.look_up_again(now)
         self.plan.open_uploads(files, max(
             (n.ray_mem for n in self.nodes.values() if n.alive), default=math.inf))
-        idle = not self.listing.busy and not self._waiting()
+        # The last few of a move's sources wait for the units still copying, which may add to
+        # them; a delete's are all in once listed.
+        idle = not self.listing.busy and (self.cfg.purge or not self._waiting())
         self.plan.flush_deletes(self.src.caps.delete_batch, idle)
         if not self.listing.busy and not self.claimed:
             self.claimed = True

@@ -34,6 +34,23 @@ def test_shards_are_loaded_together_and_interleaved(monkeypatch: pytest.MonkeyPa
     assert not lst.shards
 
 
+def test_a_deletes_files_are_loaded_only_as_its_deletes_run_low() -> None:
+    """They wait as names, in no queue of sizes. Counted by those, they would all be loaded at
+    once, and the driver would hold every file listed."""
+    added: list[FileMeta] = []
+    waiting = [listing.QUEUED_LOW]
+    plan = SimpleNamespace(queues=Queues(), add=lambda files, count: added.extend(files),
+                           to_delete=lambda: waiting[0])
+    lst = Listing(cast(Any, None), cast(Any, None), ScanConfig("always", 0, purge=True),
+                  cast(Any, plan), cast(Any, None))
+    lst.shards = [shard("a", 3)]
+    lst.step([])
+    assert not added
+    waiting[0] = listing.QUEUED_LOW - 1
+    lst.step([])
+    assert [f.rel for f in added] == ["a/0", "a/1", "a/2"]
+
+
 def shard(name: str, n: int) -> tuple[Any, list[int]]:
     return to_table([FileMeta(f"{name}/{i}", 10) for i in range(n)]), [n] + [0] * (len(LIMITS) - 1)
 
@@ -56,6 +73,26 @@ def test_listings_pause_while_enough_files_are_ready(monkeypatch: pytest.MonkeyP
         lst.step([cast(Any, SimpleNamespace(id="n"))])
         started.append(len(lst.running))
     assert started == [0, 0, 1, 1, 0]
+
+
+def test_a_run_with_nothing_to_copy_lists_wider(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A copy into a destination that had all 47,342 files ran at most four listings on its one
+    node, and took 14 seconds to find there was nothing to do. While nothing waits to be
+    copied, the listing is all a run does."""
+    monkeypatch.setattr(listing, "NodeAffinitySchedulingStrategy", lambda *_, **__: None)
+    task = SimpleNamespace(remote=lambda *_: ("table", f"info{len(lst.running)}"))
+    monkeypatch.setattr(listing, "scan_task", SimpleNamespace(options=lambda **_: task))
+    lst = Listing(cast(Any, None), cast(Any, None), ScanConfig("always", 0),
+                  cast(Any, SimpleNamespace(queues=Queues())), cast(Any, None))
+    nodes = [cast(Any, SimpleNamespace(id=n)) for n in "ab"]
+    for wide, started in ((False, 4), (True, 2 * listing.WIDE)):
+        lst.running.clear()
+        lst.todo = [Work() for _ in range(100)]
+        lst.step(nodes, wide=wide)
+        assert len(lst.running) == started
+    lst.running.clear()
+    lst.step(nodes, cpus=3, wide=True)  # and never more than --max-cpus leaves free
+    assert len(lst.running) == 3
 
 
 def test_a_listing_whose_files_are_lost_with_their_node_is_made_again(

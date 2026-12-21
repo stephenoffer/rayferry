@@ -21,7 +21,7 @@ import ray
 
 from rayferry import maps, shards
 from rayferry.backends import open_backend
-from rayferry.backends.base import MISREAD, Backend, Pipes, SourceChanged
+from rayferry.backends.base import MISREAD, Backend, Pipes, SourceChanged, named_type, typed
 from rayferry.meta import (
     AGAIN,
     BATCHED,
@@ -40,6 +40,7 @@ from rayferry.meta import (
     Stats,
     Unit,
     UnitResult,
+    past,
 )
 from rayferry.packer import LIMITS, PIPED_FROM, READERS, STREAM_CHUNK, batch_key, hash_key, pipes
 from rayferry.pipe import Pipe
@@ -308,7 +309,7 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     """Give a file to the map's function. Bytes it returns are written as the file's output;
     anything else but None is kept, as text, for results.parquet."""
     job = cast(MapJob, x.unit.map)
-    if job.remote:
+    if job.invoked:
         return _invoke(i, f, job, x)
     if op.members:
         return _gather(i, op, f, x, job)
@@ -343,7 +344,7 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     rel, out = maps.out_name(f.rel, suffix, job.swap), bytes(got)
     crc = _crc(out, x.unit.verify)
     made = replace(f, rel=rel, size=len(out), crc32c=crc, sparse=False)
-    x.meter.timed(x.dst, "w", f.type_key, len(out), x.dst.write, rel, out, {}, made,
+    x.meter.timed(x.dst, "w", f.type_key, len(out), x.dst.write, rel, out, named_type(rel), made,
                   x.unit.no_clobber, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", rel),))
 
@@ -351,8 +352,20 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 def _gather(i: int, op: Op, out: FileMeta, x: Ctx, job: MapJob) -> OpResult:
     """A group's files, read READERS at a time, made one output by the function: rayferry pack
     and compact. Not if the output is there already and newer than every one of them (a
-    shard, at the size it would be): SKIPPED. out's time is the newest of theirs."""
-    if job.overwrite != "always":
+    shard, at the size it would be): SKIPPED. out's time is the newest of theirs. compact
+    without --replace names an output for its number and its files: one there by that name
+    holds these files, and once it is there, the outputs it replaces go (shards.stale)."""
+    numbered = shards.NUMBERED.fullmatch(out.rel)
+    found: list[FileMeta] = []
+    last = dict(op.attrs).get("last") == "1"
+    if numbered is not None:  # the outputs of its folder, name and kind, or of its number too
+        found = _beginning(x, f"{numbered['stem']}-" + ("" if last else f"{numbered['n']}-"))
+        there = any(f.rel == out.rel for f in found)
+        if job.overwrite == "never" and (there or shards.stale(found, out.rel, False)):
+            return OpResult(i, Outcome.SKIPPED)
+        if job.overwrite == "if-different" and there:
+            return _replaced(i, Outcome.SKIPPED, out, x, found, last)
+    elif job.overwrite != "always":
         there = x.meter.timed(x.dst, "m", "head", 0, x.dst.head, out.rel)
         # On a disk an output takes its newest file's time, which can come back a nanosecond
         # earlier: as for a map's output, older means older by more than a second.
@@ -368,9 +381,46 @@ def _gather(i: int, op: Op, out: FileMeta, x: Ctx, job: MapJob) -> OpResult:
     crc = _crc(body, x.unit.verify)
     _folders(x, [out.rel])
     made = replace(out, size=len(body), crc32c=crc, version=None, sparse=False)
-    x.meter.timed(x.dst, "w", out.type_key, len(body), x.dst.write, out.rel, body, {}, made,
-                  False, crc)
+    x.meter.timed(x.dst, "w", out.type_key, len(body), x.dst.write, out.rel, body,
+                  named_type(out.rel), made, False, crc)
+    if numbered is not None:
+        return _replaced(i, Outcome.DONE, out, x, found, last, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", out.rel),))
+
+
+def _beginning(x: Ctx, prefix: str) -> list[FileMeta]:
+    """The destination's files whose names begin with prefix, all in one folder."""
+    if not x.dst.caps.seekable:
+        files, _ = x.meter.timed(x.dst, "m", "list", 0, x.dst.list_dir,
+                                 prefix.rpartition("/")[0])
+        return [f for f in files if f.rel.startswith(prefix)]
+    found: list[FileMeta] = []
+    at, more = prefix, True
+    while more:
+        got, more = x.meter.timed(x.dst, "m", "list", 0, x.dst.list_range, at, past(prefix),
+                                  1000)
+        found += [f for f in got if f.rel.startswith(prefix)]
+        if not got:
+            break
+        at = got[-1].rel
+    return found
+
+
+def _replaced(i: int, outcome: Outcome, out: FileMeta, x: Ctx, found: list[FileMeta],
+              last: bool, crc: int | None = None) -> OpResult:
+    """compact's output out is there: delete the outputs it replaces, each only as listed
+    before it was written. One kept would hold some of its rows twice, so the op fails with
+    why, and a rerun, finding out there, tries again."""
+    old = {f.rel: f.version for f in shards.stale(found, out.rel, last)}
+    kept = x.meter.timed(x.dst, "m", "delete", len(old), x.dst.delete, old,
+                         requests=len(old)) if old else {}
+    if kept:
+        rel, why = next(iter(kept.items()))
+        return OpResult(i, Outcome.FAILED, f"written, but an output it replaces, {rel}, was "
+                        f"kept: {why}")
+    if outcome is Outcome.SKIPPED:
+        return OpResult(i, outcome)
+    return OpResult(i, outcome, crc32c=crc, attrs=(("output", out.rel),))
 
 
 def _member(x: Ctx, m: FileMeta) -> bytes:
@@ -400,8 +450,8 @@ def _scatter(i: int, f: FileMeta, got: Any, x: Ctx) -> OpResult:
         rel, body = item
         crc = _crc(body, x.unit.verify)
         made = replace(f, rel=rel, size=len(body), crc32c=crc, version=None, sparse=False)
-        x.meter.timed(x.dst, "w", made.type_key, len(body), x.dst.write, rel, body, {}, made,
-                      x.unit.no_clobber, crc)
+        x.meter.timed(x.dst, "w", made.type_key, len(body), x.dst.write, rel, body,
+                      named_type(rel), made, x.unit.no_clobber, crc)
 
     if files:
         with ThreadPoolExecutor(min(READERS, len(files))) as pool:
@@ -447,12 +497,18 @@ def _lines(x: Ctx, f: FileMeta, start: int, end: int, most: int) -> bytes | None
 
 
 def _invoke(i: int, f: FileMeta, job: MapJob, x: Ctx) -> OpResult:
-    """Give an object to a Lambda function, as S3 Batch Operations would. A TemporaryFailure
-    is tried again later; a PermanentFailure, or the function raising, fails the object."""
-    fn = maps.lambda_for(cast(str, job.fn))
+    """Give an object to a Lambda function, or to its handler here, as S3 Batch Operations
+    would. A TemporaryFailure is tried again later; a PermanentFailure, or the function raising,
+    fails the object."""
+    fn = maps.lambda_for(cast(str, job.fn)) if job.remote else maps.Handler(job)
     src = cast(Any, x.src)  # S3: other stores are refused before the run
-    code, text = x.meter.timed(fn, "w", f.type_key, f.size, fn.invoke, src.bucket,
-                               src.key(f.rel), dict(job.args), job.run)
+    try:
+        code, text = x.meter.timed(fn, "w", f.type_key, f.size, fn.invoke, src.bucket,
+                                   src.key(f.rel), dict(job.args), job.run)
+    except PhaseError as err:  # a handler run here may ask, as a map's function may
+        if isinstance(err.__cause__, maps.TryAgain):
+            return OpResult(i, Outcome.RETRY, f"the function asked to try again: {err.__cause__}")
+        raise
     if code == "Succeeded":
         return OpResult(i, Outcome.DONE, attrs=(("result", text[:RESULT_MOST]),))
     if code == "TemporaryFailure":
@@ -547,7 +603,8 @@ def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
         known = f.crc32c if x.unit.verify and f.version else None  # for the store to check
         _, crc = _piped(x, f, 0, None, lambda body, attrs: x.meter.timed(
             x.dst, "w", tkey, f.size, cast(Pipes, x.dst).write_from, f.rel, body,
-            {**dict(f.attrs), **attrs}, f, x.unit.no_clobber, known))
+            typed(f.rel, f.attrs, attrs, named=x.src.caps.dirs), f,
+            x.unit.no_clobber, known))
         return OpResult(i, Outcome.DONE, crc32c=crc)
     # Nothing to read in an empty file, unless its attributes are still to come, as from S3.
     bare = f.size == 0 and f.version and (f.attrs or not (x.src.network and x.dst.network))
@@ -556,7 +613,8 @@ def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     _compare(f, crc, x)
     _unchanged(f, x)
     x.meter.timed(x.dst, "w", tkey, len(data), x.dst.write, f.rel, data,
-                  {**dict(f.attrs), **attrs}, f, x.unit.no_clobber, crc)
+                  typed(f.rel, f.attrs, attrs, named=x.src.caps.dirs), f,
+                  x.unit.no_clobber, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc)
 
 
@@ -611,7 +669,8 @@ def _start(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
         return OpResult(i, Outcome.VANISHED)
     if fresh.size < LIMITS[-1]:  # it shrank, and is copied whole
         return OpResult(i, Outcome.DONE, meta=fresh)
-    attrs = fresh.attrs or f.attrs
+    # Kept for the end too: Azure sets them as it commits the blocks.
+    attrs = tuple(sorted(typed(f.rel, fresh.attrs or f.attrs, named=x.src.caps.dirs).items()))
     upload = x.meter.timed(x.dst, "u", "start", 0, x.dst.mpu_start, f.rel, dict(attrs), fresh,
                            x.unit.verify)
     return OpResult(i, Outcome.DONE, etag=upload, meta=fresh, attrs=attrs)
@@ -708,7 +767,8 @@ def _execute(i: int, op: Op, x: Ctx, bucket: TokenBucket) -> OpResult:
 def _stream(f: FileMeta, x: Ctx) -> int | None:
     """Sequential ranges into a destination that has no multipart upload."""
     dst, meter = x.dst, x.meter
-    writer = meter.timed(dst, "u", "open", 0, dst.open_write, f.rel, dict(f.attrs), f)
+    writer = meter.timed(dst, "u", "open", 0, dst.open_write, f.rel,
+                         typed(f.rel, f.attrs, named=x.src.caps.dirs), f)
     crc: int | None = 0 if x.unit.verify else None
     try:
         for off in range(0, f.size, STREAM_CHUNK):
