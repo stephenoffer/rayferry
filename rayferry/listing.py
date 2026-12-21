@@ -84,12 +84,15 @@ class Listing:
         if not self.shards:
             return
         queues = self.plan.queues
-        starved = [q for q in range(len(LIMITS)) if not queues.count[q]]
-        if sum(queues.count) >= QUEUED_LOW and not starved:
+        # A delete's files wait as names, in no queue of sizes: loaded only as they run low,
+        # the driver holds a few batches of them at a time, however many are listed.
+        waiting = self.plan.to_delete() if self.cfg.purge else sum(queues.count)
+        starved = [] if self.cfg.purge else [q for q in range(len(LIMITS)) if not queues.count[q]]
+        if waiting >= QUEUED_LOW and not starved:
             return
         richness = [sum(left[q] for q in starved) or sum(left) / 1e9 for _, left in self.shards]
         order = sorted(range(len(self.shards)), key=richness.__getitem__, reverse=True)
-        if sum(queues.count) < QUEUED_LOW or richness[order[0]] >= 1:
+        if waiting < QUEUED_LOW or richness[order[0]] >= 1:
             lists = []
             for i in order[:SPREAD]:
                 table, left = self.shards[i]

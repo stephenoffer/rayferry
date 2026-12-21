@@ -3,6 +3,7 @@
 import argparse
 import ast
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any
@@ -182,3 +183,37 @@ def test_python_m_runs_main_once_everything_is_defined() -> None:
     last = tree.body[-1]
     assert isinstance(last, ast.If) and "__main__" in ast.unparse(last.test)
 
+
+
+def test_every_option_says_what_it_does() -> None:
+    """--overwrite, --verify, --server-side, --include, --exclude and --symlinks said nothing
+    in --help, and the choices alone don't say what each does or which is the default."""
+    sub = next(a for a in cli._parser()._actions if isinstance(a, argparse._SubParsersAction))
+    silent = [f"{name} {a.option_strings[0]}" for name, p in sub.choices.items()
+              for a in p._actions if a.option_strings and not a.help]
+    assert silent == []
+
+
+def test_vv_shows_the_workers_output_and_log_file_keeps_the_log(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hundreds of failed uploads went unseen: Ray's workers printed them, and nothing showed what
+    they print."""
+    def fake(src: str, dst: str, **kw: Any) -> dict[str, Any]:
+        logging.getLogger("rayferry").warning("a node is slow")
+        return {"files": 1, "bytes": 1, "seconds": 1.0, "bytes_per_s": 1.0, "failed": 0,
+                "files_planned": 1, "bytes_planned": 1, "state_dir": "/tmp/st",
+                "status": "complete"}
+
+    monkeypatch.setattr(cli, "transfer", fake)
+    monkeypatch.setenv("RAYFERRY_WORKER_LOGS", "")  # unset by teardown, as main sets it
+    log = tmp_path / "run.log"
+    root = logging.getLogger()
+    before = list(root.handlers)
+    try:
+        assert cli.main(["copy", "/a", "/b", "-q", "-vv", "--log-file", str(log)]) == 0
+    finally:
+        for h in set(root.handlers) - set(before):
+            root.removeHandler(h)
+            h.close()
+    assert os.environ["RAYFERRY_WORKER_LOGS"] == "1"
+    assert "WARNING a node is slow" in log.read_text()

@@ -162,8 +162,9 @@ def delete(
 ) -> dict[str, Any]:
     """Delete every file under uri that the filters select, and return the run summary.
 
-    The whole listing comes first: with more than max_delete files, nothing is deleted. Each
-    file is deleted only as it was listed: one changed or written since stays, and says so.
+    Files are deleted as they are listed. With max_delete the whole listing comes first, and
+    with more than max_delete files nothing is deleted. Each file is deleted only as it was
+    listed: one changed or written since stays, and says so.
     Links are not followed, nor deleted. Empty directories of a local disk stay. Deletes are
     sent at the rate the store takes, as copies are. dry_run lists and counts, and deletes
     nothing. What went, or would go, is listed in removed.parquet in the state directory.
@@ -915,6 +916,8 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         route = make_route(source, target, move, server_side)
         if reads and not mapping:
             route = replace(route, job=command, algos=algos, restore=restore_as)
+        if purge:
+            route = replace(route, job="delete")
         if mapping:
             route = replace(route, job="lambda" if map_job.invoked else (
                 "map" if map_job.writes else "apply"), map=map_job)
@@ -970,7 +973,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
             if not disp.nodes:
                 raise TransferError("no node passed preflight: " + "; ".join(
                     problems or ["none answered"]))
-            if purge:
+            if purge and (max_delete is not None or dry_run):  # the whole listing first
                 sync.purge(disp, max_delete)
             elif undoing:
                 sync.undelete(disp)

@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from typing import Any, cast
 
+import dateutil.parser
 import pytest
 from azure.core import exceptions as az
 from botocore.exceptions import (
@@ -13,6 +14,7 @@ from botocore.exceptions import (
     NoCredentialsError,
     PartialCredentialsError,
 )
+from botocore.utils import parse_timestamp
 from google.api_core import exceptions as gexc
 from google.auth import exceptions as auth_exc
 
@@ -28,7 +30,7 @@ from rayferry.backends.base import (
 from rayferry.backends.fsspec_ import Fsspec
 from rayferry.backends.gcs import GCS
 from rayferry.backends.posixfs import Posix
-from rayferry.backends.s3 import S3, _patient_session
+from rayferry.backends.s3 import S3, _patient_session, _timestamp
 from rayferry.meta import Kind, Scope
 
 T, TH, NF, PRE, EX, P = (Kind.TRANSIENT, Kind.THROTTLED, Kind.NOT_FOUND, Kind.PRECONDITION,
@@ -199,3 +201,30 @@ def test_s3_looks_credentials_up_patiently(monkeypatch: pytest.MonkeyPatch) -> N
     session = _patient_session()
     assert session.get_config_variable("metadata_service_num_attempts") == 5
     assert session.get_config_variable("metadata_service_timeout") == 2
+
+
+LISTED = (b'<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/'
+          b'doc/2006-03-01/"><Name>b</Name><Prefix></Prefix><KeyCount>1</KeyCount><MaxKeys>1000'
+          b'</MaxKeys><IsTruncated>false</IsTruncated><Contents><Key>a</Key><LastModified>'
+          b'2026-12-17T05:59:43.000Z</LastModified><ETag>&quot;x&quot;</ETag><Size>3</Size>'
+          b'<StorageClass>STANDARD</StorageClass></Contents></ListBucketResult>')
+
+
+def test_s3_reads_the_times_a_listing_gives_without_dateutil(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """dateutil read each listed key's time: half of the CPU a listing took. Every form of time
+    still reads as botocore reads it."""
+    for value in ("2026-12-17T05:59:43.000Z", "2026-12-17T05:59:43Z", "2026-12-17T05:59:43",
+                  "2026-12-17T05:59:43.123456+02:00", "2026-12-17T05:59:43.1234567Z",
+                  "Wed, 17 Dec 2026 05:59:43 GMT", 1797400000, "1797400000.5"):
+        assert _timestamp(value).timestamp() == parse_timestamp(value).timestamp(), value
+    session = _patient_session()
+    shape = session.get_service_model("s3").operation_model("ListObjectsV2").output_shape
+    parser = session.get_component("response_parser_factory").create_parser("rest-xml")
+
+    def slow(*_: Any, **__: Any) -> None:
+        raise AssertionError("dateutil read a listed time")
+
+    monkeypatch.setattr(dateutil.parser, "parse", slow)
+    got = parser.parse({"status_code": 200, "headers": {}, "body": LISTED}, shape)
+    assert got["Contents"][0]["LastModified"] == datetime(2026, 12, 17, 5, 59, 43, tzinfo=UTC)

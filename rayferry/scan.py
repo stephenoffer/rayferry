@@ -318,6 +318,23 @@ def reaches(rel_dir: str, cfg: ScanConfig) -> bool:
                             for b in begin)
 
 
+def purged(files: list[FileMeta], cfg: ScanConfig) -> tuple[list[FileMeta], list[tuple[str, str]]]:
+    """rayferry delete: of a page, the files to delete, which the filters select, and those it
+    leaves, with why. An archived object is deleted as any other; a link (never what it leads
+    to), a FIFO and the like stay, and a folder that cannot be read is all left."""
+    doomed, left = list[FileMeta](), list[tuple[str, str]]()
+    for f in files:
+        if f.special and f.rel.endswith("/"):  # a folder whose files are not listed
+            if reaches(f.rel.rstrip("/"), cfg):
+                left.append((f.rel, f.special))
+        elif wanted(f.rel, cfg) and fits(f, cfg):
+            if f.special and f.special != "archived":
+                left.append((f.rel, f.special))
+            else:
+                doomed.append(f)
+    return doomed, left
+
+
 def refused(f: FileMeta, cfg: ScanConfig) -> str:
     """Why a file that has changed since it was listed is not to be copied any more, or ""."""
     return _problem(f, cfg, set()) or ("" if fits(f, cfg) else FILTERED)
@@ -373,6 +390,12 @@ class _Collector:
         self.info.listed += sum(not _ours(f.rel) for f in src)
         if cfg.files is not None:
             self.info.found += [f.rel for f in src if f.rel in cfg.files]
+        if cfg.purge:
+            doomed, left = purged(src, cfg)
+            self.info.special += left
+            for f in doomed:
+                (self.info.large if f.size >= LIMITS[-1] else self.small).append(f)
+            return
         for f in sorted(src, key=lambda m: m.rel):
             if f.special and f.rel.endswith("/"):  # a folder whose files are not listed
                 if reaches(f.rel.rstrip("/"), cfg):
@@ -549,6 +572,8 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
 def _beside(dst: Backend, page: Page, work: Work, cfg: ScanConfig) -> list[FileMeta]:
     """The destination's side of a source page, by the cheapest means the store offers. Files
     that cannot be written there are only reported: looking for some of their names fails."""
+    if cfg.purge:  # a delete writes nothing
+        return []
     if cfg.alone:  # each output is of many files, or many of one: its run looks for it
         return []
     files = {f.rel: f for f in page.files if wanted(f.rel, cfg) and not _problem(f, cfg, set())}

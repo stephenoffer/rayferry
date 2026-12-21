@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+WORKER_LOGS = "RAYFERRY_WORKER_LOGS"  # "1": what Ray's workers print reaches the driver's stderr
+
 
 class Kind(StrEnum):
     """What went wrong, which decides whether retrying can help."""

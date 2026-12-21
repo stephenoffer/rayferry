@@ -34,6 +34,23 @@ def test_shards_are_loaded_together_and_interleaved(monkeypatch: pytest.MonkeyPa
     assert not lst.shards
 
 
+def test_a_deletes_files_are_loaded_only_as_its_deletes_run_low() -> None:
+    """They wait as names, in no queue of sizes. Counted by those, they would all be loaded at
+    once, and the driver would hold every file listed."""
+    added: list[FileMeta] = []
+    waiting = [listing.QUEUED_LOW]
+    plan = SimpleNamespace(queues=Queues(), add=lambda files, count: added.extend(files),
+                           to_delete=lambda: waiting[0])
+    lst = Listing(cast(Any, None), cast(Any, None), ScanConfig("always", 0, purge=True),
+                  cast(Any, plan), cast(Any, None))
+    lst.shards = [shard("a", 3)]
+    lst.step([])
+    assert not added
+    waiting[0] = listing.QUEUED_LOW - 1
+    lst.step([])
+    assert [f.rel for f in added] == ["a/0", "a/1", "a/2"]
+
+
 def shard(name: str, n: int) -> tuple[Any, list[int]]:
     return to_table([FileMeta(f"{name}/{i}", 10) for i in range(n)]), [n] + [0] * (len(LIMITS) - 1)
 

@@ -12,6 +12,7 @@ test_declared_capabilities checks the table against the backends themselves.
 
 from __future__ import annotations
 
+import gzip
 import os
 import uuid
 from collections.abc import Iterator
@@ -22,10 +23,11 @@ from typing import Any, cast
 import google_crc32c
 import pytest
 
-from rayferry import TransferError, transfer, undelete
+from rayferry import TransferError, pack, transfer, undelete, unpack
 from rayferry.backends import open_backend
 from rayferry.backends.base import CHANGED, Backend, MiB
 from rayferry.meta import FileMeta, Kind, Spec
+from rayferry.packer import LIMITS
 from rayferry.roots import RootLost
 from rayferry.state import State
 from rayferry.sync import lacking, still_there
@@ -182,6 +184,39 @@ def test_write_head_read_list(store: Backend) -> None:
     assert [(f.rel, f.size) for f in files] == [("dir/a.txt", len(data))]
     assert "dir" in store.list_dir("")[1]
     assert store.head("dir/missing") is None
+
+
+@every("multipart")  # a copy's preflight tries a multipart upload
+def test_a_file_from_a_disk_is_stored_as_the_type_its_name_says(store: Backend,
+                                                                 tmp_path: Path) -> None:
+    """Uploads from a disk carried no type, so S3 served every one as binary/octet-stream, and so
+    were the files that pack, unpack, convert and map write. Whole, empty and in parts alike."""
+    site, big = tmp_path / "site", tmp_path / "big"
+    site.mkdir()
+    big.mkdir()
+    (site / "index.html").write_text("<p>hello</p>")
+    (site / "empty.html").write_bytes(b"")
+    (site / "rows.csv.gz").write_bytes(gzip.compress(b"a,b\n1,2\n"))  # gzip's bytes, not a table
+    with open(big / "big.html", "wb") as f:  # copied in parts
+        f.truncate(LIMITS[-1])
+    there = dict(store.spec.options)
+    for folder in (site, big):
+        transfer(str(folder), store.spec.uri, dst_options=there,
+                 state_dir=str(tmp_path / f"state-{folder.name}"))
+
+    def kind(rel: str, end: int | None = None) -> str | None:
+        return store.read(rel, 0, end, None)[1].get("content_type")
+
+    kept = not store.caps.dirs  # a filesystem keeps no type: there the files come back bare
+    html, tar = ("text/html", "application/x-tar") if kept else (None, None)
+    assert [kind("index.html"), kind("empty.html"), kind("big.html", 1)] == [html] * 3
+    assert kind("rows.csv.gz") != "text/csv"
+    pack(str(site), f"{store.spec.uri}/packed", name="site", dst_options=there,
+         state_dir=str(tmp_path / "packing"))
+    assert kind("packed/site-000000.tar") == tar
+    unpack(f"{store.spec.uri}/packed", f"{store.spec.uri}/unpacked", src_options=there,
+           dst_options=there, state_dir=str(tmp_path / "unpacking"))
+    assert kind("unpacked/index.html") == html
 
 
 @every()
