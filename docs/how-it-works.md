@@ -24,10 +24,13 @@ parallel. With `--include 'logs/2025-*'` only the keys that begin with `logs/202
 tree of folders lists more slowly: on S3, 100,000 keys in 100 folders took 10 to 12 seconds. What
 holds it back is how few listings run at once, two for each node and at least four. On one
 machine, `rayferry scan` of those keys took 10.9 seconds; with eight listings at once it took 9.1,
-and ranges split at folder names saved only 0.3. When only the source is split this way, its files are
-looked up at the destination by name, so a huge folder there isn't listed to find a few of them.
-Other stores are walked directory by directory, and skip the folders an `--include` pattern can't
-reach.
+and ranges split at folder names saved only 0.3. A copy of those files was no faster with eight
+listings, though: 30.9 seconds against 30.4, the median of three each. Copying starts as soon as
+the first files are listed, and 100,000 copies in 28 seconds is about 3,500 a second, S3's limit
+for writes to one prefix. So listings stay at two a node. When only the source is split this way,
+its files are looked up at the destination by name, so a huge folder there isn't listed to find a
+few of them. Other stores are walked directory by directory, and skip the folders an `--include`
+pattern can't reach.
 
 A directory with more than 100,000 entries on a filesystem is split by name between several tasks. In
 Azure and S3 Express such a folder is listed in parts, one after another. One task still lists the
