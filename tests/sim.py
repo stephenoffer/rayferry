@@ -511,6 +511,9 @@ class World:
                 req = one
                 break
             took = self._latency(one, load, limit)
+            if one.parts:  # a pool: one's wait for its first byte passes in the others' Python
+                took = max(0.0, took - (len(one.parts) - 1) * self.cpu_split(one)[0] / len(
+                    one.parts))
             if one.keys > 1:
                 self.batches.append((key, one.keys / took, now + latency, now + latency + took))
             else:

@@ -325,6 +325,8 @@ class Dispatcher:
                     n.alive and n.ray_mem > node.ray_mem for n in self.nodes.values()):
                 continue  # more than this node has: a larger one takes it
             score = alignment(cand, caps, used)
+            if score is None and self._last_wave(cand, now):
+                score = 0.0
             if score is not None:
                 scored.append((score, cand, nc))
             else:  # an endpoint estimate had no room left for it
@@ -443,6 +445,23 @@ class Dispatcher:
             sent += 1
             if node.takes(now):
                 heapq.heappush(ready, (node.held / node.limit, i, node))
+
+    def _last_wave(self, cand: Candidate, now: float) -> bool:
+        """Whether a unit that an endpoint estimate has no room for goes anyway: the work left
+        to send, the rest of its queue, is a quarter at most of what the running units have
+        left, and none of them ends within a quarter of the unit's run. Sent now, it shares the
+        endpoint with them, past its estimate by that much at most; held back, it starts as
+        they end, and runs on alone. rayferry pack held 2 of 17 groups of 10,000 small files
+        back while 15 filled S3's 5,500 reads a second, and the two ran on for 27 s more. Short
+        units find room soon enough: sent past it, copies were throttled at their end."""
+        q = self.plan.queues
+        if cand.queue >= RANGE or self.listing.busy or self.plan.waiting or self.plan.streams or (
+                q.open or q.meta or any(n for i, n in enumerate(q.count) if i != cand.queue)):
+            return False
+        left = math.ceil(q.count[cand.queue] / max(cand.n, 1)) * cand.seconds
+        ends = [max(0.0, f.sent + f.unit.predicted - now)
+                for f in {id(f): f for f in self.flights.values()}.values() if not f.done]
+        return bool(ends) and left <= 0.25 * sum(ends) and min(ends) > 0.25 * cand.seconds
 
     def _all_sent(self) -> bool:
         """Whether no work waits for a node any more: what is left is out already."""

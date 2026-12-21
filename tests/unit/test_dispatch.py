@@ -101,6 +101,7 @@ def test_an_estimate_that_holds_work_back_is_binding() -> None:
     key = "s3://src|r|ops"
     d, node = learner()
     d.ep_res, d.ep_used, d.blocked = {key: Resource(560.0)}, {key: 436.0}, set()
+    d.listing.busy = True  # far from the end: more is listed yet
     d._candidates = lambda n: [SimpleNamespace(queue=0, demand={key: 218.0}, memory=1,
                                                threads=1)]
     assert d._choose(node, 0.0) is None
