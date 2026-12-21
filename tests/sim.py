@@ -275,6 +275,11 @@ class World:
                         for n in machines}
         self.workers = dict.fromkeys(machines, 0)  # processes started on each node
         self.issued: dict[tuple[str, str], float] = {}  # requests this step, by store and class
+        # Batch deletes under way: (store and class, keys a second, from, until). S3 deletes a
+        # batch's keys one by one in the 1.5 s its request takes; counted when it was sent, a
+        # batch of 1,000 alone came to a second's worth of keys, and deletes at 3,500 keys a
+        # second, all S3 takes, looked overloaded half of the time.
+        self.batches: list[tuple[tuple[str, str], float, float, float]] = []
         self.load: dict[tuple[str, str], float] = {}  # requests a second, over about a second
         self.throttles = 0
 
@@ -336,6 +341,10 @@ class World:
                 if th.state != DONE:
                     self._advance(th, r, now, dt, sharing)
         self.t = now + dt
+        for key, rate, start, _ in self.batches:
+            if start <= now:
+                self.issued[key] = self.issued.get(key, 0.0) + rate * dt
+        self.batches = [b for b in self.batches if b[3] > self.t]
         for key, n in self.issued.items():
             self.load[key] = self.load.get(key, 0.0) + (n / dt - self.load.get(key, 0.0)) * min(
                 1.0, dt)
@@ -486,16 +495,22 @@ class World:
         latency, throttled = 0.0, False
         for one in sent:  # a piped read's write starts after its first byte
             store, key = self.stores[one.ep], (one.ep, one.cls)
-            self.issued[key] = self.issued.get(key, 0.0) + one.keys
             r.requests[(one.ep, one.side)] = r.requests.get((one.ep, one.side), 0) + one.keys
             limit = store.reads if one.cls == "r" else store.writes
             load = self.load.get(key, 0.0)
-            latency += self._latency(one, load, limit)
-            th.first = latency if one.side == "r" else th.first
             throttled |= load > limit and self.rng.random() > limit / load
-            if throttled:
+            if throttled:  # SlowDown comes back at once, not after the work it refused
+                self.issued[key] = self.issued.get(key, 0.0) + 1
+                latency += store.meta_latency * self.rng.lognormvariate(0.0, 0.4)
                 req = one
                 break
+            took = self._latency(one, load, limit)
+            if one.keys > 1:
+                self.batches.append((key, one.keys / took, now + latency, now + latency + took))
+            else:
+                self.issued[key] = self.issued.get(key, 0.0) + 1
+            latency += took
+            th.first = latency if one.side == "r" else th.first
         if throttled:
             self.throttles += 1
             r.throttled[(req.ep, req.side)] = now

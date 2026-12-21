@@ -5,7 +5,7 @@ import statistics
 from collections import deque
 from collections.abc import Callable
 
-from rayferry.control import BASELINE, ROOM, WARMUP, Breaker, Resource, Signal
+from rayferry.control import BASELINE, GROWTH, ROOM, WARMUP, Breaker, Resource, Signal
 
 
 def simulate(capacity: Callable[[int], float], ticks: int, start: float,
@@ -301,7 +301,7 @@ def test_a_counter_lets_an_estimate_grow_before_its_signal_is_ready() -> None:
     counted, uncounted = Resource(400.0), Resource(400.0)
     counted.tick(400.0, sig, measured=400.0)
     uncounted.tick(400.0, sig)
-    assert counted.cap == 500.0 and uncounted.cap == 400.0
+    assert counted.cap == 400.0 * GROWTH and uncounted.cap == 400.0
 
 
 def test_a_first_estimate_from_a_slowdown_elsewhere_is_no_less_than_what_was_carried() -> None:

@@ -34,7 +34,7 @@ def test_finished_units_leave_no_demand_behind() -> None:
     """Units finishing in another order than they started must not leave a rounding residue:
     alignment() lets a unit past a full endpoint only when nothing else uses it."""
     d = cast(Any, object.__new__(Dispatcher))
-    d.ep_used, d.ep_users = {}, {}
+    d.ep_used, d.ep_users, d.capped = {}, {}, ""
     node = Node(id="n", cpu=8, ray_mem=1e9, probe=None, res={}, limit=8)
     rates = [0.1, 0.2, 0.7, 1 / 3, 2 / 3, 3e8 / 7, 1.1e9 / 3]
     flights = [Flight(cast(Any, SimpleNamespace(num_cpus=1.0, memory=1)),

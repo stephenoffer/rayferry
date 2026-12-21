@@ -21,6 +21,11 @@ COOLDOWN = 5  # ticks between decreases: about one unit's run, so the last cut c
 # with much less room an estimate could not grow at all. In the simulated runs of tests/sim.py,
 # 1.5, 2, 3 or no limit changed run times by under 10%.
 ROOM = 1.5
+# An estimate's growth a tick in slow start. Where a node's counter caps it at ROOM times what
+# was carried, x1.25 took 18 s to take an 8-CPU node's card from the guess for it, 0.36 GB/s,
+# to its 1.56: about a third of a 30 s copy. A store answers a unit's run later, and at x1.5
+# deletes went to 57% past S3's limit before it showed.
+GROWTH, STORE_GROWTH = 1.5, 1.25
 # Ticks of what was admitted kept, to set against a measure that comes later.
 LAG = 30
 
@@ -106,7 +111,7 @@ class Resource:
         estimates. `self.binding` also counts one whose counter shows it 85% used, whatever was
         admitted: a slowdown then is its own, not a store's. Grow a binding estimate
         while the hardware keeps up with what was admitted (85% of it, judged on the latest second
-        or the ~5 s mean, as counters are bursty) and nothing is congested: x1.25 in slow start,
+        or the ~5 s mean, as counters are bursty) and nothing is congested: xGROWTH in slow start,
         then +5%, and where a counter exists to no more than ROOM times what it carried in 10 s.
         A counter is evidence enough without the signal, which needs a few ops a second: units
         of large parts send fewer, and an estimate a quarter of its card's speed never grew.
@@ -137,7 +142,11 @@ class Resource:
         self.cooldown = max(0, self.cooldown - 1)
         old, unknown = self.cap, math.isinf(self.cap)
         peak = max(self.peaks)
-        carried = peak if counted else 0.0
+        # Not below what the hardware carried: in its busiest second in 10, by a counter; by a
+        # store's served requests, a ~5 s mean of lumps as units end, as served lately. Their
+        # most in 10 s was past what the store took: cuts that stopped there left a store's
+        # deletes at 3,900 a second where it took 3,500, and the last ones throttled waited.
+        carried = (measured if smooth else peak) if counted else 0.0
         binding = not unknown and (blocked or admitted >= BINDING * old)
         self.binding = binding or (counted and not unknown and measured >= BINDING * old)
         recent = list(self.peaks)[-5:]
@@ -166,7 +175,7 @@ class Resource:
         elif cut and remote and unknown and admitted > 0:
             self.cap, why = max(0.85 * admitted, carried), f"congested elsewhere, {units} units"
         elif binding and delivering and (sig.ready or counted) and not sig.congested:
-            grown = old * (1.25 if self.slow_start else 1.05)
+            grown = old * ((STORE_GROWTH if smooth else GROWTH) if self.slow_start else 1.05)
             self.cap = min(grown, max(old, ROOM * peak)) if counted else grown
         else:
             return ""
