@@ -10,6 +10,7 @@ rayferry check SRC DST [options]    compare SRC with DST: what is missing, diffe
 rayferry hash URI [options]         digest every file under URI into hashes.parquet
 rayferry map SRC [DST] --fn M:F     give every file under SRC to a Python function
 rayferry map SRC --lambda ARN       give every S3 object under SRC to an AWS Lambda function
+rayferry map SRC --lambda M:F       or run that function's handler on the cluster itself
 rayferry convert SRC DST --to FMT   convert every table, compressed file or image under SRC
 rayferry pack SRC DST [options]     pack every file under SRC into tar shards, as WebDataset reads
 rayferry unpack SRC DST [options]   write every file of every tar or zip archive under SRC
@@ -107,6 +108,12 @@ report bucket:
 
 ```bash
 rayferry map s3://ours/images --lambda arn:aws:lambda:us-east-1:123456789012:function:thumbnail
+```
+
+Or run the same function's handler on the cluster's own machines, with no Lambda function at all:
+
+```bash
+rayferry map s3://ours/images --lambda thumbnail:lambda_handler
 ```
 
 Move logs older than 90 days to a cheaper storage class, in place:
@@ -320,6 +327,31 @@ when Lambda answers `TooManyRequestsException`, and speeds up while it doesn't. 
 isn't there, or that the credentials may not invoke, stops the run. A rerun invokes every object
 again: give it `--files-from` with the failed ones to redo only those. Lambda bills each
 invocation, and its run time.
+
+#### Running the handler on the cluster
+
+`rayferry map SRC --lambda MODULE:FUNCTION` runs the function's handler on the cluster's own
+machines instead, with no Lambda function, Batch Operations job or IAM role to set up. Every node
+must be able to import it, as for `--fn`: preflight checks before any object is given to it. It
+gets the same event, and a context with Lambda's fields except `memory_limit_in_mb`. Its 15
+minutes count from the call, but nothing stops it then. Its answers are taken as in the table
+above, with two more:
+
+- An error with HTTP status 429 or 503 that it meets and raises, such as S3's `SlowDown`, is
+  waited out, and the run slows down for it.
+- `rayferry.TryAgain`, raised, has the object tried again later.
+
+It runs where Rayferry runs, which changes three things for code written for Lambda:
+
+- It reads and writes with each node's credentials and environment variables, not a Lambda
+  role's. Set `AWS_REGION` and anything else it reads on the nodes.
+- Many calls run at once in each process, as with `--fn`. What it keeps between calls must be
+  safe to share between threads: boto3's clients are, its resources and sessions aren't.
+- Calls on a node share its `/tmp`, so a file it writes there needs a name of its own.
+
+Nothing is billed for invocations, and the run goes as fast as the cluster and the stores the
+handler uses allow. [`examples/batch_handler.py`](../examples/batch_handler.py) is a handler
+written this way.
 
 `results.parquet` has a row for each file done: `rel`, `size`, `mtime`, `version`, `output` (the
 output's name) and `result`. The summary counts those as `mapped`, files whose output is newer

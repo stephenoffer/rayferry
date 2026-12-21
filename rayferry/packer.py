@@ -272,10 +272,11 @@ UNPACKED = 256 << 10  # the size an archive's files are guessed at, to count the
 def map_cost(size: int, tkey: str, route: Route, model: Model, n: int = 1) -> OpCost:
     """A file given to a map's function: read whole, the function run on it in the thread, and
     what it returns written. A group's n files are read READERS at a time, and an archive's
-    files written so. A Lambda function is one request, and moves nothing here."""
+    files written so. A Lambda function, or its handler here, is one request, and moves nothing
+    itself: what a handler reads and writes, it times."""
     job = route.map
     assert job is not None
-    if job.remote:
+    if job.invoked:
         t, c = model.predict(job.endpoint, "w", tkey, size)
         return t, c, 0, 0, ((f"{job.endpoint}|w", 1),)
     out, held = model.map_ratios(job.endpoint, min(queue_of(size), len(LIMITS) - 1))

@@ -624,6 +624,6 @@ def test_map_of_a_function_keeps_what_it_returns(tmp_path: Path) -> None:
     rows = pq.read_table(os.path.join(s["state_dir"], "results.parquet")).to_pylist()
     assert sorted((r["rel"], r["result"]) for r in rows) == [
         (f"f{i:02d}", f"{i} bytes") for i in range(50)]
-    with pytest.raises(TransferError, match="cannot load --fn"):
+    with pytest.raises(TransferError, match=r"cannot load tests\.e2e\.no_such_module:f"):
         rayferry.map(str(src), fn="tests.e2e.no_such_module:f")
 
