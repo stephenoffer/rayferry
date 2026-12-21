@@ -287,6 +287,11 @@ more times. By then nothing was left to copy, so these times are for comparing t
 s5cmd left one file out in all four of its runs. Rayferry sent no copies in these runs: its 18
 seconds went to starting up and comparing the two listings.
 
+Rayferry starts and lists faster now. On 21 December, on one m6id.8xlarge with its driver on that
+machine, the same sync took it 8 seconds (7-8) in three runs: about 4 to start, and 3 to 4 to list
+and compare. Taking turns with those runs, the commit before `e0fdfad`, which reads the times in a
+listing faster, took 9 (8-9).
+
 ## Other bulk jobs
 
 Rayferry's other commands raced another way of doing the same job, inside S3 in us-west-2: rclone
