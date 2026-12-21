@@ -469,7 +469,7 @@ Among the other jobs, s5cmd on every machine put files on their disks faster tha
 throttled Rayferry's deletes of the version each had when listed. On large files rclone hashed and
 checked a few percent faster; both were held by the network. And at the commits these races ran,
 Rayferry listed a tree of folders on S3 slowly: 100,000 keys in 100 folders took it 10 to 12
-seconds, a large part of every job on 100,000 small files above.
+seconds, though work starts on the first files while the rest are listed.
 
 Rayferry is for copies inside a store, on one machine or many, for files over 5 GB, and for sets
 that mix a million small files with huge ones, without working out settings for each. Of the other
