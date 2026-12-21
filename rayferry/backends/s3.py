@@ -182,7 +182,7 @@ OPTIONS = frozenset({
 
 class S3:
     def __init__(self, spec: Spec) -> None:
-        check_options(spec, OPTIONS)
+        check_options(spec, OPTIONS, headers=True)
         _, netloc, self.prefix = split_uri(spec.uri)
         user, _, self.bucket = netloc.rpartition("@")  # s3://anonymous@bucket, as in pyarrow
         if self.bucket.startswith("arn:"):

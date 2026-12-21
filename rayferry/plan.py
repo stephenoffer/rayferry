@@ -14,7 +14,7 @@ from typing import Any, cast
 
 import pyarrow as pa
 
-from rayferry.backends.base import CHANGED, MISREAD, UNVERSIONED, Backend, GiB
+from rayferry.backends.base import CHANGED, MISREAD, UNVERSIONED, Backend, GiB, put_on_write
 from rayferry.crc import crc32c_combine
 from rayferry.ledger import Ledger, Rows
 from rayferry.maps import parts
@@ -690,6 +690,11 @@ def make_route(src: Backend, dst: Backend, move: bool, server_side: str) -> Rout
             d_root = os.path.dirname(d_root)
         rename = os.stat(s_root).st_dev == os.stat(d_root).st_dev
     copy = server_side != "never" and not rename and dst.can_copy_from(src)
+    if copy and put_on_write(dst.spec):  # a copy in the store keeps the source's headers
+        if server_side == "always":
+            raise ValueError("headers or metadata set with --dst-opt are written only by a copy "
+                             "that streams: use --server-side auto or never")
+        copy = False
     if copy and server_side == "auto":
         copy = not getattr(dst, "streams_faster_from", lambda _: False)(src)
     return Route(src.endpoint, dst.endpoint, src.network, dst.network, copy,

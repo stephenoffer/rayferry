@@ -218,6 +218,32 @@ def test_a_file_from_a_disk_is_stored_as_the_type_its_name_says(store: Backend,
     assert kind("unpacked/index.html") == html
 
 
+@every("multipart")  # a copy's preflight tries a multipart upload
+def test_headers_set_with_dst_opt_are_on_every_object(store: Backend, tmp_path: Path) -> None:
+    """aws --cache-control and --metadata, gcloud and azcopy have them: headers for every object
+    written, as a site's deploy sets. A copy inside the store keeps the source's own, so it
+    streams instead, or is refused if told always to copy inside."""
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "index.html").write_text("<p>hello</p>")
+    plain = dict(store.spec.options)
+    there = {**plain, "cache_control": "max-age=60", "meta.owner": "team"}
+    if store.caps.dirs:  # a filesystem keeps no headers, and says so
+        with pytest.raises(ValueError, match="has no option"):
+            transfer(str(site), store.spec.uri, dst_options=there, state_dir=str(tmp_path / "s0"))
+        return
+    transfer(str(site), f"{store.spec.uri}/a", dst_options=there, state_dir=str(tmp_path / "s1"))
+    got = store.read("a/index.html", 0, None, None)[1]
+    assert (got.get("cache_control"), got.get("meta:owner"), got.get("content_type")) == (
+        "max-age=60", "team", "text/html")
+    transfer(f"{store.spec.uri}/a", f"{store.spec.uri}/b", src_options=plain,
+             dst_options={**there, "cache_control": "no-cache"}, state_dir=str(tmp_path / "s2"))
+    assert store.read("b/index.html", 0, None, None)[1].get("cache_control") == "no-cache"
+    with pytest.raises(ValueError, match="server-side auto or never"):
+        transfer(f"{store.spec.uri}/a", f"{store.spec.uri}/c", src_options=plain,
+                 dst_options=there, server_side="always", state_dir=str(tmp_path / "s3"))
+
+
 @every()
 def test_empty_file(store: Backend) -> None:
     meta = put(store, "empty", b"")
