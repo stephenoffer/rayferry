@@ -238,6 +238,10 @@ def test_bash_completion_completes_commands_options_and_their_choices(
     assert complete("copy", "--overw") == ["--overwrite"]
     assert complete("copy", "--overwrite", "") == ["never", "if-different", "always"]
     assert complete("sync", "--max-del") == ["--max-delete"]
+    # --overwrite=<TAB>: bash splits the word at "="
+    assert complete("copy", "--overwrite", "=") == ["never", "if-different", "always"]
+    assert complete("copy", "--overwrite", "=", "if") == ["if-different"]
+    assert complete("completion", "") == ["bash", "zsh", "fish"]
 
 
 def test_zsh_and_fish_completion(capfd: pytest.CaptureFixture[str]) -> None:
@@ -248,3 +252,5 @@ def test_zsh_and_fish_completion(capfd: pytest.CaptureFixture[str]) -> None:
     assert ("complete -c rayferry -n '__fish_seen_subcommand_from copy' -l overwrite -xa "
             "'never if-different always'") in fish
     assert "complete -c rayferry -n __fish_use_subcommand -a 'scan copy move sync" in fish
+    assert ("complete -c rayferry -n '__fish_seen_subcommand_from completion' -xa "
+            "'bash zsh fish'") in fish
