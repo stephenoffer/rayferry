@@ -217,3 +217,17 @@ def test_vv_shows_the_workers_output_and_log_file_keeps_the_log(
             h.close()
     assert os.environ["RAYFERRY_WORKER_LOGS"] == "1"
     assert "WARNING a node is slow" in log.read_text()
+
+
+def test_overwrite_if_size_differs_reaches_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    got: dict[str, Any] = {}
+
+    def fake(src: str, dst: str, **kw: Any) -> dict[str, Any]:
+        got.update(kw)
+        return {"files": 0, "bytes": 0, "seconds": 1.0, "bytes_per_s": 0.0, "failed": 0,
+                "files_planned": 0, "bytes_planned": 0, "state_dir": "/tmp/st",
+                "status": "complete"}
+
+    monkeypatch.setattr(cli, "transfer", fake)
+    assert cli.main(["copy", "/a", "/b", "-q", "--overwrite", "if-size-differs"]) == 0
+    assert got["overwrite"] == "if-size-differs"

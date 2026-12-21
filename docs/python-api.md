@@ -51,7 +51,7 @@ All are keyword-only. Those with a command-line twin behave [the same way](cli.m
 | `move` | `False` | Delete each source file once its copy is safe. |
 | `mirror` | `False` | What `sync` does. Can't be combined with `move`. |
 | `max_delete` | `None` | With `mirror`, delete nothing if more files than this would go. |
-| `overwrite` | `"if-different"` | Or `"never"`, `"always"`. |
+| `overwrite` | `"if-different"` | Or `"if-size-differs"`, `"never"`, `"always"`, as `--overwrite`. |
 | `verify` | `"size"` | Or `"checksum"`. |
 | `server_side` | `"auto"` | Or `"never"` or `"always"`, as `--server-side`. |
 | `include`, `exclude` | `()` | Lists of globs, or a single one. |

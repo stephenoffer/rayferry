@@ -110,6 +110,26 @@ def test_overwrite_never_keeps_existing(source: Path, tmp_path: Path) -> None:
     assert (dst / "empty").exists()
 
 
+def test_if_size_differs_leaves_a_file_of_the_same_size(tmp_path: Path) -> None:
+    """A file rewritten in place at its size, and newer: if-size-differs leaves it, as aws and
+    rclone --size-only do, and the default copies it."""
+    src, dst = tmp_path / "ssrc", tmp_path / "sdst"
+    src.mkdir()
+    (src / "same").write_text("old!")
+    (src / "grown").write_text("old")
+    transfer(str(src), str(dst))
+    (src / "same").write_text("new!")
+    (src / "grown").write_text("newer")
+    later = time.time() + 60
+    for name in ("same", "grown"):
+        os.utime(src / name, (later, later))
+    s = transfer(str(src), str(dst), overwrite="if-size-differs")
+    assert (s["files"], (dst / "same").read_text(), (dst / "grown").read_text()) == (
+        1, "old!", "newer")
+    transfer(str(src), str(dst))
+    assert (dst / "same").read_text() == "new!"
+
+
 def test_move_deletes_only_what_was_copied(tmp_path: Path) -> None:
     src, dst = tmp_path / "msrc", tmp_path / "mdst"
     src.mkdir()

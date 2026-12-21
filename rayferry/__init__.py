@@ -996,8 +996,9 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     return summary
 
 
-MODES = {"overwrite": ("if-different", "never", "always"), "verify": ("size", "checksum"),
-         "server_side": ("auto", "never", "always"), "symlinks": ("follow", "skip")}
+MODES = {"overwrite": ("if-different", "if-size-differs", "never", "always"),
+         "verify": ("size", "checksum"), "server_side": ("auto", "never", "always"),
+         "symlinks": ("follow", "skip")}
 
 
 def _check(move: bool, mirror: bool, modes: dict[str, str],

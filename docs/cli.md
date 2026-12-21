@@ -159,7 +159,7 @@ These work with `copy`, `move` and `sync`.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--overwrite if-different\|never\|always` | `if-different` | See below. |
+| `--overwrite if-different\|if-size-differs\|never\|always` | `if-different` | See below. |
 | `--verify size\|checksum` | `size` | `checksum` computes a CRC32C of every byte Rayferry reads. [What each store does with it](stores.md#checksums). |
 | `--server-side auto\|never\|always` | `auto` | `auto` copies inside the store when both ends allow it, except between two S3 regions, where streaming was faster. `always` copies inside the store whenever it can. `never` sends every byte through the cluster. |
 | `--dry-run` | | List both sides and report counts and the first ten problems. Nothing is written, except that `sync` [lists what it would delete](#what-sync-deletes). |
@@ -176,6 +176,11 @@ These work with `copy`, `move` and `sync`.
 `if-different` copies a file when the destination doesn't have it, when the sizes differ, or when
 both stores list a checksum and those differ. With no checksums to compare, it copies when the
 source was modified after the destination was written.
+
+`if-size-differs` copies a file only when the destination doesn't have it or the sizes differ, as
+`--size-only` does for `aws s3 sync` and rclone. It's for destinations whose times or checksums
+can't be compared, such as copies that other tools made. A file changed in place at the same size
+isn't copied.
 
 `never` leaves every existing file alone. On S3, Google Cloud Storage, Azure and most filesystems
 the write itself is conditional, so a file that someone else creates during the run isn't replaced
