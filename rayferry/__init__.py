@@ -904,6 +904,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         told = [pool.submit(_with_region, *each) for each in (
             (source, src_opts), (target, dst_opts))]
         mode = cluster.connect()
+    started = _start_probes(only)
     if mapping and callable(map_job.fn):  # once, for every unit to fetch
         import ray
 
@@ -975,7 +976,8 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         imports = map_job.fn if mapping and isinstance(map_job.fn, str) and (
             not map_job.remote) else ""
         found = _preflight(src_spec, dst_spec, not (dry_run or purge or undoing or reads),
-                           samples, move or mirror, gone=undoing, imports=imports, only=only)
+                           samples, move or mirror, gone=undoing, imports=imports, only=only,
+                           started=started)
         if dst_posix:
             cfg = replace(cfg, case_insensitive=any(
                 pf.case_insensitive for _, _, pf in found.values()))
@@ -1104,16 +1106,26 @@ def _samples(source: Any, cfg: Any) -> tuple[Any, ...]:
     return tuple(files[i] for i in sorted(apart)) if files else ()
 
 
+def _start_probes(only: str = "") -> tuple[dict[str, Any], dict[str, Any]]:
+    """The nodes, and a probe started on each. A probe's process takes about a second to
+    start: a run starts them once Ray is there, and they start while it gets ready."""
+    from rayferry import cluster
+
+    nodes = cluster.alive_nodes(only)
+    return nodes, {i: cluster.start_probe(i) for i in nodes}
+
+
 def _preflight(src: Any, dst: Any, write: bool, samples: tuple[Any, ...] = (),
                deletes: bool = False, gone: bool = False, imports: str = "",
-               only: str = "") -> dict[str, Any]:
-    """Check every node in parallel; nodes that do not answer in time are left out."""
+               only: str = "", started: tuple[dict[str, Any], dict[str, Any]] | None = None,
+               ) -> dict[str, Any]:
+    """Check every node in parallel; nodes that do not answer in time are left out. started:
+    the nodes and their probes, from _start_probes."""
     import ray
 
     from rayferry import cluster
 
-    nodes = cluster.alive_nodes(only)
-    probes = {i: cluster.start_probe(i) for i in nodes}
+    nodes, probes = started or _start_probes(only)
     refs = {i: p.preflight.remote(src, dst, write, samples, deletes, gone, imports)
             for i, p in probes.items()}
     ready = set(ray.wait(list(refs.values()), num_returns=len(refs),
