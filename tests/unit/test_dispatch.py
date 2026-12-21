@@ -11,7 +11,7 @@ from typing import Any, cast
 import pytest
 from ray.exceptions import NodeDiedError, RayTaskError, TaskCancelledError, WorkerCrashedError
 
-from rayferry import _preflight, cluster, dispatch
+from rayferry import _preflight, _start_probes, cluster, dispatch
 from rayferry.cluster import Node
 from rayferry.control import Resource, Signal
 from rayferry.dispatch import Dispatcher, Flight
@@ -529,6 +529,15 @@ def test_one_node_that_fails_preflight_does_not_fail_the_run(
     nodes = Nodes(monkeypatch, {"good": OK, "dead": NodeDiedError("gone"), "hung": None})
     assert list(_preflight(None, None, True)) == ["good"]
     assert nodes.killed == ["dead", "hung"]
+
+
+def test_preflight_asks_the_probes_started_before_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run starts them once Ray is there, so that their processes start while it gets ready."""
+    nodes = Nodes(monkeypatch, {"a": OK, "b": OK})
+    started = _start_probes()
+    monkeypatch.setattr(cluster, "start_probe", lambda node: pytest.fail("a second probe"))
+    assert list(_preflight(None, None, True, started=started)) == ["a", "b"]
+    assert len(nodes.asked) == 2
 
 
 def test_a_node_that_joins_and_never_answers_is_given_up(monkeypatch: pytest.MonkeyPatch) -> None:
