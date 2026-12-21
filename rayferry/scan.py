@@ -628,8 +628,9 @@ def _look(dst: Backend, rels: list[str]) -> list[FileMeta]:
     return out
 
 
-@ray.remote(num_returns=2)
-def scan_task(src: Spec, dst: Spec, work: Work, cfg: ScanConfig) -> tuple[pa.Table, ScanInfo]:
+def scan(src: Spec, dst: Spec, work: Work, cfg: ScanConfig) -> tuple[pa.Table, ScanInfo]:
+    """List a piece of work and decide what to do with each file: what scan_task runs on a
+    node, and the driver itself for the first page."""
     confirm(src, dst)
     out = _Collector()
     s, d = open_backend(src), open_backend(dst)
@@ -645,3 +646,6 @@ def scan_task(src: Spec, dst: Spec, work: Work, cfg: ScanConfig) -> tuple[pa.Tab
         out.decide(files, _beside(d, page, work, cfg), cfg, tuple(page.dirs))
     confirm(src, dst)
     return out.result(d, cfg)
+
+
+scan_task = ray.remote(num_returns=2)(scan)

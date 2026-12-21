@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from concurrent.futures import Future
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -11,7 +12,7 @@ from typing import Any, cast
 import pytest
 from ray.exceptions import NodeDiedError, RayTaskError, TaskCancelledError, WorkerCrashedError
 
-from rayferry import _preflight, _start_probes, cluster, dispatch
+from rayferry import _listed, _preflight, _start_probes, cluster, dispatch, scan
 from rayferry.cluster import Node
 from rayferry.control import Resource, Signal
 from rayferry.dispatch import Dispatcher, Flight
@@ -538,6 +539,24 @@ def test_preflight_asks_the_probes_started_before_it(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(cluster, "start_probe", lambda node: pytest.fail("a second probe"))
     assert list(_preflight(None, None, True, started=started)) == ["a", "b"]
     assert len(nodes.asked) == 2
+
+
+def test_the_first_page_listed_here_is_handed_over_as_a_task_would(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Listed here, it needs no worker process. Where that failed, a node lists it, as before."""
+    put: list[Any] = []
+    sent: list[tuple[Any, ...]] = []
+    monkeypatch.setattr(dispatch.ray, "put", lambda part: put.append(part) or f"ref{len(put)}")
+    monkeypatch.setattr(scan, "scan_task", SimpleNamespace(
+        remote=lambda *args: sent.append(args) or ["table ref", "info ref"]))
+    listed: Future[Any] = Future()
+    listed.set_result(("table", "info"))
+    assert _listed(listed, "src", "dst", "work", "cfg") == ["ref1", "ref2"]
+    assert put == ["table", "info"] and not sent
+    failed: Future[Any] = Future()
+    failed.set_exception(OSError("no route to the store from here"))
+    assert _listed(failed, "src", "dst", "work", "cfg") == ["table ref", "info ref"]
+    assert sent == [("src", "dst", "work", "cfg")]
 
 
 def test_a_node_that_joins_and_never_answers_is_given_up(monkeypatch: pytest.MonkeyPatch) -> None:

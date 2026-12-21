@@ -13,7 +13,7 @@ import os
 import re
 import time
 from collections.abc import Callable, Iterable, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -844,7 +844,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     from rayferry.model import Model
     from rayferry.plan import make_route
     from rayferry.roots import local_root, may_be_one
-    from rayferry.scan import ScanConfig, scan_task, starts
+    from rayferry.scan import ScanConfig, scan, starts
     from rayferry.state import State, default_dir, hold
     from rayferry.worker import patiently
 
@@ -954,17 +954,20 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         work = starts(source, cfg)
         src_spec, dst_spec = markers.stamp(src_spec), markers.stamp(dst_spec)
         source, target = open_backend(src_spec), open_backend(dst_spec)
-        # Between object stores nothing in the listing waits on preflight: list meanwhile.
-        early: list[Any] = [scan_task.remote(src_spec, dst_spec, w, cfg) for w in work] if (
-            source.caps.seekable and not dst_posix and len(work) == 1 and not (
-                purge or undoing)) else []
-        samples = () if dry_run or purge or undoing or reads or not source.network else (
-            _samples(source, cfg))
-        imports = map_job.fn if mapping and isinstance(map_job.fn, str) and (
-            not map_job.remote) else ""
-        found = _preflight(src_spec, dst_spec, not (dry_run or purge or undoing or reads),
-                           samples, move or mirror, gone=undoing, imports=imports, only=only,
-                           started=started)
+        # Between object stores nothing in the listing waits on preflight. The first page is
+        # listed here meanwhile: a task would wait a second or more for a worker process.
+        listing = source.caps.seekable and not dst_posix and len(work) == 1 and not (
+            purge or undoing)
+        with ThreadPoolExecutor(1) as here:
+            first = here.submit(scan, src_spec, dst_spec, work[0], cfg) if listing else None
+            samples = () if dry_run or purge or undoing or reads or not source.network else (
+                _samples(source, cfg))
+            imports = map_job.fn if mapping and isinstance(map_job.fn, str) and (
+                not map_job.remote) else ""
+            found = _preflight(src_spec, dst_spec, not (dry_run or purge or undoing or reads),
+                               samples, move or mirror, gone=undoing, imports=imports,
+                               only=only, started=started)
+        early = [] if first is None else [_listed(first, src_spec, dst_spec, work[0], cfg)]
         if dst_posix:
             cfg = replace(cfg, case_insensitive=any(
                 pf.case_insensitive for _, _, pf in found.values()))
@@ -1091,6 +1094,20 @@ def _samples(source: Any, cfg: Any) -> tuple[Any, ...]:
              and wanted(f.rel, cfg) and fits(f, cfg)]
     apart = {0, len(files) // 2, len(files) - 1}  # one folder may be closed to us, not the rest
     return tuple(files[i] for i in sorted(apart)) if files else ()
+
+
+def _listed(first: Future[Any], src: Any, dst: Any, work: Any, cfg: Any) -> Any:
+    """The first page, listed here, as the references a listing task returns. Where listing it
+    here failed, as where this machine reaches the store as the nodes do not, that task."""
+    import ray
+
+    from rayferry.scan import scan_task
+
+    try:
+        return [ray.put(part) for part in first.result()]
+    except Exception as exc:  # a node lists it, and any failure there is handled as before
+        log.info("listing the first page here failed, so a node lists it: %s", exc)
+        return scan_task.remote(src, dst, work, cfg)
 
 
 def _start_probes(only: str = "") -> tuple[dict[str, Any], dict[str, Any]]:
