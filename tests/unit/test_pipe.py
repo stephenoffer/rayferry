@@ -129,7 +129,7 @@ class Store(SimpleNamespace):
     def __init__(self, pieces: Callable[[], Iterator[bytes]], head: Any = None,
                  wraps: bool = True) -> None:
         super().__init__(endpoint="s3://s", network=True, landed=[], started=threading.Event(),
-                         caps=SimpleNamespace(pipe_from=True, pipe_to=True), head=head)
+                         caps=SimpleNamespace(pipe_from=True, pipe_to=True, dirs=False), head=head)
         self.pieces, self.wraps = pieces, wraps
 
     def read_chunks(self, *_: Any) -> tuple[Iterator[bytes], dict[str, str]]:
