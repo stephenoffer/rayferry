@@ -279,6 +279,9 @@ def eta(p: dict[str, Any], files_per_s: float) -> str:
 def main(argv: list[str] | None = None) -> int:
     """Run the command. Only its JSON reaches stdout: for the run, file descriptor 1 points at
     stderr, so whatever else writes there (a native library, Ray) cannot break `| jq`."""
+    from rayferry.meta import mark
+
+    mark("cli")
     sys.stdout.flush()
     saved = os.dup(1)
     os.dup2(2, 1)

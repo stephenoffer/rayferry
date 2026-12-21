@@ -21,7 +21,7 @@ __version__ = "0.1.0"
 __all__ = ["TransferError", "TryAgain", "check", "compact", "convert", "delete", "hashes", "map",
            "pack", "restore", "rewrite", "stage", "transfer", "undelete", "unpack"]
 
-from rayferry.meta import TryAgain
+from rayferry.meta import TryAgain, mark
 
 log = logging.getLogger("rayferry")
 
@@ -849,6 +849,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     from rayferry.worker import patiently
 
     begun = time.monotonic()
+    mark("run")
     purge, check, hashing, restoring, undoing = (
         command == c for c in ("delete", "check", "hash", "restore", "undelete"))
     mapping = command in ("map", "convert", "pack", "compact", "unpack")
@@ -875,6 +876,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         raise TransferError(f"source not found: {redact(src)}")
     roots = _roots(src, dst, kind, folder or (
         kind == "file" and target.caps.dirs and target.stat_root() == "dir"))
+    mark("stat")
     if mirror and roots.single:
         raise ValueError("mirror needs a source directory, not a single file")
     if (one_sided or mapping) and roots.single:
@@ -893,9 +895,11 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         told = [pool.submit(_with_region, *each) for each in (
             (source, src_opts), (target, dst_opts))]
         mode = cluster.connect()
+    mark("connected")
     started = _start_probes(only)
     for node_id in started[0]:  # a worker process each, for the node's first unit
         cluster.warm(node_id)
+    mark("probes")
     if mapping and callable(map_job.fn):  # once, for every unit to fetch
         import ray
 
@@ -904,6 +908,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         map_job = replace(map_job, run=os.urandom(8).hex())
     given = dst_opts  # what shapes an upload: a region found here does not, so none is redone
     src_opts, dst_opts = (found.result() for found in told)
+    mark("regions")
     src_spec, dst_spec = Spec(roots.src, src_opts), Spec(roots.dst, dst_opts)
     source, target = open_backend(src_spec), open_backend(dst_spec)
     where = Spec(_normalize(state_dir) if state_dir else default_dir(src_spec, dst_spec) + (
@@ -931,6 +936,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
             with open(profile) as f:
                 model.load_json(json.load(f))
         route = make_route(source, target, move, server_side)
+        mark("route")
         if reads and not mapping:
             route = replace(route, job=command, algos=algos, restore=restore_as)
         if mapping:
@@ -954,6 +960,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
             max_object=target.caps.max_object,
             **filters)
         work = starts(source, cfg)
+        mark("starts")
         src_spec, dst_spec = markers.stamp(src_spec), markers.stamp(dst_spec)
         source, target = open_backend(src_spec), open_backend(dst_spec)
         # Between object stores nothing in the listing waits on preflight: list meanwhile.
@@ -962,11 +969,13 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
                 purge or undoing)) else []
         samples = () if dry_run or purge or undoing or reads or not source.network else (
             _samples(source, cfg))
+        mark("samples")
         imports = map_job.fn if mapping and isinstance(map_job.fn, str) and (
             not map_job.remote) else ""
         found = _preflight(src_spec, dst_spec, not (dry_run or purge or undoing or reads),
                            samples, move or mirror, gone=undoing, imports=imports, only=only,
                            started=started)
+        mark("preflight")
         if dst_posix:
             cfg = replace(cfg, case_insensitive=any(
                 pf.case_insensitive for _, _, pf in found.values()))
@@ -977,6 +986,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
                           max_gbps * 1.25e8 if max_gbps else None, progress, max_cpus,
                           max_connections, samples, manifest)
         disp.phases["start"] = disp.started - begun
+        mark("dispatcher")
         disp.gone, disp.imports, disp.only = undoing, imports, only  # for nodes that join later
         if early:
             disp.listing.adopt(zip(work, early, strict=True))

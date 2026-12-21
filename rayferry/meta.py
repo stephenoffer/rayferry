@@ -300,3 +300,16 @@ class UnitResult:
     transient: int = 0  # requests that failed but not for good, throttles aside
     paced: float = 0.0  # seconds of the duration spent waiting for that rate
     peak: int = 0  # the most memory its process held, in bytes
+
+
+def mark(what: str) -> None:
+    """Experiment only: seconds since this process started, at a step of a run's start."""
+    import os
+    import sys
+    import time
+
+    if os.environ.get("RAYFERRY_MARKS"):
+        import psutil
+
+        print(f"rayferry-mark {time.time() - psutil.Process().create_time():.3f} {what}",
+              file=sys.stderr, flush=True)

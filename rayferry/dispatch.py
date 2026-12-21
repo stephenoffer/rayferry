@@ -33,7 +33,7 @@ from rayferry.backends.base import POOL, Backend, hush
 from rayferry.control import SHORT, Resource, Signal, step
 from rayferry.ledger import Ledger
 from rayferry.listing import Listing
-from rayferry.meta import WRITES, FileMeta, OpKind, Outcome, StatKey, Unit, UnitResult
+from rayferry.meta import WRITES, FileMeta, OpKind, Outcome, StatKey, Unit, UnitResult, mark
 from rayferry.model import Model
 from rayferry.packer import (
     COPY_THREADS,
@@ -378,6 +378,9 @@ class Dispatcher:
         ).remote(unit)
         flight.refs[ref] = node
         self.flights[ref] = flight
+        if not getattr(self, "_marked", False):
+            self._marked = True
+            mark("first unit launched")
         self._hold(flight, node, 1)
 
     def _hold(self, flight: Flight, node: cluster.Node, sign: int) -> None:
@@ -822,6 +825,9 @@ class Dispatcher:
                 if ref in self.listing.running:
                     self.stopping = self.listing.done(ref) or self.stopping
                 elif ref in self.flights:
+                    if not getattr(self, "_marked_done", False):
+                        self._marked_done = True
+                        mark("first unit done")
                     self._on_unit(ref)
         self.cancel()
         self.phases["copy"] = time.monotonic() - self.started
