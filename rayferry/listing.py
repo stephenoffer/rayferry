@@ -28,6 +28,7 @@ SPREAD = 8
 SLICE = 2_500  # files loaded from each of those at once: the run waits while they are unpacked
 READY = 500_000  # files found and not yet loaded at which listings pause, until half are gone
 RELIST = 3  # times a range is listed again after its node was lost
+WIDE = 16  # listings a node runs at once while no file waits to be copied
 
 
 class Listing:
@@ -57,17 +58,19 @@ class Listing:
     def busy(self) -> bool:
         return self.open or bool(self.shards)
 
-    def step(self, nodes: list[cluster.Node], cpus: float = math.inf) -> None:
+    def step(self, nodes: list[cluster.Node], cpus: float = math.inf, wide: bool = False) -> None:
         """Start listings, round robin over `nodes` and with one of `cpus` each, and load a
-        shard if the queues run low.
+        shard if the queues run low. wide: nothing waits to be copied, so the run waits on the
+        listing alone, and each node runs WIDE listings rather than two (four in all at least).
 
         Only nodes that passed preflight list: elsewhere a POSIX root may be another directory.
         """
         self.full = sum(t.num_rows for t, _ in self.shards) > (READY // 2 if self.full else READY)
         if self.sent is None:  # a list of files to copy can be long: Ray keeps one for all tasks
             self.sent = self.cfg if self.cfg.files is None else ray.put(self.cfg)
+        most = max(4, (WIDE if wide else 2) * len(nodes))
         while self.todo and nodes and not self.full and cpus >= 1 - 1e-9 and (
-                len(self.running) < max(4, 2 * len(nodes))):
+                len(self.running) < most):
             work = self.todo.pop()
             cpus -= 1
             self.turn += 1

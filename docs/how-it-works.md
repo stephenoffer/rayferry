@@ -21,16 +21,26 @@ first files are copied.
 
 S3 and Google Cloud Storage are split by key range, so a flat folder with a million files lists in
 parallel. With `--include 'logs/2025-*'` only the keys that begin with `logs/2025-` are listed. A
-tree of folders lists more slowly: on S3, 100,000 keys in 100 folders took 10 to 12 seconds. What
-holds it back is how few listings run at once, two for each node and at least four. On one
-machine, `rayferry scan` of those keys took 10.9 seconds; with eight listings at once it took 9.1,
-and ranges split at folder names saved only 0.3. A copy of those files was no faster with eight
-listings, though: 30.9 seconds against 30.4, the median of three each. Copying starts as soon as
-the first files are listed, and 100,000 copies in 28 seconds is about 3,500 a second, S3's limit
-for writes to one prefix. So listings stay at two a node. When only the source is split this way,
-its files are looked up at the destination by name, so a huge folder there isn't listed to find a
-few of them. Other stores are walked directory by directory, and skip the folders an `--include`
-pattern can't reach.
+range that begins at a folder is first cut at that folder's subfolders, with one request and at most
+64 cuts, before any of its keys are listed. A range that still has keys left after a task is cut
+where the keys of its first page suggest, and also at the folders past its last key, which takes one
+request for each folder above that key. When only the source is split this way, its files are looked
+up at the destination by name, so a huge folder there isn't listed to find a few of them. Other
+stores are walked directory by directory, and skip the folders an `--include` pattern can't reach.
+
+Up to two listings run at once for each node, or four on a cluster of one or two nodes. While no
+file waits to be copied, so that the run waits on listing alone, up to 16 run for each node.
+
+Before the cuts at folders and the wider listing, a tree of folders listed slowly. On S3, 100,000
+keys in 100 folders took 10 to 12 seconds in the races of the other jobs. On one machine, `rayferry
+scan` of those keys took 10.9 seconds; with eight listings a node it took 9.1, and with ranges cut
+only at the folders past each page, 10.6. A copy of those files was no faster with eight listings a
+node: 30.9 seconds against 30.4, the median of three each. Copying starts as soon as the first files
+are listed, and 100,000 copies in 28 seconds is about 3,500 a second, S3's limit for writes to one
+prefix. So while files wait to be copied, listings stay at two a node. A copy of the benchmarks'
+50 GB sample, 47,342 files already all at the destination, took 14.1 to 14.8 seconds from S3 to S3
+at commit `5a9645d` and 7.7 to 7.8 at `7f7f924`, which added both. To a local disk it took 11.5 to
+12.0 seconds, then 8.1 to 8.3.
 
 A directory with more than 100,000 entries on a filesystem is split by name between several tasks. In
 Azure and S3 Express such a folder is listed in parts, one after another. One task still lists the

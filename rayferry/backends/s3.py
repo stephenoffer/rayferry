@@ -330,6 +330,13 @@ class S3:
                 break
         return files, dirs, [(token,)] if token else []
 
+    def folders_after(self, rel_dir: str, after: str) -> list[str]:
+        root = self._base()
+        page = self.client.list_objects_v2(Bucket=self.bucket, Prefix=self._base(rel_dir),
+                                           Delimiter="/", StartAfter=root + after, MaxKeys=1000,
+                                           **self.list_kw)
+        return [p["Prefix"][len(root):] for p in page.get("CommonPrefixes", [])]
+
     def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
         root = self._base()
         kw: dict[str, Any] = {"Bucket": self.bucket, "Prefix": root, **self.list_kw}
