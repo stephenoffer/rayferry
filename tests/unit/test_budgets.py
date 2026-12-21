@@ -304,8 +304,9 @@ def test_a_twin_needs_room_too(sim: Sim) -> None:
 @pytest.mark.parametrize("copy", [True, False])
 def test_the_end_begins_once_everything_is_sent(sim: Sim, copy: bool) -> None:
     """Six units of 128 copies each waited 20 s for one hung request, with eight nodes idle:
-    they held 6.6% of the files, and only the last 5% could be sent again. Through the nodes
-    it stays 5%: until then the network is busy with the first try."""
+    they held 6.6% of the files, and only the last 5% could be sent again. Through the nodes a
+    unit merely late waits for the last 5%, as the network is busy with first tries; one that
+    has stalled sends nothing, and on eight machines such units held up the end 5 to 20 s."""
     d, sent = sim(nodes=2, copy=copy)
     d.plan.add(small(10, MiB))
     d._share()
@@ -316,8 +317,11 @@ def test_the_end_begins_once_everything_is_sent(sim: Sim, copy: bool) -> None:
     d._speculate(1e6)
     assert len(sent) == first
     d.plan.queues.take(next(q for q, n in enumerate(d.plan.queues.count) if n), 1)
-    d._speculate(1e6)
+    late = min(f.sent + 2 * f.unit.predicted for f in sent) + 5  # but not STALLED s late
+    d._speculate(late)
     assert (len(sent) > first) is copy
+    d._speculate(1e6)
+    assert len(sent) > first
 
 
 @pytest.mark.parametrize("copy", [True, False])
