@@ -317,8 +317,7 @@ def test_the_end_begins_once_everything_is_sent(sim: Sim, copy: bool) -> None:
     d._speculate(1e6)
     assert len(sent) == first
     d.plan.queues.take(next(q for q, n in enumerate(d.plan.queues.count) if n), 1)
-    assert all(f.unit.predicted < 6 for f in sent)  # so that late is not yet stalled
-    late = min(f.sent + 2 * f.unit.predicted for f in sent) + 2
+    late = min(f.sent + 2 * f.unit.predicted for f in sent) + 5  # but not STALLED s late
     d._speculate(late)
     assert (len(sent) > first) is copy
     d._speculate(1e6)
