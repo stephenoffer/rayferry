@@ -48,7 +48,17 @@ from rayferry.meta import (
 )
 from rayferry.meta import type_key as type_of
 from rayferry.model import PRIORS, Model, endpoint_kind
-from rayferry.packer import READERS, STREAM_CHUNK, Route, hash_key, pipes
+from rayferry.packer import (
+    CONNECTION,
+    OVERHEAD,
+    READERS,
+    STREAM_CHUNK,
+    Route,
+    hash_key,
+    op_size,
+    pipes,
+)
+from rayferry.pipe import HELD
 from rayferry.probe import Counters, Preflight
 from rayferry.scan import ScanConfig
 from rayferry.state import State
@@ -342,7 +352,7 @@ class World:
         r.result = UnitResult(
             r.unit.uid, end - r.begins, sorted(r.results, key=lambda x: x.index), r.stats,
             r.read, r.written, r.requests, {k: end - t for k, t in r.throttled.items()},
-            peak=r.unit.memory // 2)
+            peak=self.peak(r.unit))
         self.units.remove(r)
 
     def cpu_of(self, req: Req) -> float:
@@ -399,6 +409,23 @@ class World:
                         other.factor *= share / v
                     break
                 left -= u
+
+    def peak(self, unit: Unit) -> int:
+        """The most a unit's process held: what each thread holds of the op it runs, at the
+        most, past what the process takes before any data. A map's function holds the file
+        and what it returns; a whole file read before its write, it and a copy of part of it;
+        a piped one or a chunk, its buffers."""
+        def held(op: Op) -> float:
+            size = op_size(op)
+            if op.kind is OpKind.MAP:
+                return size * (1 + self.work.fn_out)
+            if op.kind in (OpKind.FILE, OpKind.PART):
+                return 2 * min(size, HELD) if pipes(op, size, self.piped) else 1.5 * size
+            if op.kind in (OpKind.CHECK, OpKind.HASH, OpKind.STREAM):
+                return 2 * min(size, STREAM_CHUNK)
+            return CONNECTION
+        most = max((held(op) for op in unit.ops), default=0.0)
+        return int(OVERHEAD + min(max(1, unit.threads), len(unit.ops)) * most)
 
     def cap(self, dim: tuple[str, ...]) -> float:
         kind, who = dim[0], dim[1]
@@ -838,7 +865,7 @@ def show(sc: Scenario, out: Record, every: int = 2) -> None:
     eps = [k for k in out.trace[-1] if "|" in k and "." not in k.rsplit("|", 1)[1]]
     for row in out.trace[::every]:
         parts = [f"t {row['t']:5.1f} done {row['done'] / 1e9:6.1f}"]
-        for dim in ("rx", "tx", "disk_w", "cpu"):  # carried/admitted/estimate, GB/s or cores
+        for dim in ("rx", "tx", "disk_r", "disk_w", "cpu"):  # carried/admitted/estimate
             unit = 1.0 if dim == "cpu" else 1e9
             used, adm, cap = (sum(row[f"{n}.{dim}{x}"] for n in nodes) / unit
                               for x in (".used", ".admitted", ""))

@@ -21,6 +21,8 @@ COOLDOWN = 5  # ticks between decreases: about one unit's run, so the last cut c
 # with much less room an estimate could not grow at all. In the simulated runs of tests/sim.py,
 # 1.5, 2, 3 or no limit changed run times by under 10%.
 ROOM = 1.5
+# Ticks of what was admitted kept, to set against a measure that comes later.
+LAG = 30
 
 log = logging.getLogger("rayferry")
 
@@ -85,11 +87,14 @@ class Resource:
     slow_start: bool = True
     cooldown: int = 0  # ticks until the next decrease may happen
     peaks: deque[float] = field(default_factory=lambda: deque(maxlen=10))
+    smoothed: float = 0.0  # what was admitted, averaged as a store's served requests are
+    admits: deque[float] = field(default_factory=lambda: deque(maxlen=LAG))
     binding: bool = False  # in the last step: 85% used, by what was admitted or counted
 
     def tick(self, admitted: float, sig: Signal, hard: float | None = None,
              remote: bool = False, measured: float | None = None, units: int = 2,
-             blocked: bool = False) -> str:
+             blocked: bool = False, running: float | None = None, lag: int = 0,
+             smooth: bool = False) -> str:
         """One control step from this second's admitted demand and its congestion signal.
 
         `admitted` is what the dispatcher let run against this estimate; `measured`, where a
@@ -116,6 +121,15 @@ class Resource:
         unit's run after the load that drew them, and those were answered by the last cut. No
         decrease goes below the 10 s peak where a counter gives one: the hardware did carry that
         much, and an estimate cut below it sends less than the hardware takes, for no gain.
+        What the hardware must keep up with is the least admitted in this tick and the `lag`
+        before it, of what has started (`running`): units take a while to start and get going.
+        A node's new worker process took a second, and an estimate whose first units ran a
+        second each never saw its card carry 85% of them, and grew every fourth second; held to
+        what had started, every other second. Against a `smooth` measure, a store's served
+        requests, a ~5 s mean of what units reported as they ended, it is what was admitted
+        averaged the same way, `lag` ticks before: held to what was admitted that second, a
+        store's estimate took 70 s to grow tenfold, and held to the least admitted in the last
+        8, it grew while what the store served fell to half of what was admitted.
         Returns why the estimate went down, or "".
         """
         counted, measured = measured is not None, admitted if measured is None else measured
@@ -127,7 +141,17 @@ class Resource:
         binding = not unknown and (blocked or admitted >= BINDING * old)
         self.binding = binding or (counted and not unknown and measured >= BINDING * old)
         recent = list(self.peaks)[-5:]
-        delivering = max(measured, sum(recent) / len(recent)) >= BINDING * min(old, admitted)
+        if smooth:
+            self.smoothed += SHORT * (admitted - self.smoothed)
+            self.admits.append(self.smoothed)
+            expected = self.admits[max(0, len(self.admits) - 1 - lag)]
+            delivering = measured >= BINDING * min(old, expected)
+        else:
+            self.admits.append(admitted)
+            expected = min(list(self.admits)[-1 - lag:])
+            if running is not None:
+                expected = min(expected, running)
+            delivering = max(measured, sum(recent) / len(recent)) >= BINDING * min(old, expected)
         cut = sig.congested and not self.cooldown and units > 1
         why = ""
         if hard is not None:

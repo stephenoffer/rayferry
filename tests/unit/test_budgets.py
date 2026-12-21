@@ -346,7 +346,7 @@ def test_a_twin_waits_while_the_store_is_at_its_limit(sim: Sim) -> None:
     d.ep_used[key] = 2 * need  # as much again by units that are on time
     d._speculate(1e6)
     assert sent == [late]
-    d.ep_used[key] = need  # only its own, and it hangs: it asks for next to nothing
+    d.ep_used[key] = need * late.duty  # only its own, over its stay; it hangs: it asks nothing
     d._speculate(1e6)
     assert sent == [late, late]
 

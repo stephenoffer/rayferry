@@ -143,6 +143,7 @@ class Node:
     errors: float = 0.0
     peak_unit: float = 0.0
     blocked: set[str] = field(default_factory=set)  # estimates that held a unit back this tick
+    startup: float = 1.0  # seconds from sending a unit to its start: a new process, or not
     oom: bool = False
     alive: bool = True
 

@@ -9,6 +9,8 @@ cores, each store's bandwidth, and each class of a store's requests a second.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import math
 import multiprocessing
@@ -246,8 +248,30 @@ def measure(case: Case) -> dict[str, object]:
             "simulated_in": time.perf_counter() - began}
 
 
+def shown(case: Case) -> str:
+    """The run of a case, second by second, as sim.show prints it."""
+    _, args, kw = case
+    sc = scenario(*args, **kw)  # type: ignore[arg-type]
+    least, what = bound(sc)
+    with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()) as out:
+        try:
+            record = sim.run(sc, tmp)
+            print(f"least {least:.1f} s by {what}: utilization {least / record.seconds:.0%}")
+            sim.show(sc, record)
+        except sim.Overtime as exc:
+            print(f"{sc.name}: {exc}")
+    return out.getvalue()
+
+
 def main(argv: list[str]) -> None:
     jobs = multiprocessing.cpu_count()
+    if "--show" in argv:
+        argv.remove("--show")
+        cases = [c for c in matrix() if any(a == c[0] for a in argv)]
+        with multiprocessing.get_context("fork").Pool(len(cases) or 1) as pool:
+            for text in pool.imap(shown, cases):
+                print(text, flush=True)
+        return
     if "--jobs" in argv:
         at = argv.index("--jobs")
         jobs, argv = int(argv[at + 1]), argv[:at] + argv[at + 2:]

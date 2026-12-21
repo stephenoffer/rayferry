@@ -95,11 +95,16 @@ def test_redo_returns_the_same_range() -> None:
 
 
 @given(st.floats(0, 64), st.sampled_from([1.0, 2.0, 8.0, 32.0, 96.0]))
-def test_ladder_rounds_up_to_a_few_values(x: float, cpu: float) -> None:
+def test_ladder_rounds_to_the_nearest_of_a_few_values(x: float, cpu: float) -> None:
+    """To the nearest, not up: units that kept a core busy each were given 1.41 CPUs for the
+    1.11 they asked, and 22 of them held every CPU of a 32-CPU node."""
     level = ladder(x, cpu)
     assert level <= cpu
-    assert level >= min(x, cpu) - 1e-9
-    assert level in LADDER or level == cpu
+    assert level in LADDER or level == cpu or (level > LADDER[-1] and level == int(level))
+    if LADDER[0] <= x <= min(cpu, LADDER[-1]):
+        assert abs(math.log(level / x)) <= math.log(2) / 8 + 1e-9
+    if x > LADDER[-1]:
+        assert level >= min(x, cpu) - 1e-9
 
 
 @given(st.integers(0, 1 << 40))

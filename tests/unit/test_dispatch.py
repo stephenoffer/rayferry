@@ -385,7 +385,7 @@ def learner() -> tuple[Any, Node]:
     d.ep_moved, d.ep_rates = {}, {}
     d.route = SimpleNamespace(dst_ep="s3://dst")
     d.nodes, d.max_cpus, d.max_connections, d.capped = {}, None, None, ""
-    d.listing = SimpleNamespace(running={})
+    d.listing, d.flights, d.wall = SimpleNamespace(running={}), {}, 2.0
     return d, Node(id="n", cpu=8, ray_mem=1e9, probe=None, res={}, limit=8)
 
 

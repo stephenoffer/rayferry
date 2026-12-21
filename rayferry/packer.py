@@ -25,7 +25,7 @@ LIMITS = (64 * KiB, MiB, 16 * MiB, 256 * MiB)  # queues 0-3 hold whole files bel
 RANGE, META = 4, 5
 QUEUE_NAMES = ("<64KiB", "<1MiB", "<16MiB", "<256MiB", "parts", "meta")
 NODE_DIMS = ("rx", "tx", "disk_r", "disk_w", "cpu")
-LADDER = tuple(2 ** (i / 2) for i in range(-12, 9))  # 1/64 ... 16
+LADDER = tuple(2 ** (i / 4) for i in range(-24, 17))  # 1/64 ... 16, 19% apart
 MIN_PART, MAX_PART = 8 * MiB, 512 * MiB
 MAX_THREADS = 32
 COPY_THREADS = 128  # an op that moves no bytes here only waits on the store's reply
@@ -56,8 +56,13 @@ def queue_of(size: int) -> int:
 
 
 def ladder(x: float, cpu: float) -> float:
-    """Round up to a fixed set of values so Ray sees few distinct resource shapes."""
-    return min(next((level for level in LADDER if level >= x - 1e-9), cpu), cpu)
+    """The nearest, in proportion, of a fixed set of values, so Ray sees few distinct resource
+    shapes; past the last, x rounded up; never more than cpu. Not rounded up the ladder: units
+    that each keep a core busy, on a node whose estimate was 90% of its CPUs, asked for 1.11
+    CPUs each and were given 1.41, and 22 of them held every CPU of a 32-CPU node."""
+    if x > LADDER[-1]:
+        return min(float(math.ceil(x - 1e-9)), cpu)
+    return min(min(LADDER, key=lambda level: abs(math.log(level / max(x, LADDER[0])))), cpu)
 
 
 def rung(x: float) -> float:
@@ -212,10 +217,12 @@ def delete_cost(op: Op, route: Route, model: Model) -> OpCost:
 
 def threads_for(cost: OpCost, n_ops: int, mem_budget: float, proc_cap: float,
                 most: int = COPY_THREADS) -> int:
-    """Threads that keep ~0.7 of a core busy on ops of this cost, within the memory and
-    per-process ceilings, and `most`."""
+    """Threads that keep a core busy on ops of this cost, within the memory and per-process
+    ceilings, and `most`: a thread more rather than one fewer. A node runs a unit a CPU, and
+    units that kept 0.7 of a core busy each left a third of a node's CPUs idle where ops were
+    mostly CPU: a function on the files, or tiny copies on eight CPUs (tests/matrix.py)."""
     seconds, cpu, nbytes, held, _ = cost
-    k = min(0.7 * seconds / max(cpu, 1e-6), threads_in(mem_budget, held))
+    k = min(math.ceil(seconds / max(cpu, 1e-6) - 1e-9), threads_in(mem_budget, held))
     if nbytes:
         k = min(k, proc_cap * seconds / nbytes)
     return int(max(1, min(k, MAX_THREADS if nbytes else most, n_ops, most)))
@@ -348,10 +355,11 @@ def slow(cand: Candidate, times: float) -> Candidate:
 
 
 def num_cpus(cand: Candidate, cpu: float, caps: dict[str, float]) -> float:
-    """The CPUs the unit will use, as its share of the node's CPU estimate. What it moves
-    through the node's network card and disk is held to their estimates by the dispatcher
-    (short_of). Reserving its largest share of any of them instead, rounded up the ladder, held
-    every CPU of a node while its card was at 80%: S3 to a local disk, in tests/sim.py."""
+    """The CPUs the unit will use, as its share of the node's CPU estimate, on the ladder.
+    What it moves through the node's network card and disk is held to their estimates by the
+    dispatcher (short_of). Reserving its largest share of any of them instead, rounded up the
+    ladder, held every CPU of a node while its card was at 80%: S3 to a local disk, in
+    tests/sim.py."""
     cap = caps.get("cpu", math.inf)
     return ladder(cpu * cand.demand.get("cpu", 0.0) / cap if 0 < cap < math.inf else 0.0, cpu)
 
@@ -462,17 +470,29 @@ class Queues:
         return not any(self.files) and not self.meta and not self.open
 
 
+def within(k: int, one: OpCost, seconds: float, rates: dict[str, float] | None) -> int:
+    """At most k threads, and only as many as keep the requests of ops of this cost, each
+    `seconds` long, within what one unit may ask of each store's class of requests."""
+    for key, n in one[4]:
+        most = (rates or {}).get(f"{key}|ops")
+        if most is not None and n > 0:
+            k = min(k, max(1, int(most * seconds / n)))
+    return k
+
+
 def files_candidate(queues: Queues, q: int, route: Route, model: Model, target: float,
-                    mem_budget: float, proc_cap: float, most: int = COPY_THREADS) -> Candidate:
-    """A whole-file unit from queue q, costed from the queue's average file: O(1)."""
+                    mem_budget: float, proc_cap: float, most: int = COPY_THREADS,
+                    rates: dict[str, float] | None = None) -> Candidate:
+    """A whole-file unit from queue q, costed from the queue's average file: O(1). rates: the
+    requests a second one unit may ask of each store's estimate."""
     count, head = queues.count[q], queues.files[q][0]
     meta, size = head.file, queues.bytes[q] // count
     # A check's or a hash's bytes are its range: without one the sample was free, and the first
     # two units took every file of a check between them.
     sample = replace(head, file=replace(meta, size=size) if meta else None, start=0, end=size)
     one = op_cost(sample, route, model)
-    k = threads_for(one, count, mem_budget, proc_cap, most)
     seconds = one[0] * model.unit_scale(q)
+    k = within(threads_for(one, count, mem_budget, proc_cap, most), one, seconds, rates)
     # Whole waves only: a unit lasts as long as its slowest thread, so a ragged last wave
     # leaves the other threads idle. Ops slower than the target run one wave.
     waves = max(1, int(target / max(seconds, 1e-6)))
@@ -485,17 +505,22 @@ def files_candidate(queues: Queues, q: int, route: Route, model: Model, target: 
 def take_files(queues: Queues, cand: Candidate, route: Route, model: Model,
                mem_budget: float) -> Candidate:
     """Up to cand.n files from the head, but no more bytes than cand was sized for (with some
-    slack): a queue can mix sizes, and a few big files at its head must not make one long unit."""
+    slack): a queue can mix sizes, and a few big files at its head must not make one long unit.
+    Nor more waves than it was sized for, on the threads the memory of the files taken leaves
+    it: a function on three files of up to 256 MiB, sized for three threads, ran on one, one
+    file after another, 17 to 32 s where units were to take 5."""
     q = cand.queue
     budget = 1.5 * cand.n * queues.bytes[q] / max(queues.count[q], 1)
-    n, total = 0, 0
+    waves = max(1, cand.n // max(cand.threads, 1))
+    cost, total = Cost(), 0
     for op in itertools.islice(queues.files[q], cand.n):
-        size = op_size(op)
-        if n and total + size > budget:
+        size, one = op_size(op), op_cost(op, route, model)
+        k = min(cand.threads, threads_in(mem_budget, max(cost.held, one[3])))
+        if cost.n and (total + size > budget or cost.n >= waves * k):
             break
-        n, total = n + 1, total + size
-    ops = queues.take(q, n)
-    cost = cost_of(ops, route, model)
+        cost.add(one)
+        total += size
+    ops = queues.take(q, cost.n)
     k = min(cand.threads, threads_in(mem_budget, cost.held))
     real = candidate(cand.queue, cost, k, route, model)
     real.ops = ops
@@ -557,7 +582,7 @@ def take_meta(queues: Queues, cand: Candidate) -> Candidate:
 
 def range_candidate(queues: Queues, kind: OpKind, route: Route, model: Model, target: float,
                     mem_budget: float, proc_cap: float, most: int = COPY_THREADS,
-                    ) -> Candidate | None:
+                    rates: dict[str, float] | None = None) -> Candidate | None:
     """k parts from the open uploads with the most bytes left, sized to take about target."""
     large = queues.largest()
     if large is None:
@@ -577,7 +602,8 @@ def range_candidate(queues: Queues, kind: OpKind, route: Route, model: Model, ta
             available += -(-lg.remaining // size)
             if available >= most:
                 break
-    k = threads_for(one, available, mem_budget, proc_cap, most)
+    k = within(threads_for(one, available, mem_budget, proc_cap, most), one,
+               one[0] * model.unit_scale(RANGE), rates)
     cost = Cost()
     cost.add(one, k)
     cand = candidate(RANGE, cost, k, route, model)
