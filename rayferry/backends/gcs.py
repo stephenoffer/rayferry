@@ -169,7 +169,8 @@ class GCS:
                                        delimiter="/", start_offset=root + after, page_size=1000,
                                        retry=NO_RETRY)
         page = next(found.pages, None)  # one request; the page's prefixes come with it
-        return sorted(p[len(root):] for p in (page.prefixes if page else ()))
+        # start_offset includes the folder that holds `after`; S3's StartAfter leaves it out.
+        return sorted(q for p in (page.prefixes if page else ()) if (q := p[len(root):]) > after)
 
     def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
         root = self._base()
