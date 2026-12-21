@@ -341,24 +341,25 @@ is all the machine's network takes.
 
 ### Deleting
 
-100,000 small objects, 3.3 GB, copied fresh before each run, on one m6id.8xlarge. On 20 December,
-three rounds of each tool in turn, and every tool deleted every object.
+100,000 small objects, 3.3 GB, copied fresh before each run, on one m6id.8xlarge. On 21 December,
+three rounds of each in turn, and every run deleted every object.
 
 | Tool | How | Seconds | Rayferry is |
 |---|---|---|---|
-| rclone 1.76.1 | `delete --fast-list`, 64 checkers | 39 (37-40) | 2.0x slower |
-| **Rayferry** | `delete` | 79 (59-79) | |
-| Rayferry at f627313 | `delete`, up to 1,000 a request | 164 (72-166) | 2.1x faster |
+| rclone 1.76.1 | `delete --fast-list`, 64 checkers | 38 (38-39) | 1.3x slower |
+| **Rayferry** | `delete` | 48 (47-51) | |
+| Rayferry | `delete --max-delete 10000000` | 68 (68-76) | 1.4x faster |
 
-Rayferry deletes each object only as the version it listed, so one written again since then stays.
-Until 20 December it sent up to 1,000 a request, as s5cmd does, and S3 answered those batches with
-SlowDown from about 2,000 a second, with the versions or without. One object a request, as rclone
-sends them, S3 took 950 a second from a single process without a throttle. So on AWS Rayferry now
-sends each object a request of its own, 64 at once a task. It still lists everything before it
-deletes anything, 16 to 18 seconds of each run here, so that `--max-delete` can refuse the whole
-job, and S3 throttled some of its deletes near 3,000 a second, after which it sent fewer for a
-while. On 19 December rclone took 40 seconds (39-40), Rayferry with batches 65 (63-105), and
-s5cmd's `rm` with 256 workers 108 (56-118).
+Rayferry deletes as it lists, unless `--max-delete` has it count everything first, so that it can
+refuse the whole job. Its listing took about 10 seconds here, and 17 to 20 the way `--max-delete`
+lists. Each object is deleted only as the version listed, so one written again since then stays.
+Until 20 December Rayferry sent up to 1,000 a request, as s5cmd does, and S3 answered those batches
+with SlowDown from about 2,000 a second, with the versions or without: that day, listing first,
+batches took 164 seconds (72-166) and single deletes 79 (59-79). One object a request, as rclone
+sends them, S3 took 950 a second from a single process without a throttle, so on AWS Rayferry now
+sends each object a request of its own, 64 at once a task. S3 still throttled some of them near
+3,000 a second, after which Rayferry sent fewer for a while. On 19 December rclone took 40 seconds
+(39-40), Rayferry with batches 65 (63-105), and s5cmd's `rm` with 256 workers 108 (56-118).
 
 ### Hashing every file
 
@@ -470,8 +471,8 @@ copy s3sync, JuiceFS and s5cmd were, with s3sync among the quickest in both.
 
 Among the other jobs, s5cmd on every machine put files on their disks faster than `rayferry stage`:
 4.4 times as fast for 10,000 small files on each, and 1.3 times for 168 GB on each. rclone deleted
-100,000 small objects twice as fast: Rayferry lists them all before it deletes any, and S3
-throttled some of its deletes, each of the version listed, near 3,000 a second. On large files rclone hashed and
+100,000 small objects 1.3 times as fast, one object a request without a condition, where S3
+throttled some of Rayferry's deletes, each of the version listed, near 3,000 a second. On large files rclone hashed and
 checked a few percent faster; both were held by the network. And at the commits these races ran,
 Rayferry listed a tree of folders on S3 slowly: 100,000 keys in 100 folders took it 10 to 12
 seconds, though work starts on the first files while the rest are listed.

@@ -211,7 +211,8 @@ def _parser() -> argparse.ArgumentParser:
     d = sub.add_parser("delete", help="delete everything under URI that the filters select")
     d.add_argument("uri")
     d.add_argument("--max-delete", type=int, metavar="N",
-                   help="delete nothing if there are more than N files")
+                   help="list everything first, and delete nothing if there are more than "
+                   "N files")
     d.add_argument("--dry-run", action="store_true", help="list and count, delete nothing")
     for c in (k, h, w, r, u, m, v, pk, cp, un, d):
         c.add_argument("--state-dir", help="where run state goes (a path or URI)")

@@ -400,7 +400,9 @@ class Dispatcher:
         self.plan.look_up_again(now)
         self.plan.open_uploads(files, max(
             (n.ray_mem for n in self.nodes.values() if n.alive), default=math.inf))
-        idle = not self.listing.busy and not self._waiting()
+        # The last few of a move's sources wait for the units still copying, which may add to
+        # them; a delete's are all in once listed.
+        idle = not self.listing.busy and (self.cfg.purge or not self._waiting())
         self.plan.flush_deletes(self.src.caps.delete_batch, idle)
         if not self.listing.busy and not self.claimed:
             self.claimed = True

@@ -510,13 +510,14 @@ many millions of versions it takes minutes.
 
 ## Deleting
 
-`rayferry delete URI` lists everything under URI first, and deletes nothing until the listing is
-done. Then it deletes each file only as it was listed: a file written or changed since stays, and
-is named in `failures.parquet`. It takes the [filters](#choosing-files) and these options:
+`rayferry delete URI` deletes everything under URI that the [filters](#choosing-files) select, as
+it lists it. With `--max-delete` or `--dry-run` the whole listing comes first, and nothing is
+deleted until it is done. Each file is deleted only as it was listed: a file written or changed
+since stays, and is named in `failures.parquet`. It takes these options:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--max-delete N` | no cap | If more than N files would be deleted, delete none. |
+| `--max-delete N` | no cap | List everything first, and if more than N files would be deleted, delete none. |
 | `--dry-run` | | List and count, and delete nothing. |
 | `--max-cpus N`, `--max-connections N` | all free CPUs, no cap | As for [copying](#copying). |
 | `--state-dir PATH_OR_URI` | `~/.rayferry/<hash>` | Where the run keeps its [state](#state-directory). |
@@ -524,13 +525,13 @@ is named in `failures.parquet`. It takes the [filters](#choosing-files) and thes
 Deletes are sent as copies are: a few tasks at a time, at the rate the store is estimated to take,
 and slower when it says so. On AWS each object is a request of its own, 64 at once a task, since S3
 throttled batches of 1,000 far sooner; other stores with S3's API get batches. S3 allows a prefix
-about 3,500 changes a second, and counts each object deleted as one. Archived objects are deleted like any other. Links,
-whatever they lead to, and folders that can't be read stay, and are counted as `special`. Empty
-folders on a local disk stay too. URI must be a folder or a prefix, not a single file. Whatever went,
-or after a dry run or a refusal would have gone, is in `removed.parquet` in the state directory, and
-the first ten in the summary under `first_removed`. The exit code is 1 if anything failed or
-`--max-delete` stopped it. Where the store keeps what is deleted, [`undelete`](#undeleting)
-brings it back.
+about 3,500 changes a second, and counts each object deleted as one. Archived objects are deleted
+like any other. Links, whatever they lead to, and folders that can't be read stay, and are counted
+as `special`. Empty folders on a local disk stay too. URI must be a folder or a prefix, not a
+single file. Whatever went, or after a dry run or a refusal would have gone, is in
+`removed.parquet` in the state directory, and the first ten in the summary under `first_removed`.
+The exit code is 1 if anything failed, a folder couldn't be read, or `--max-delete` stopped it.
+Where the store keeps what is deleted, [`undelete`](#undeleting) brings it back.
 
 ## Output
 

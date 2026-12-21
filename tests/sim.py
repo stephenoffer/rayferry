@@ -583,7 +583,7 @@ def run(sc: Scenario, state_dir: str, dt: float = 0.02, piped: bool = True) -> R
     src, dst = backend(sc.src, sc.stores[sc.src]), backend(sc.dst, sc.stores[sc.dst])
     local = sc.stores[sc.dst].local
     route = Route(sc.src, sc.dst, src.network, dst.network, sc.copy, False, False, dst.caps,
-                  piped and not sc.copy)
+                  piped and not sc.copy, job="delete" if sc.purge else "copy")
     world = World(sc.machines, sc.stores, sc.src, sc.dst, dt=dt, limit=sc.limit,
                   piped=route.piped)
     cfg = ScanConfig(overwrite="if-different", run_start=0.0, dst_dirs=local, purge=sc.purge)
@@ -606,12 +606,7 @@ def run(sc: Scenario, state_dir: str, dt: float = 0.02, piped: bool = True) -> R
                                disk_w_bps=m.probed_disk_w if local else None)
                 found[node] = (info(node, m), probe, pf)
             disp.add_nodes(found)
-            if sc.purge:  # as sync._delete queues them, a batch a request
-                for at in range(0, len(sc.files), 1000):
-                    disp.plan.queues.meta.append(
-                        Op(OpKind.DELETE, spent=tuple(sc.files[at:at + 1000])))
-            else:
-                disp.plan.add(sc.files)
+            disp.plan.add(sc.files)  # a delete's, into batches as the dispatcher fills units
             disp.run([])
             summary = disp.summary()
     finally:

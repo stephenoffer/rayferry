@@ -117,7 +117,8 @@ class Route:
     rename: bool  # same-filesystem rename (moves only)
     caps: Caps  # destination limits
     piped: bool = False  # reads go to their writes as they arrive (rayferry.pipe)
-    job: str = "copy"  # or "check" (both ends are read) or "hash" (the source is): no writes
+    job: str = "copy"  # or "check" (both ends are read), "hash" (the source is) or "delete": no
+    # writes
     algos: tuple[str, ...] = ()  # hash: the digests to make
     restore: tuple[int, str] = (0, "")  # restore: days readable, and the tier
     map: MapJob | None = None  # map, apply and lambda: what each file is given to
@@ -297,7 +298,8 @@ def hash_key(tkey: str, algos: tuple[str, ...]) -> str:
     return f"{tkey}#{'+'.join(algos)}"
 
 
-ONE_SIDED = ("hash", "restore", "apply", "lambda")  # jobs that write nothing at the destination
+ONE_SIDED = ("hash", "restore", "apply", "lambda", "delete")  # jobs that write nothing at the
+# destination
 MAPS = ("map", "apply", "lambda")  # rayferry map: to a destination, or results alone, or Lambda
 MAP_MOST = GiB  # a larger file is more than a unit's memory budget holds, read whole
 

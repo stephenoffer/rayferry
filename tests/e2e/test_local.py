@@ -331,8 +331,10 @@ def test_a_run_told_to_stop_still_writes_its_summary(tmp_path: Path) -> None:
     assert "finished" not in json.loads((tmp_path / "state" / "run.json").read_text())
 
 
-def test_delete_removes_only_what_the_filters_select(tmp_path: Path) -> None:
-    """After a dry run that changes nothing, and a refusal: a limit below what it found."""
+@pytest.mark.parametrize("limit", [2, None])
+def test_delete_removes_only_what_the_filters_select(tmp_path: Path, limit: int | None) -> None:
+    """After a dry run that changes nothing, and a refusal: a limit below what it found. With a
+    limit the whole listing comes first; without, files are deleted as they are listed."""
     root, outside = tmp_path / "data", tmp_path / "outside"
     for rel in ("a", "keep/b", "logs/x.log"):
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -354,8 +356,9 @@ def test_delete_removes_only_what_the_filters_select(tmp_path: Path) -> None:
     assert trial["deleted"] == 2 and left() == ["a", "keep/b", "linked", "logs/x.log"]
     refused = remove(max_delete=1)
     assert refused["status"] == "partial" and refused["deleted"] == 0 and len(left()) == 4
-    done = remove(max_delete=2)
+    done = remove(max_delete=limit)
     assert done["status"] == "complete" and done["deleted"] == 2 and done["special"] == 1
+    assert done["files"] == done["files_planned"] == 2
     assert left() == ["linked", "logs/x.log"] and (outside / "o").exists()
     removed = pq.read_table(os.path.join(done["state_dir"], "removed.parquet"))
     assert sorted(removed["rel"].to_pylist()) == ["a", "keep/b"]
