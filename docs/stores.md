@@ -114,6 +114,9 @@ A copy inside one store keeps the source's headers, so with any of these set, `-
 streams instead, and `--server-side always` is refused. Filesystems keep no headers and refuse the
 options.
 
+They're set on what a run writes. A rerun with other values leaves files that are already there
+and unchanged as they are; `--overwrite always` writes them again, with the new headers.
+
 ## Deleting
 
 `move` deletes the version of a file that it copied, and `sync` the version that it listed. If the
