@@ -454,9 +454,11 @@ class Dispatcher:
         they end, and runs on alone. rayferry pack held 2 of 17 groups of 10,000 small files
         back while 15 filled S3's 5,500 reads a second, and the two ran on for 27 s more. Short
         units find room soon enough: sent past it, copies were throttled at their end."""
+        if cand.queue >= RANGE or self.listing.busy:
+            return False
         q = self.plan.queues
-        if cand.queue >= RANGE or self.listing.busy or self.plan.waiting or self.plan.streams or (
-                q.open or q.meta or any(n for i, n in enumerate(q.count) if i != cand.queue)):
+        if self.plan.waiting or self.plan.streams or q.open or q.meta or any(
+                n for i, n in enumerate(q.count) if i != cand.queue):
             return False
         left = math.ceil(q.count[cand.queue] / max(cand.n, 1)) * cand.seconds
         ends = [max(0.0, f.sent + f.unit.predicted - now)
