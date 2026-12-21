@@ -24,7 +24,7 @@ from rayferry.meta import (
     Scope,
     Spec,
 )
-from rayferry.packer import Route
+from rayferry.packer import Route, op_size
 from rayferry.plan import MAX_LOSSES, MAX_TRIES, Plan
 from rayferry.scan import FILTERED
 from rayferry.state import State
@@ -66,6 +66,22 @@ def test_small_file_done_schedules_its_delete(setup: Setup) -> None:
     plan.outcome(op, OpResult(0, Outcome.DONE))
     assert ledger.done_files == 1 and ledger.done_bytes == 10
     assert [(f.rel, f.version) for f in plan.deletes] == [("a", "v")]
+
+
+def test_the_largest_files_go_first_once_less_waits_than_runs(setup: Setup) -> None:
+    """The last units sent then hold small files, and end close together. Sooner, a size
+    class's big files went together, then its small ones: a card was busy, then a store."""
+    plan = setup[0]
+    sizes = [2 * MiB, 9 * MiB, 3 * MiB, 8 * MiB, 4 * MiB, 7 * MiB]
+    plan.add([FileMeta(f"f{i}", size, version="v") for i, size in enumerate(sizes)])
+    plan.all_listed()
+    assert [op_size(op) for op in queued(plan)] == sizes  # as listed: all of it waits
+    plan.queues.take(2, 3)  # sent, not done: 19 MiB wait, 14 run
+    plan.all_listed()
+    assert [op_size(op) for op in queued(plan)] == [8 * MiB, 4 * MiB, 7 * MiB]
+    plan.queues.take(2, 1)  # 11 wait, 22 run
+    plan.all_listed()
+    assert [op_size(op) for op in queued(plan)] == [7 * MiB, 4 * MiB]
 
 
 def test_a_source_without_a_version_is_copied_and_kept(setup: Setup) -> None:

@@ -16,7 +16,7 @@ import pyarrow as pa
 
 from rayferry.backends.base import CHANGED, MISREAD, UNVERSIONED, Backend, GiB
 from rayferry.crc import crc32c_combine
-from rayferry.ledger import Ledger, Rows
+from rayferry.ledger import OP_BYTES, Ledger, Rows
 from rayferry.maps import parts
 from rayferry.meta import (
     AGAIN,
@@ -89,6 +89,7 @@ class Plan:
         self.owed = dict(state.deletes) if move else {}  # and those from an earlier attempt
         self.tries: dict[tuple[str, int, Outcome], int] = {}  # by path, part and how it ended
         self.worked = 0  # ops done
+        self.ordered = True  # the queues' files are largest first, as listed so far
         self.denied: dict[tuple[str, int, Outcome], int] = {}  # that, when last refused
         # Source look-ups to try again: when, which attempt, when the first began, the file.
         self.lookups: list[tuple[float, int, float, FileMeta]] = []
@@ -107,7 +108,7 @@ class Plan:
         return OpKind.RENAME if r.rename else (OpKind.COPY if r.copy else OpKind.FILE)
 
     def add(self, files: list[FileMeta], count: bool = True) -> None:
-        r = self.route
+        r, self.ordered = self.route, False
         for f in files:
             if count:
                 self.ledger.planned(f)
@@ -177,19 +178,26 @@ class Plan:
             self.queues.push(Op(OpKind.MAP, f))
 
     def all_listed(self) -> None:
-        """Every file is listed: rayferry pack and compact group them, an op a group."""
-        job = self.route.map
-        if job is None or not job.gather or not self.gathered:
-            return
-        for g in (pack_groups(self.gathered, job.target, job.name) if job.gather == "pack" else
-                  compact_groups(self.gathered, job.target, job.name, unique=self.move)):
-            out = FileMeta(g.rel, sum(m.size for m in g.members),
-                           mtime=max(m.mtime for m in g.members))  # what it reads, and when
-            if g.offsets:
-                self.layout[g.rel] = g
-            self.queues.push(Op(OpKind.MAP, out, members=g.members,
-                                attrs=(("last", "1"),) if g.last else ()))
-        self.gathered = []
+        """Every file is listed: rayferry pack and compact group them, an op a group. Once less
+        waits than runs, the largest go first: sooner, the big files of a size class went
+        together, then its small ones, and what limits each, a card then a store, was busy in
+        turn. A copy of small files took half as long again."""
+        job, q = self.route.map, self.queues
+        if job is not None and job.gather and self.gathered:
+            for g in (pack_groups(self.gathered, job.target, job.name) if job.gather == "pack"
+                      else compact_groups(self.gathered, job.target, job.name, unique=self.move)):
+                out = FileMeta(g.rel, sum(m.size for m in g.members),
+                               mtime=max(m.mtime for m in g.members))  # what it reads, and when
+                if g.offsets:
+                    self.layout[g.rel] = g
+                q.push(Op(OpKind.MAP, out, members=g.members,
+                          attrs=(("last", "1"),) if g.last else ()))
+            self.gathered = []
+        waits = sum(q.bytes) + OP_BYTES * sum(q.count) + self.waiting_bytes + sum(
+            large.remaining for large in q.open.values())
+        if not self.ordered and waits < self.ledger.remaining() - waits:
+            q.longest_first()
+            self.ordered = True
 
     def _add_large(self, f: FileMeta) -> None:
         old = self.state.uploads.get(f.rel)

@@ -450,6 +450,13 @@ class Queues:
         self.count[q] += 1
         self.bytes[q] += size
 
+    def longest_first(self) -> None:
+        """Each size class's largest files to the front: the last units then hold the small
+        ones, and end close together. A function on files of 16-256 MiB ran 20 s on the last
+        ones sent, with 8 nodes idle for most of that."""
+        for q, files in enumerate(self.files):
+            self.files[q] = deque(sorted(files, key=op_size, reverse=True))
+
     def take(self, q: int, n: int) -> list[Op]:
         ops = [self.files[q].popleft() for _ in range(n)]
         self.count[q] -= n
