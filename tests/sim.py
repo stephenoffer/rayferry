@@ -50,6 +50,7 @@ from rayferry.meta import type_key as type_of
 from rayferry.model import PRIORS, Model, endpoint_kind
 from rayferry.packer import (
     CONNECTION,
+    HASH_AHEAD,
     OVERHEAD,
     READERS,
     STREAM_CHUNK,
@@ -146,8 +147,11 @@ def requests(op: Op, src: str, dst: str, piped: bool = False, work: Work = Work(
     if k in (OpKind.CHECK, OpKind.HASH):  # a chunk at a time: of both ends, to check
         key = tkey if k is OpKind.CHECK else hash_key(tkey, op.algos)
         chunks = [min(STREAM_CHUNK, op.end - at) for at in range(op.start, op.end, STREAM_CHUNK)]
-        return [Req(ep, "r", "r", key, n) for ep in ((src, dst) if k is OpKind.CHECK else (src,))
-                for n in chunks or [0]]
+        if k is OpKind.HASH:  # HASH_AHEAD side by side, digested in order: as fast as one core
+            return [Req(src, "r", "r", key, sum(chunks[i:i + HASH_AHEAD]),
+                        parts=tuple(chunks[i:i + HASH_AHEAD]))
+                    for i in range(0, len(chunks), HASH_AHEAD)] or [Req(src, "r", "r", key, 0)]
+        return [Req(ep, "r", "r", key, n) for ep in (src, dst) for n in chunks or [0]]
     if k is OpKind.RESTORE:
         return [Req(src, "u", "w", "restore", 0)]
     if k is OpKind.MAP:  # read, the function in the thread, and what it returns written
@@ -430,7 +434,9 @@ class World:
                 return size * (1 + self.work.fn_out)
             if op.kind in (OpKind.FILE, OpKind.PART):
                 return 2 * min(size, HELD) if pipes(op, size, self.piped) else 1.5 * size
-            if op.kind in (OpKind.CHECK, OpKind.HASH, OpKind.STREAM):
+            if op.kind is OpKind.HASH:
+                return min(size, HASH_AHEAD * STREAM_CHUNK)
+            if op.kind in (OpKind.CHECK, OpKind.STREAM):
                 return 2 * min(size, STREAM_CHUNK)
             return CONNECTION
         most = max((held(op) for op in unit.ops), default=0.0)

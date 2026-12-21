@@ -38,6 +38,9 @@ CONNECTION = 1.4 * MiB  # a thread and its connection, where no data passes thro
 CONNECTIONS = 220  # so many: threads past that share what the others have allocated
 STREAM_CHUNK = 64 * MiB  # what a STREAM op reads and writes at a time
 CHECK_PIECE = 256 * MiB  # a larger file is checked in pieces of this size, side by side
+# Chunks of a hash's range read side by side, while their digests are made in order: one at a
+# time, at a connection's 90 MB/s, an 8 GB file took 90 s and held up the end of a 35 GB hash.
+HASH_AHEAD = 8
 _STREAMED = (OpKind.FILE, OpKind.PART, OpKind.STREAM)
 _SERVER = (OpKind.COPY, OpKind.COPY_PART, OpKind.RENAME)
 PIPED_FROM = MiB  # a smaller file comes in a read or two: there is nothing to overlap
@@ -157,11 +160,13 @@ def op_cost(op: Op, route: Route, model: Model) -> OpCost:
         td, cd = model.predict(route.dst_ep, "r", tkey, chunk)
         return (tr + td) * max(n, 1), (cr + cd) * max(n, 1), size, chunk, (
             (src_r, n), (f"{route.dst_ep}|r", n))
-    if op.kind is OpKind.HASH:  # a chunk at a time, digested as it is read
+    if op.kind is OpKind.HASH:  # chunks read side by side, digested in order as they come
         chunk = min(size, STREAM_CHUNK)
         n = max(1, math.ceil(size / STREAM_CHUNK)) if size else 0
         t, c = model.predict(route.src_ep, "r", hash_key(tkey, op.algos), chunk)
-        return t * max(n, 1), c * max(n, 1), size, chunk, ((src_r, n),)
+        ahead = max(1, min(n, HASH_AHEAD))
+        return (max(t * max(n, 1) / ahead, c * max(n, 1)), c * max(n, 1), size, ahead * chunk,
+                ((src_r, n),))
     if op.kind in _STREAMED:
         chunk = min(size, STREAM_CHUNK) if op.kind is OpKind.STREAM else size
         chunks = size / chunk if chunk else 1.0

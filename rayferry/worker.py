@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import itertools
 import logging
 import math
 import random
@@ -11,6 +12,7 @@ import resource
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
@@ -42,7 +44,16 @@ from rayferry.meta import (
     UnitResult,
     past,
 )
-from rayferry.packer import LIMITS, PIPED_FROM, READERS, STREAM_CHUNK, batch_key, hash_key, pipes
+from rayferry.packer import (
+    HASH_AHEAD,
+    LIMITS,
+    PIPED_FROM,
+    READERS,
+    STREAM_CHUNK,
+    batch_key,
+    hash_key,
+    pipes,
+)
 from rayferry.pipe import Pipe
 from rayferry.roots import RootLost, confirm
 
@@ -176,6 +187,14 @@ class Meter:
                 self.written += size
         return result
 
+    def spent(self, backend: Timed, side: str, tkey: str, size: int, cpu: float) -> None:
+        """CPU spent on what a timed request read, after it: a digest made in order. Counted
+        with the request, as if spent in it, so the model learns what such reads cost."""
+        with self.lock:
+            st = self.stats.setdefault((backend.endpoint, side, tkey), Stats())
+            st.c += cpu
+            st.sc += size * cpu
+
     def failed(self, err: PhaseError) -> None:
         """A throttle is the store's answer to the whole cluster, which slows down for it. It
         says nothing about this node, so it must not count toward pausing the node."""
@@ -232,24 +251,16 @@ def _take(x: Ctx, me: int, w: Watch) -> bool:
 
 
 def _read(x: Ctx, f: FileMeta, start: int = 0, end: int | None = None,
-          at: Backend | None = None, then: Callable[[bytes], Any] | None = None,
-          key: str = "") -> tuple[bytes, dict[str, str]]:
-    """Read from the source, as it was listed; or, for a check, from the destination. then()
-    is given the bytes inside the timing, under key, so the model learns what it costs."""
+          at: Backend | None = None, key: str = "") -> tuple[bytes, dict[str, str]]:
+    """Read from the source, as it was listed; or, for a check, from the destination: timed
+    under key, or the file's type."""
     store = at or x.src
     size = (f.size if end is None else end) - start
     x.pace.pay(size)
     me, w = _watch(x, size)
-
-    def read(*args: Any) -> tuple[bytes, dict[str, str]]:
-        got = store.read(*args)
-        if then is not None:
-            then(got[0])
-        return got
-
     try:
-        data, attrs = x.meter.timed(store, "r", key or f.type_key, size, read, f.rel, start,
-                                    end, f.version if store is x.src else None)
+        data, attrs = x.meter.timed(store, "r", key or f.type_key, size, store.read, f.rel,
+                                    start, end, f.version if store is x.src else None)
     finally:
         if not _take(x, me, w):  # taken by _results
             raise GivenUp
@@ -280,20 +291,29 @@ def _check(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 
 
 def _hash(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
-    """Read a range of a file a chunk at a time, and digest each chunk as it arrives."""
+    """Read a range of a file in chunks, HASH_AHEAD of them side by side, and digest them in
+    order as they arrive."""
     crc = 0
     others = {a: hashlib.new(a) for a in op.algos if a != "crc32c"}
-
-    def digest(data: bytes) -> None:
-        nonlocal crc
-        if "crc32c" in op.algos:
-            crc = google_crc32c.extend(crc, data)
-        for h in others.values():
-            h.update(data)
-
     key = hash_key(f.type_key, op.algos)
-    for off in range(op.start, op.end, STREAM_CHUNK):
-        _read(x, f, off, min(off + STREAM_CHUNK, op.end), then=digest, key=key)
+    offsets = iter(range(op.start, op.end, STREAM_CHUNK))
+    with ThreadPoolExecutor(HASH_AHEAD) as pool:
+
+        def start(off: int) -> Future[tuple[bytes, dict[str, str]]]:
+            return pool.submit(_read, x, f, off, min(off + STREAM_CHUNK, op.end), key=key)
+
+        reading = deque(start(off) for off in itertools.islice(offsets, HASH_AHEAD))
+        while reading:
+            data, _ = reading.popleft().result()
+            began = time.thread_time()
+            if "crc32c" in op.algos:
+                crc = google_crc32c.extend(crc, data)
+            for h in others.values():
+                h.update(data)
+            x.meter.spent(x.src, "r", key, len(data), time.thread_time() - began)
+            del data  # before the next read, so that no more than HASH_AHEAD chunks are held
+            if (off := next(offsets, None)) is not None:
+                reading.append(start(off))
     return OpResult(i, Outcome.DONE, crc32c=crc if "crc32c" in op.algos else None,
                     attrs=tuple((a, h.hexdigest()) for a, h in others.items()))
 
