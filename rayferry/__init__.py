@@ -840,6 +840,9 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
            {"max_cpus": max_cpus, "max_connections": max_connections, "max_gbps": max_gbps,
             "max_delete": max_delete, "min_size": min_size, "max_size": max_size,
             "min_age": min_age, "max_age": max_age})
+    if mapping and overwrite == "if-size-differs":  # an output's size says nothing of its source
+        raise ValueError(f"{command} redoes an output by its source's time: overwrite must be "
+                         "if-different, never or always, not 'if-size-differs'")
     filters = _filters(include, exclude, min_size, max_size, min_age, max_age, files_from)
     folder = dst.endswith("/")
     src, dst = _normalize(src), _normalize(dst)
