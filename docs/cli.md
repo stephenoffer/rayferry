@@ -521,9 +521,10 @@ is named in `failures.parquet`. It takes the [filters](#choosing-files) and thes
 | `--max-cpus N`, `--max-connections N` | all free CPUs, no cap | As for [copying](#copying). |
 | `--state-dir PATH_OR_URI` | `~/.rayferry/<hash>` | Where the run keeps its [state](#state-directory). |
 
-Deletes are sent as copies are: in batches the store takes at once, a few at a time, at the rate the
-store is estimated to take, and slower when it says so. S3 counts each name in a batch against the
-3,500 changes a second it allows a prefix. Archived objects are deleted like any other. Links,
+Deletes are sent as copies are: a few tasks at a time, at the rate the store is estimated to take,
+and slower when it says so. On AWS each object is a request of its own, 64 at once a task, since S3
+throttled batches of 1,000 far sooner; other stores with S3's API get batches. S3 allows a prefix
+about 3,500 changes a second, and counts each object deleted as one. Archived objects are deleted like any other. Links,
 whatever they lead to, and folders that can't be read stay, and are counted as `special`. Empty
 folders on a local disk stay too. URI must be a folder or a prefix, not a single file. Whatever went,
 or after a dry run or a refusal would have gone, is in `removed.parquet` in the state directory, and

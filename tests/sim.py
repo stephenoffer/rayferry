@@ -67,10 +67,10 @@ class Store:
     write_latency: float = 0.040
     copy_latency: float = 0.100
     meta_latency: float = 0.030
-    # S3's DeleteObjects with each key's ETag, as rayferry deletes, on 19 December: 1.55 s for
-    # 250 keys and for 1,000.
-    delete_latency: float = 1.5
-    delete_key: float = 2e-5  # seconds more a delete takes for each key
+    # A batch's keys deleted a request each, 64 at once, as rayferry deletes on AWS: on 20
+    # December one process deleted 950 keys a second so, each answered in 0.06 s.
+    delete_latency: float = 0.06
+    delete_key: float = 1 / 950  # seconds more a delete takes for each key
     stream: float = 90e6  # bytes/s one connection carries
     copy_stream: float = 50e6
     bandwidth: float = math.inf  # bytes/s in all, each way
@@ -330,7 +330,10 @@ class World:
                 "d": store.delete_latency + req.size * store.delete_key}[req.side]
         rho = min(load / limit, 2.0) if math.isfinite(limit) else 0.0
         # A store slows a little as it nears its limit, and no two requests take the same time.
-        return base * (1 + 0.5 * rho**4) * self.rng.lognormvariate(0.0, 0.4)
+        # A batch's keys, each a request of its own, vary as their mean does: on 20 December
+        # units of single deletes took 3-7% longer than predicted, where one draw for the whole
+        # batch made it 9%.
+        return base * (1 + 0.5 * rho**4) * self.rng.lognormvariate(0.0, 0.4 / math.sqrt(req.keys))
 
     def _issue(self, th: Thread, r: Running, now: float) -> None:
         """Send the thread's next request; a throttled one starts the op again later."""
