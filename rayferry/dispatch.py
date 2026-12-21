@@ -489,7 +489,10 @@ class Dispatcher:
                      and self._connects(flight.unit.threads)]
             if spare:
                 flight.twinned = True
+                mark(f"twin u{flight.unit.uid} age{now - flight.sent:.1f} slack{slack:.0f}")
                 self._launch(flight, min(spare, key=lambda n: n.held / n.limit))
+            else:
+                mark(f"no room for a twin of u{flight.unit.uid}")
 
     def _overdue(self, now: float) -> None:
         """Say, once, which units run far longer than they should: one may hang for ever, on a
@@ -614,6 +617,14 @@ class Dispatcher:
 
     def _tick(self, now: float) -> None:
         self._read_counters()
+        if not self.listing.busy and 0 < len(self.flights) <= 40:  # experiment: the tail
+            seen = {id(f): f for f in self.flights.values()}.values()
+            mark("tail " + " ".join(
+                f"u{f.unit.uid}:{len(f.unit.ops)}ops/"
+                f"{sum((op.file.size if op.file else 0) for op in f.unit.ops) / 1e6:.0f}MB/"
+                f"{f.unit.threads}t/q{f.unit.queue}/pred{f.unit.predicted:.1f}/"
+                f"age{now - f.sent:.1f}/{'twin' if f.twinned else ''}{'done' if f.done else ''}"
+                for f in seen))
         dt, self.ticked = now - self.ticked, now
         binding = self._step_nodes(now, dt)
         self._share()
@@ -805,11 +816,18 @@ class Dispatcher:
             if not self.listing.open:
                 self.phases.setdefault("list", now - self.started)
             if not self.stopping:
+                t0, before = time.monotonic(), len(self.listing.running)
                 self._list()
+                t1 = time.monotonic()
                 if not self.listing.busy:  # the last files are in: pack and compact group them
                     self.plan.all_listed()
                 if not self.cfg.dry_run:
                     self._fill(now)
+                if now - self.started < 6:  # experiment: the first seconds
+                    mark(f"loop list {t1 - t0:.3f}s +{len(self.listing.running) - before} "
+                         f"(running {len(self.listing.running)}, todo {len(self.listing.todo)}) "
+                         f"fill {time.monotonic() - t1:.3f}s queued {sum(self.plan.queues.count)} "
+                         f"flights {len(self.flights)}")
             if not self.nodes and not self.stopping:
                 self.stopping = f"no usable nodes: the last one {self.dropped}"
             if self._over():
