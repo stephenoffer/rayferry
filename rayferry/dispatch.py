@@ -145,6 +145,7 @@ class Dispatcher:
         self.dropped = ""  # why the last node was given no more work
         self.explore_until = self.next_discover = self.next_report = 0.0
         self.wall = 2.0  # seconds from sending a unit to its result, lately
+        self.ratios: deque[float] = deque(maxlen=16)  # of those to their predictions, lately
         self.idle_since = 0.0
         self.claimed = False
         self.stopping = ""
@@ -492,9 +493,15 @@ class Dispatcher:
         if self.listing.busy or (alone and not stores) or self.route.rename or not (
                 self.ledger.remaining_fraction() <= 0.05 or (stores and self._all_sent())):
             return
+        # Late as its peers are, a unit waits on what they wait on, a store that copies all it
+        # can for one: a twin only adds to that. Copies of 600 GB inside S3 ran 7 times as long
+        # as predicted, every unit, and twins copied a third of the files twice.
+        flights = list({id(f): f for f in self.flights.values()}.values())
+        out = sorted((now - f.sent) / max(f.unit.predicted, 1e-3) for f in flights if not f.done)
+        lately = sorted(self.ratios) or (out if len(out) > 1 else [])
+        usual = max(1.0, lately[(len(lately) - 1) // 2]) if lately else 1.0
         # One that is done is here still because its original hangs, and has been beaten.
-        hung = [f for f in {id(f): f for f in self.flights.values()}.values()
-                if f.done or now - f.sent > 2 * f.unit.predicted + 1]
+        hung = [f for f in flights if f.done or now - f.sent > 2 * f.unit.predicted * usual + 1]
         for flight in hung:
             parts = flight.unit.queue == RANGE and stores
             files = flight.unit.queue < RANGE and not flight.unit.no_clobber
@@ -553,6 +560,7 @@ class Dispatcher:
         if not flight.twinned:  # a twin was sent later than its flight
             node.startup += 0.2 * (max(0.0, wall - result.duration) - node.startup)
             self.wall += 0.2 * (wall - self.wall)
+            self.ratios.append(wall / max(flight.unit.predicted, 1e-3))
         if "adapt" not in ABLATE:
             self.model.unit_done(flight.unit.queue, flight.unit.predicted / (
                 flight.scale * flight.cand.slowed), result.duration - result.paced)

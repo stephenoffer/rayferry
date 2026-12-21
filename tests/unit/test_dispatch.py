@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -386,7 +387,7 @@ def learner() -> tuple[Any, Node]:
     d.ep_moved, d.ep_rates = {}, {}
     d.route = SimpleNamespace(dst_ep="s3://dst")
     d.nodes, d.max_cpus, d.max_connections, d.capped = {}, None, None, ""
-    d.listing, d.flights, d.wall = SimpleNamespace(running={}), {}, 2.0
+    d.listing, d.flights, d.wall, d.ratios = SimpleNamespace(running={}), {}, 2.0, deque()
     return d, Node(id="n", cpu=8, ray_mem=1e9, probe=None, res={}, limit=8)
 
 
@@ -412,7 +413,7 @@ def flying(monkeypatch: pytest.MonkeyPatch, rename: bool = False, no_clobber: bo
     d.cfg = SimpleNamespace(dst_dirs=dirs)
     d.plan.unit_failed = lambda ops, why, lost: d.plan.failed.append((ops, lost))
     d.listing, d.max_cpus = SimpleNamespace(busy=False, running={}), None
-    d.max_connections = None
+    d.max_connections, d.ratios = None, deque()
     d.capped = ""
     d.ledger = SimpleNamespace(remaining_fraction=lambda: 0.0)
     unit = SimpleNamespace(predicted=1.0, queue=queue, num_cpus=1.0, memory=1, ops=["op"],
@@ -446,6 +447,24 @@ def test_a_unit_has_one_twin_in_its_life(monkeypatch: pytest.MonkeyPatch) -> Non
     d._on_unit("ref1")
     d._speculate(102.0)
     assert len(launched) == 2 and d.plan.failed == []  # the first is still at work
+
+
+def test_a_unit_late_as_its_peers_are_has_no_twin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Copies of 600 GB inside S3 ran 7 times as long as predicted, every one, as the store
+    copied all it could: a twin of each copied a third of the files twice. A unit late among
+    units on time waits on something of its own, and has one."""
+    d, launched = flying(monkeypatch)
+    peer = Flight(d.flights["ref0"].unit, d.flights["ref0"].cand, 0.0)
+    d.flights["peer"] = peer
+    d._speculate(100.0)
+    assert launched == ["a"]  # both 100 times as long, and nothing on time lately
+    d.ratios.extend([1.2, 0.9, 7.0])  # lately, most on time
+    d._speculate(100.0)
+    assert len(launched) == 3
+    d.ratios.extend([90.0, 100.0, 110.0, 120.0])
+    peer.twinned = d.flights["ref0"].twinned = False
+    d._speculate(100.0)
+    assert len(launched) == 3  # lately, most as late
 
 
 @pytest.mark.parametrize("only_once", [{"rename": True}, {"no_clobber": True}])

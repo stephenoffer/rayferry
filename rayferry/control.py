@@ -118,7 +118,10 @@ class Resource:
 
         Decrease only an estimate that is binding, with `units` (at least two) running
         against it, at most once per COOLDOWN ticks: x0.85 when congested, or down to the
-        measured 10 s peak if that is far below (burst credits running out). One unit alone
+        measured 10 s peak if that is far below (burst credits running out). Not a store's:
+        what it served is told as units end, and units of parts of 3 GB files copied inside S3
+        ran 20 s, the first ones all at once; cut to the 8 requests a second the store had
+        served by then, it was given 3 units at a time for the rest of the run. One unit alone
         cannot congest anything by concurrency, and an estimate that is not binding is not
         what limits the work. A remote bottleneck gives an endpoint with no estimate yet its
         first one, 85% of the load it carries. Hard signals (throttles, retransmits) multiply
@@ -168,7 +171,7 @@ class Resource:
             if base <= 0 or self.cooldown:
                 return ""
             self.cap, why = max(base * hard, min(base, carried)), "hard signal"
-        elif cut and binding and peak > 0 and old > 1.5 * peak:
+        elif cut and binding and peak > 0 and old > 1.5 * peak and not smooth:
             self.cap, why = peak, f"congested, down to the 10 s peak, {units} units"
         elif cut and binding:
             self.cap, why = max(old * 0.85, min(old, carried)), f"congested, {units} units"
