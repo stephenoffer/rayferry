@@ -53,6 +53,20 @@ def test_a_unit_is_sized_to_an_eighth_of_the_node_it_runs_on() -> None:
     assert node.unit_cap(("rx", "tx")) == 0.9 * 1.6e9 / cluster.UNIT_SHARE
 
 
+@pytest.mark.parametrize(("cpus", "nic", "start"), [
+    (8, 0.0, 1.25e9),  # 10 Gbit/s, as small cloud machines have for minutes at a time
+    (64, 0.0, 64 * 50e6),  # 50 MB/s a vCPU, as larger ones have for good
+    (8, 125e6, 125e6),  # a card that says it carries 1 Gbit/s
+])
+def test_a_cards_estimate_starts_near_what_it_can_carry(cpus: int, nic: float,
+                                                         start: float) -> None:
+    """EC2 reports no speed. From 50 MB/s a vCPU, an 8-CPU node's estimate took 10 s to grow
+    to its card, a third of a 30 s copy."""
+    node = cluster.new_node(cluster.NodeInfo("n", cpus, 1e11, ""), None,
+                            cluster.Preflight(ok=True, nic_bps=nic, mem_limit=10**11))
+    assert node.res["rx"].cap == node.res["tx"].cap == pytest.approx(0.9 * start)
+
+
 def test_a_small_nodes_units_are_sized_so_its_slots_can_fill_it() -> None:
     """One unit a CPU: eight units of an eighth each, threads rounded down, filled an 8-CPU
     node's slots and half its card."""

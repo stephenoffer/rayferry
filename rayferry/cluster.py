@@ -226,8 +226,11 @@ class Node:
 def new_node(info: NodeInfo, probe: Any, pf: Preflight) -> Node:
     # A NIC's rated speed is a physical fact, so start near it; congestion and retransmits
     # cut it where a network shares the link. EC2 reports none: general-purpose instances
-    # have about 50 MB/s per vCPU (12.5 Gbit/s on 32).
-    nic = 0.9 * (pf.nic_bps or info.cpu * 50e6)
+    # have about 50 MB/s per vCPU (12.5 Gbit/s on 32), and the smaller ones up to 10 or 12.5
+    # Gbit/s for minutes at a time, as GCP's and Azure's do: from 50 MB/s a vCPU, an 8-CPU
+    # node's estimate took 10 s to grow to its card, a third of a 30 s copy. Where credits
+    # run out, the estimate is cut to what the card then carries.
+    nic = 0.9 * (pf.nic_bps or max(info.cpu * 50e6, 1.25e9))
     cpu = min(pf.cpu_limit, info.cpu)
     res = {
         "rx": Resource(nic, floor=1e6), "tx": Resource(nic, floor=1e6),
