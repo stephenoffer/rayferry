@@ -1,5 +1,6 @@
 """The control rule on a simulated resource: does each estimate settle near the real capacity?"""
 
+import itertools
 import math
 import statistics
 from collections import deque
@@ -53,6 +54,24 @@ def test_throttled_endpoint_stays_near_its_limit() -> None:
     assert statistics.mean(rates[30:]) >= 0.8 * 500
     assert throttled / 300 <= 0.2
     assert max(caps[60:]) <= 1.3 * 500
+
+
+def test_a_cut_estimate_grows_back_quickly_to_near_where_it_was() -> None:
+    """From x0.7 at 5% a tick, a store's estimate was below its limit for 8 s, then went
+    past it, and was cut again: a sawtooth that ran at 85% of S3's limit."""
+    res, sig = Resource(1000.0, slow_start=False), Signal()
+    for _ in range(WARMUP + 1):
+        sig.add(100, 100, 100)
+        sig.tick()
+    res.tick(1000.0, sig, hard=0.7)
+    caps = []
+    for _ in range(12):
+        sig.add(100, 100, 100)
+        sig.tick()
+        res.tick(res.cap, sig)
+        caps.append(res.cap)
+    assert caps[3] >= 0.9 * 1000  # four ticks, where 5% a tick takes eight
+    assert all(b <= 1.02 * a + 1e-9 for a, b in itertools.pairwise(caps[3:]))  # then slowly
 
 
 def test_an_estimate_waits_for_the_store_to_answer_before_it_grows() -> None:

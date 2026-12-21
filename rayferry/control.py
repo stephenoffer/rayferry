@@ -14,6 +14,7 @@ BINDING = 0.85
 CONGESTED = 1.3
 MIN_OPS = 8.0
 WARMUP = 10  # ticks a signal must be ready before it can report congestion
+KNEE = 0.9  # of where an estimate was last cut: grown back to it quickly, then slowly
 COOLDOWN = 5  # ticks between decreases: about one unit's run, so the last cut can show
 # How far past the most it carried in 10 s an estimate with a counter may grow. Without a limit a
 # 1.56 GB/s card's estimate grew to 2.81, and with nothing on the node looking full, the card's
@@ -95,6 +96,7 @@ class Resource:
     smoothed: float = 0.0  # what was admitted, averaged as a store's served requests are
     admits: deque[float] = field(default_factory=lambda: deque(maxlen=LAG))
     binding: bool = False  # in the last step: 85% used, by what was admitted or counted
+    knee: float = 0.0  # where it was when last cut: where the limit showed itself
 
     def tick(self, admitted: float, sig: Signal, hard: float | None = None,
              remote: bool = False, measured: float | None = None, units: int = 2,
@@ -182,12 +184,17 @@ class Resource:
         elif cut and remote and unknown and admitted > 0:
             self.cap, why = max(0.85 * admitted, carried), f"congested elsewhere, {units} units"
         elif binding and delivering and (sig.ready or counted) and not sig.congested:
-            grown = old * ((STORE_GROWTH if smooth else GROWTH) if self.slow_start else 1.05)
+            # Back quickly to near where it was last cut, slowly past it: from x0.7 at 5% a
+            # tick, a store's estimate was below its limit for 8 s, then went 25% past it, and
+            # was cut again; a sawtooth that ran at 85% of S3's limit. Back to 95% of it, a
+            # store's estimate was throttled more than a second in four.
+            after = 1.1 if old < KNEE * self.knee else 1.02 if old < 1.1 * self.knee else 1.05
+            grown = old * ((STORE_GROWTH if smooth else GROWTH) if self.slow_start else after)
             self.cap = min(grown, max(old, ROOM * peak)) if counted else grown
         else:
             return ""
         if self.cap < old:
-            self.slow_start, self.cooldown = False, COOLDOWN
+            self.slow_start, self.cooldown, self.knee = False, COOLDOWN, old
         self.cap = min(max(self.cap, self.floor), self.ceiling)
         return why if self.cap < old else ""
 

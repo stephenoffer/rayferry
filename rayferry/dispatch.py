@@ -434,7 +434,11 @@ class Dispatcher:
         self.plan.look_up_again(now)
         self.plan.open_uploads(files, max(
             (n.ray_mem for n in self.nodes.values() if n.alive), default=math.inf))
-        idle = not self.listing.busy and not self._waiting()
+        # The last deletes, fewer than a batch, go once nothing copied is left to finish: a
+        # move's last 885 waited 13 s on the batches of deletes before them.
+        copying = any(not f.done and any(op.kind is not OpKind.DELETE for op in f.unit.ops)
+                      for f in self.flights.values())
+        idle = not self.listing.busy and not copying and not any(self.plan.queues.count)
         self.plan.flush_deletes(self.src.caps.delete_batch, idle)
         if not self.listing.busy and not self.claimed:
             self.claimed = True

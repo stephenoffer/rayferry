@@ -350,8 +350,9 @@ def test_progress_is_reported_once_a_second_and_at_the_end(
 
 
 def test_a_move_deletes_its_last_sources_past_a_beaten_unit(tmp_path: Path) -> None:
-    """The last deletes are sent once no work is out. A hung unit whose twin had finished
-    counted as work, so a move waited for it, and never sent them if it did not return."""
+    """The last deletes are sent once no copy is out. A hung unit whose twin had finished
+    counted as work, so a move waited for it, and never sent them if it did not return. And
+    deletes out counted as work: a move's last 885 waited 13 s on the batches before them."""
     d, _ = learner()
     state = State(Spec(str(tmp_path)), "s3://a", "s3://b", {})
     d.plan = Plan(ROUTE, cast(Any, Source()), state, Ledger(state), move=True, verify=True)
@@ -360,8 +361,10 @@ def test_a_move_deletes_its_last_sources_past_a_beaten_unit(tmp_path: Path) -> N
     d.src, d.claimed = SimpleNamespace(caps=SimpleNamespace(delete_batch=1000)), True
     d.route = ROUTE
     d.cfg, d.stopping = SimpleNamespace(dst_dirs=False), ""
-    late = Flight(cast(Any, None), cast(Any, None), 0.0)
-    d.flights = {"ref": late}
+    copy = SimpleNamespace(ops=[SimpleNamespace(kind=OpKind.COPY)])
+    late = Flight(cast(Any, copy), cast(Any, None), 0.0)
+    deletes = SimpleNamespace(ops=[SimpleNamespace(kind=OpKind.DELETE)])
+    d.flights = {"ref": late, "deletes": Flight(cast(Any, deletes), cast(Any, None), 0.0)}
     d._fill(0.0)
     assert not d.plan.queues.meta  # its work is not done: it may still need a source
     late.done = True
