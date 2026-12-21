@@ -205,7 +205,7 @@ def test_vv_shows_the_workers_output_and_log_file_keeps_the_log(
                 "status": "complete"}
 
     monkeypatch.setattr(cli, "transfer", fake)
-    monkeypatch.delenv("RAYFERRY_WORKER_LOGS", raising=False)
+    monkeypatch.setenv("RAYFERRY_WORKER_LOGS", "")  # unset by teardown, as main sets it
     log = tmp_path / "run.log"
     root = logging.getLogger()
     before = list(root.handlers)

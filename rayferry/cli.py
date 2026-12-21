@@ -77,7 +77,8 @@ def _parser() -> argparse.ArgumentParser:
         c.add_argument("--overwrite", choices=("never", "if-different", "always"),
                        default="if-different",
                        help="replace a file DST has: if-different (its size or checksum "
-                       "differs, or SRC is newer), never, or always (default: %(default)s)")
+                       "differs, or, without checksums, SRC is newer), never, or always "
+                       "(default: %(default)s)")
         c.add_argument("--verify", choices=("size", "checksum"), default="size",
                        help="check each file by size, or also by a CRC32C of every byte read "
                        "(default: %(default)s)")

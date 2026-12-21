@@ -502,8 +502,8 @@ brings it back.
 |---|---|
 | `-q`, `--quiet` | No progress lines and no one-line summary. |
 | `-v`, `--verbose` | Log what the controller is doing every 30 seconds, and each estimate it lowers. |
-| `-vv` | Also show what the Ray workers print and log, which is otherwise dropped: warnings from the storage libraries, and errors raised in a task. A large run can print one line per problem. From Python, set `RAYFERRY_WORKER_LOGS=1` before the first run. |
-| `--log-file PATH` | Also append the log to PATH. What the workers print goes to stderr only. |
+| `-vv` | Also show what the Ray workers print and log, which is otherwise dropped: warnings from the storage libraries, and errors raised in a task. It goes to stderr, so stdout still carries only JSON. A large run can print one line per problem. From Python, set `RAYFERRY_WORKER_LOGS=1` before the first run; Ray then prints what the workers print on your stdout. |
+| `--log-file PATH` | Also append the log to PATH. What the workers print reaches the terminal only, not the file. |
 | `--json-progress` | One line of JSON per second on stdout. `event` says what a line is: `progress`, or `summary` for the last one. |
 | `--version` | Print the version. |
 
