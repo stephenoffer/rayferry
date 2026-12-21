@@ -21,7 +21,7 @@ from pathlib import Path
 import google_crc32c
 import pytest
 
-from rayferry import TransferError, pack, transfer, undelete
+from rayferry import TransferError, pack, transfer, undelete, unpack
 from rayferry.backends import open_backend
 from rayferry.backends.base import CHANGED, Backend, MiB
 from rayferry.meta import FileMeta, Kind, Spec
@@ -187,7 +187,7 @@ def test_write_head_read_list(store: Backend) -> None:
 def test_a_file_from_a_disk_is_stored_as_the_type_its_name_says(store: Backend,
                                                                  tmp_path: Path) -> None:
     """Uploads from a disk carried no type, so S3 served every one as binary/octet-stream, and so
-    were the files that pack, convert and map write."""
+    were the files that pack, unpack, convert and map write."""
     src = tmp_path / "site"
     src.mkdir()
     (src / "index.html").write_text("<p>hello</p>")
@@ -198,6 +198,10 @@ def test_a_file_from_a_disk_is_stored_as_the_type_its_name_says(store: Backend,
          state_dir=str(tmp_path / "packing"))
     tar = store.read("packed/site-000000.tar", 0, None, None)[1]
     assert tar.get("content_type") == "application/x-tar"
+    unpack(f"{store.spec.uri}/packed", f"{store.spec.uri}/unpacked", src_options=there,
+           dst_options=there, state_dir=str(tmp_path / "unpacking"))
+    page = store.read("unpacked/index.html", 0, None, None)[1]
+    assert page.get("content_type") == "text/html"
 
 
 @every()

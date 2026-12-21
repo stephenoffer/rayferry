@@ -1,5 +1,8 @@
 # Examples
 
+Short scripts to copy into your own code, for most of the jobs Rayferry does. All but three run on
+a laptop with no cloud account.
+
 | Script | What it shows |
 |---|---|
 | [`quickstart.py`](quickstart.py) | A copy of 1,001 files, then a second run that skips them all. No cloud account needed. |

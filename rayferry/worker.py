@@ -23,6 +23,7 @@ from rayferry import maps, shards
 from rayferry.backends import open_backend
 from rayferry.backends.base import MISREAD, Backend, Pipes, SourceChanged, named_type
 from rayferry.meta import (
+    AGAIN,
     BATCHED,
     NO_COPY,
     STILL_THERE,
@@ -39,6 +40,7 @@ from rayferry.meta import (
     Stats,
     Unit,
     UnitResult,
+    past,
 )
 from rayferry.packer import LIMITS, PIPED_FROM, READERS, STREAM_CHUNK, batch_key, hash_key, pipes
 from rayferry.pipe import Pipe
@@ -350,8 +352,20 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 def _gather(i: int, op: Op, out: FileMeta, x: Ctx, job: MapJob) -> OpResult:
     """A group's files, read READERS at a time, made one output by the function: rayferry pack
     and compact. Not if the output is there already and newer than every one of them (a
-    shard, at the size it would be): SKIPPED. out's time is the newest of theirs."""
-    if job.overwrite != "always":
+    shard, at the size it would be): SKIPPED. out's time is the newest of theirs. compact
+    without --replace names an output for its number and its files: one there by that name
+    holds these files, and once it is there, the outputs it replaces go (shards.stale)."""
+    numbered = shards.NUMBERED.fullmatch(out.rel)
+    found: list[FileMeta] = []
+    last = dict(op.attrs).get("last") == "1"
+    if numbered is not None:  # the outputs of its folder, name and kind, or of its number too
+        found = _beginning(x, f"{numbered['stem']}-" + ("" if last else f"{numbered['n']}-"))
+        there = any(f.rel == out.rel for f in found)
+        if job.overwrite == "never" and (there or shards.stale(found, out.rel, False)):
+            return OpResult(i, Outcome.SKIPPED)
+        if job.overwrite == "if-different" and there:
+            return _replaced(i, Outcome.SKIPPED, out, x, found, last)
+    elif job.overwrite != "always":
         there = x.meter.timed(x.dst, "m", "head", 0, x.dst.head, out.rel)
         # On a disk an output takes its newest file's time, which can come back a nanosecond
         # earlier: as for a map's output, older means older by more than a second.
@@ -369,7 +383,44 @@ def _gather(i: int, op: Op, out: FileMeta, x: Ctx, job: MapJob) -> OpResult:
     made = replace(out, size=len(body), crc32c=crc, version=None, sparse=False)
     x.meter.timed(x.dst, "w", out.type_key, len(body), x.dst.write, out.rel, body,
                   named_type(out.rel), made, False, crc)
+    if numbered is not None:
+        return _replaced(i, Outcome.DONE, out, x, found, last, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", out.rel),))
+
+
+def _beginning(x: Ctx, prefix: str) -> list[FileMeta]:
+    """The destination's files whose names begin with prefix, all in one folder."""
+    if not x.dst.caps.seekable:
+        files, _ = x.meter.timed(x.dst, "m", "list", 0, x.dst.list_dir,
+                                 prefix.rpartition("/")[0])
+        return [f for f in files if f.rel.startswith(prefix)]
+    found: list[FileMeta] = []
+    at, more = prefix, True
+    while more:
+        got, more = x.meter.timed(x.dst, "m", "list", 0, x.dst.list_range, at, past(prefix),
+                                  1000)
+        found += [f for f in got if f.rel.startswith(prefix)]
+        if not got:
+            break
+        at = got[-1].rel
+    return found
+
+
+def _replaced(i: int, outcome: Outcome, out: FileMeta, x: Ctx, found: list[FileMeta],
+              last: bool, crc: int | None = None) -> OpResult:
+    """compact's output out is there: delete the outputs it replaces, each only as listed
+    before it was written. One kept would hold some of its rows twice, so the op fails with
+    why, and a rerun, finding out there, tries again."""
+    old = {f.rel: f.version for f in shards.stale(found, out.rel, last)}
+    kept = x.meter.timed(x.dst, "m", "delete", len(old), x.dst.delete, old,
+                         requests=len(old)) if old else {}
+    if kept:
+        rel, why = next(iter(kept.items()))
+        return OpResult(i, Outcome.FAILED, f"written, but an output it replaces, {rel}, was "
+                        f"kept: {why}")
+    if outcome is Outcome.SKIPPED:
+        return OpResult(i, outcome)
+    return OpResult(i, outcome, crc32c=crc, attrs=(("output", out.rel),))
 
 
 def _member(x: Ctx, m: FileMeta) -> bytes:
@@ -399,8 +450,8 @@ def _scatter(i: int, f: FileMeta, got: Any, x: Ctx) -> OpResult:
         rel, body = item
         crc = _crc(body, x.unit.verify)
         made = replace(f, rel=rel, size=len(body), crc32c=crc, version=None, sparse=False)
-        x.meter.timed(x.dst, "w", made.type_key, len(body), x.dst.write, rel, body, {}, made,
-                      x.unit.no_clobber, crc)
+        x.meter.timed(x.dst, "w", made.type_key, len(body), x.dst.write, rel, body,
+                      named_type(rel), made, x.unit.no_clobber, crc)
 
     if files:
         with ThreadPoolExecutor(min(READERS, len(files))) as pool:
@@ -666,6 +717,13 @@ def _delete(i: int, op: Op, x: Ctx) -> OpResult:
             break
         except PhaseError as err:  # partly done: try again with only what is left
             left, c = getattr(err.__cause__, "left", None), err.classified
+            if left is not None and c.kind is Kind.THROTTLED and c.scope is not Scope.RUN:
+                # Back to the dispatcher, which paces them once it has heard. Retried here,
+                # 13 units held their keys for 18 s while S3's estimate fell from 3,500 keys a
+                # second to 840, and 100,000 deletes took 171 s.
+                x.meter.failed(err)
+                kept |= getattr(err.__cause__, "kept", {}) | dict.fromkeys(left, AGAIN)
+                break
             delay = None if left is None or c.scope is Scope.RUN else retry_delay(
                 attempt, started, c)
             if delay is None:

@@ -10,8 +10,8 @@ import pytest
 from rayferry import cli, sync
 from rayferry.cluster import Markers
 from rayferry.ledger import Ledger
-from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome, Spec
-from rayferry.plan import Plan
+from rayferry.meta import AGAIN, FileMeta, Op, OpKind, OpResult, Outcome, Spec
+from rayferry.plan import MAX_LOSSES, Plan
 from rayferry.scan import ScanConfig, Work, to_table
 from rayferry.state import State
 
@@ -92,6 +92,30 @@ def test_what_a_delete_deleted_is_listed(tmp_path: Path) -> None:
     assert ledger.counts["deleted"] == 2
     assert [r["rel"] for r in ledger.removed.first] == ["a", "c"]
     assert [(f["rel"], f["outcome"]) for f in ledger.failures.first] == [("b", "delete-failed")]
+
+
+def test_keys_a_store_throttled_go_back_as_a_batch_of_their_own(tmp_path: Path) -> None:
+    """And what was done settles at once. A batch throttled whole goes back only so often."""
+    state = State(Spec(str(tmp_path / "state")), "s3://a", "memory://b", {})
+    ledger = Ledger(state)
+    plan = Plan(cast(Any, SimpleNamespace(algos=())), cast(Any, None), state, ledger, move=False,
+                verify=False, listed=True)
+    op = Op(OpKind.DELETE, spent=tuple(FileMeta(rel, 1, version="v") for rel in "abcd"))
+    plan.outcome(op, OpResult(0, Outcome.DONE, kept=(("b", AGAIN), ("c", "changed"),
+                                                     ("d", AGAIN))))
+    assert ledger.counts["deleted"] == 1 and [r["rel"] for r in ledger.removed.first] == ["a"]
+    [again] = plan.queues.meta
+    assert again.kind is OpKind.DELETE and [f.rel for f in again.spent] == ["b", "d"]
+    assert [(f["rel"], f["detail"]) for f in ledger.failures.first] == [("c", "changed")]
+    plan.queues.meta.clear()
+    throttled = OpResult(0, Outcome.DONE, kept=(("b", AGAIN), ("d", AGAIN)))
+    for _ in range(MAX_LOSSES):
+        plan.outcome(again, throttled)
+        assert plan.queues.meta.pop().spent == again.spent
+    plan.outcome(again, throttled)
+    assert not plan.queues.meta and ledger.counts["deleted"] == 1
+    assert [(f["rel"], f["detail"]) for f in ledger.failures.first][1:] == [
+        ("b", AGAIN), ("d", AGAIN)]
 
 
 def test_the_delete_command_takes_its_limits_and_no_link_option() -> None:

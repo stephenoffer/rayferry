@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "rayferry"
 dynamic = ["version"]
-description = "Copy, move and sync files between clouds, buckets and disks with every machine in a Ray cluster."
+description = "Copy, move, sync, check, convert and stage files across clouds, buckets and disks with every machine in a Ray cluster."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"

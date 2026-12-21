@@ -142,7 +142,7 @@ These work with every command, including `scan`, `check`, `hash`, `rewrite` and 
 
 | Option | Meaning |
 |---|---|
-| `--include GLOB` | Only paths that match. Repeat it to allow several patterns. |
+| `--include GLOB` | Only paths that match. Repeat it to allow several patterns. Only what begins with the text before the first `*`, `?` or `[` is listed. |
 | `--exclude GLOB` | Skip paths that match. Repeatable, and it wins over `--include`. |
 | `--min-size SIZE`, `--max-size SIZE` | Only files in this range. Units are binary: `512`, `64K`, `1.5G`, `10MiB`. |
 | `--min-age AGE`, `--max-age AGE` | Only files last modified at least, or at most, this long ago: `30s`, `15m`, `2h`, `7d`, `1w`. |
@@ -383,7 +383,8 @@ it is written. Archives are read whole: one over 1 GiB fails. A rerun unpacks ev
 again.
 
 `rayferry compact SRC DST` joins the files of each folder that are of one kind into fewer,
-in the same folder of DST, named `part-00000` and on with their extensions:
+in the same folder of DST. Each is named for its place and for the files in it, such as
+`part-00000-1f2e3d4c.parquet`: the 8 hexadecimal digits change if any of its files does.
 
 | Files | Joined |
 |---|---|
@@ -392,9 +393,11 @@ in the same folder of DST, named `part-00000` and on with their extensions:
 | JSON Lines, text (`.txt`), logs (`.log`) | One after another, compressed as they were, each ending with a line break. |
 
 Other files are left out: copy them with `rayferry copy`. `--max-size 64M` picks out the
-small files, the ones worth joining. A rerun writes only outputs that are missing or older than
-one of their files by more than a second. A file added with a time older than its group's output, as `cp -p` and
-`rsync -t` keep, is not noticed: run with `--overwrite always` after such a copy.
+small files, the ones worth joining. A rerun writes only the outputs whose files changed, whatever
+the files' times. A file added in the middle of a folder moves the files after it into other
+outputs, and those are written again too. Once an output is written, the one it replaces is
+deleted, and so are outputs numbered past the last, after files were deleted from SRC: every row
+is in one output. Only names of that pattern, for this `--name` and kind of file, are deleted.
 
 With `--replace`, each file is deleted once its output is written, and outputs are named for
 the files in them: `part-` and 16 hexadecimal digits that change if any of those files does.
@@ -406,7 +409,7 @@ output's files when run again with the same `--state-dir`, without joining them 
 |---|---|---|
 | `--target-size SIZE` | `1G` | End an output once it holds this much. At most `1G`. |
 | `--name NAME` | `shard`, `part` | What outputs are called before their number. |
-| `--overwrite if-different\|always\|never` | `if-different` | `always` writes every output again; `never` leaves any that is there. |
+| `--overwrite if-different\|always\|never` | `if-different` | `always` writes every output again; `never` leaves any that is there, and, for `compact`, any of its number. |
 | `--replace` | | `compact`: delete each file from SRC once its output is written, as `move` does. |
 | `--compression C`, `--level N` | | `compact`: for the Parquet files it writes. |
 | `--dst-opt`, `--dry-run` | | As for `map`. |

@@ -109,6 +109,15 @@ class FileMeta:
     special: str = ""  # non-empty: not copied, and why (fifo, archived, name-too-long, ...)
 
 
+def past(prefix: str) -> str | None:
+    """A key after every key that begins with prefix, and before every other key after them."""
+    head = prefix.rstrip(chr(0x10FFFF))
+    if not head:
+        return None
+    nxt = ord(head[-1]) + 1
+    return head[:-1] + chr(0xE000 if 0xD800 <= nxt <= 0xDFFF else nxt)  # no surrogate halves
+
+
 _TEXT = ("json", "xml", "csv", "yaml", "javascript", "x-sh", "toml", "sql")
 _ARCHIVE = ("zip", "gzip", "x-tar", "x-bzip2", "x-7z-compressed", "zstd", "x-xz", "x-rar")
 _COLUMNAR = (".parquet", ".orc", ".arrow", ".feather", ".avro", ".npy", ".npz", ".safetensors")
@@ -252,6 +261,9 @@ STILL_THERE = "the source has it, or may"  # a mirror's delete, not done: not a 
 # An earlier attempt's delete, not done: the version it copied is no longer at the destination.
 # Not a failure either: a run that lists that version still at the source copies it again.
 NO_COPY = "kept: its copy is not at the destination"
+# A delete the store throttled: not done, and handed back to be sent again at the pace the
+# dispatcher sets once it has heard. Recorded as a failure only if it never got through.
+AGAIN = "throttled by the store: not deleted yet"
 RESTORING = "already being restored"  # an archived object someone had asked for already
 
 

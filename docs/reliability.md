@@ -23,7 +23,7 @@ of files your filters now leave out wait for a run that includes them.
 | Event | Response |
 |---|---|
 | Timeout, dropped connection, 5xx | Retries with random, growing waits, when listing as when copying: 8 attempts, within 10 minutes. |
-| Throttling (429, 503 SlowDown) | Waits as long as the store asks, if that is within those 10 minutes, and when copying sends that store fewer requests. |
+| Throttling (429, 503 SlowDown) | Waits as long as the store asks, if that is within those 10 minutes, and when copying sends that store fewer requests. The names a store throttles in a batch delete go back to be sent again at that lower rate, up to 10 times for a batch of which none got through. |
 | More than 20% of a node's requests failing | Pauses the node, then gives it one piece of work at a time until one goes well. Throttling doesn't count: that is about the store. |
 | A worker or node is lost, or a node loses a mount | The work runs again elsewhere. Parts already uploaded are kept. |
 | Out of memory | Lowers that node's memory estimate at once and runs the work again. |
@@ -110,7 +110,7 @@ file inside the source is reported and left where it is, because that file is mo
 
 Content type, encoding and user metadata are kept between object stores, also for empty files, and
 S3 object tags [if you ask](stores.md#s3). A file from a disk is stored with the content type its
-name implies, as `index.html` is `text/html`, and so is what `pack`, `convert` and `map` write. A
+name implies, as `index.html` is `text/html`, and so is what `pack`, `unpack`, `convert` and `map` write. A
 name without a known extension sets none. Between filesystems, the modification time is kept to the
 nanosecond, and so are the permission bits, without setuid and setgid.
 

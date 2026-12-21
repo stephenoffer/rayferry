@@ -12,7 +12,18 @@ import pytest
 from rayferry import worker
 from rayferry.backends.base import partly
 from rayferry.backends.posixfs import Posix
-from rayferry.meta import Classified, FileMeta, Kind, Op, OpKind, OpResult, Outcome, Scope, Spec
+from rayferry.meta import (
+    AGAIN,
+    Classified,
+    FileMeta,
+    Kind,
+    Op,
+    OpKind,
+    OpResult,
+    Outcome,
+    Scope,
+    Spec,
+)
 from rayferry.worker import Ctx, Meter, Pace, PhaseError, TokenBucket, patiently
 
 
@@ -86,25 +97,41 @@ def test_a_delete_for_an_earlier_attempt_looks_at_the_copies_first(tmp_path: Pat
     assert sorted(p.name for p in (tmp_path / "s").iterdir()) == ["cut", "lost"]
 
 
-def test_a_delete_partly_done_tries_again_only_what_is_left(
-        monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(worker, "retry_delay", lambda *_: 0.0)
+def partly_deleting(kind: Kind) -> tuple[Ctx, list[dict[str, str | None]]]:
+    """A store whose first delete leaves b, and keeps c as changed."""
     asked: list[dict[str, str | None]] = []
 
     def delete(old: dict[str, str | None]) -> dict[str, str]:
         asked.append(dict(old))
         if len(asked) == 1:
-            raise partly(TimeoutError("SlowDown"), {"b": "2"}, {"c": "changed"})
+            raise partly(TimeoutError("busy"), {"b": "2"}, {"c": "changed"})
         return {}
 
     src = SimpleNamespace(endpoint="s3://s", delete=delete,
-                          classify=lambda exc: Classified(Kind.THROTTLED, Scope.ENDPOINT))
-    x = Ctx(cast(Any, None), cast(Any, src), cast(Any, src), Meter(), Pace(math.inf))
-    spent = tuple(FileMeta(rel, 1, version=v) for rel, v in (("a", "1"), ("b", "2"), ("c", "3")))
-    r = worker._delete(0, Op(OpKind.DELETE, spent=spent), x)
+                          classify=lambda exc: Classified(kind, Scope.ENDPOINT))
+    return Ctx(cast(Any, None), cast(Any, src), cast(Any, src), Meter(), Pace(math.inf)), asked
+
+
+SPENT = tuple(FileMeta(rel, 1, version=v) for rel, v in (("a", "1"), ("b", "2"), ("c", "3")))
+
+
+def test_a_delete_partly_done_tries_again_only_what_is_left(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(worker, "retry_delay", lambda *_: 0.0)
+    x, asked = partly_deleting(Kind.TRANSIENT)
+    r = worker._delete(0, Op(OpKind.DELETE, spent=SPENT), x)
     assert asked == [{"a": "1", "b": "2", "c": "3"}, {"b": "2"}]
-    assert r.kept == (("c", "changed"),) and x.meter.throttled
+    assert r.kept == (("c", "changed"),) and x.meter.transient == 1
     assert x.meter.stats[("s3://s", "d", "")].s == 1  # what the store did delete, when it did
+
+
+def test_what_a_store_throttled_goes_back_to_be_paced() -> None:
+    """Retried inside the unit, 13 units held their keys for 18 s while S3's estimate fell from
+    3,500 keys a second to 840: 100,000 deletes took 171 s."""
+    x, asked = partly_deleting(Kind.THROTTLED)
+    r = worker._delete(0, Op(OpKind.DELETE, spent=SPENT), x)
+    assert asked == [{"a": "1", "b": "2", "c": "3"}]
+    assert dict(r.kept) == {"b": AGAIN, "c": "changed"} and x.meter.throttled
 
 
 def test_a_part_that_comes_back_short_is_not_written() -> None:

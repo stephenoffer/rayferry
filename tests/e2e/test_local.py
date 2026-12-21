@@ -566,6 +566,47 @@ def test_compact_joins_a_folder_and_replace_deletes_what_it_joined(tmp_path: Pat
                   for r in pq.read_table(p).to_pylist()) == list(range(60))
 
 
+def test_a_compact_rerun_keeps_every_row_once_as_files_come_and_go(tmp_path: Path) -> None:
+    """Without --replace. A file added in the middle moves the files after it into other
+    outputs, whatever its time, and files deleted leave fewer outputs. After each rerun every
+    row is in one output. An earlier --replace run's output, named otherwise, stays."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    (src / "d").mkdir(parents=True)
+
+    def put(name: str, mtime: float) -> None:  # about 300 KB: four of them fill an output
+        p = src / "d" / f"{name}.jsonl"
+        p.write_text("".join(f'{{"f": "{name}", "i": {i}}}\n' for i in range(12_000)))
+        os.utime(p, (mtime, mtime))
+
+    def lines(paths: Any) -> list[str]:
+        return sorted(line for p in paths for line in p.read_text().splitlines())
+
+    def check() -> dict[str, Any]:
+        s = rayferry.compact(str(src), str(dst), target_size=1 << 20)
+        assert s["failed"] == 0
+        assert lines(p for p in (dst / "d").glob("part-*.jsonl") if p != kept) == lines(
+            (src / "d").glob("*.jsonl"))
+        return s
+
+    for i in range(7):
+        put(f"f{i}", 1_000_000 + i)
+    kept = dst / "d" / "part-0123456789abcdef.jsonl"
+    assert check()["outputs"] == 2
+    kept.write_text('{"from": "an earlier compact --replace"}\n')
+    put("f1b", 2_000_000)  # newer than every output: f3 moves to the second
+    check()
+    put("f1c", 500)  # older than every output, as cp -p leaves it
+    check()
+    assert len(list((dst / "d").glob("part-*.jsonl"))) == 4  # three, and the earlier one
+    (src / "d" / "f0.jsonl").unlink()
+    (src / "d" / "f1.jsonl").unlink()  # one output fewer
+    check()
+    assert len(list((dst / "d").glob("part-*.jsonl"))) == 3
+    s = check()
+    assert (s["outputs"], s["same"]) == (0, 7)  # nothing changed, so nothing written
+    assert kept.read_text() == '{"from": "an earlier compact --replace"}\n'
+
+
 def test_map_of_a_function_keeps_what_it_returns(tmp_path: Path) -> None:
     """A function defined anywhere, shipped to the nodes; with no destination, what it
     returns is the result."""

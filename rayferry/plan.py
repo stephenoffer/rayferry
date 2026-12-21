@@ -9,6 +9,7 @@ import os
 import time
 from collections import deque
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, cast
 
 import pyarrow as pa
@@ -18,6 +19,8 @@ from rayferry.crc import crc32c_combine
 from rayferry.ledger import Ledger, Rows
 from rayferry.maps import parts
 from rayferry.meta import (
+    AGAIN,
+    BATCHED,
     NO_COPY,
     RESTORING,
     STILL_THERE,
@@ -184,7 +187,8 @@ class Plan:
                            mtime=max(m.mtime for m in g.members))  # what it reads, and when
             if g.offsets:
                 self.layout[g.rel] = g
-            self.queues.push(Op(OpKind.MAP, out, members=g.members))
+            self.queues.push(Op(OpKind.MAP, out, members=g.members,
+                                attrs=(("last", "1"),) if g.last else ()))
         self.gathered = []
 
     def _add_large(self, f: FileMeta) -> None:
@@ -275,6 +279,8 @@ class Plan:
 
     def outcome(self, op: Op, r: OpResult) -> None:
         self.worked += r.outcome is Outcome.DONE
+        if op.kind in BATCHED and r.outcome is Outcome.DONE:
+            op, r = self._paced(op, r)
         if op.kind is OpKind.DELETE:
             self._deleted(op, r)
         elif op.kind is OpKind.UNDELETE:
@@ -527,18 +533,32 @@ class Plan:
         if outcome:
             self.ledger.settled(large.meta, outcome, detail)
 
-    def _left(self, what: str, part: int, o: Outcome) -> bool:
-        """Count one more try that ended this way. False once there were too many. For want of
-        valid credentials, one counts only if anything was done since the last: while nothing
-        works anywhere, it says nothing of this file, and the run stops before long."""
+    def _paced(self, op: Op, r: OpResult) -> tuple[Op, OpResult]:
+        """Keys of a batch the store throttled go back in the queue as a batch of their own,
+        and what was done settles now. A batch throttled whole counts toward giving up; one
+        that got some keys through does not."""
+        again = {rel for rel, why in r.kept if why == AGAIN}
+        rest = tuple(f for f in op.spent if f.rel not in again)
+        if not again or not (len(rest) > sum(why != AGAIN for _, why in r.kept) or self._left(
+                min(again), -2, Outcome.RETRY, MAX_LOSSES)):
+            return op, r  # what never got through is recorded as failed, AGAIN its reason
+        self.queues.meta.append(replace(op, spent=tuple(f for f in op.spent if f.rel in again)))
+        return replace(op, spent=rest), replace(r, kept=tuple(
+            (rel, why) for rel, why in r.kept if why != AGAIN))
+
+    def _left(self, what: str, part: int, o: Outcome, most: int = 0) -> bool:
+        """Count one more try that ended this way. False once there were too many: most, or
+        else as many as such an end allows. For want of valid credentials, one counts only if
+        anything was done since the last: while nothing works anywhere, it says nothing of this
+        file, and the run stops before long."""
         key = (what, part, o)
         if o is Outcome.DENIED:
             if self.denied.get(key) == self.worked:
                 return True
             self.denied[key] = self.worked
         self.tries[key] = self.tries.get(key, 0) + 1
-        return self.tries[key] <= (
-            MAX_LOSSES if o in (Outcome.LOST, Outcome.DENIED) else MAX_TRIES)
+        return self.tries[key] <= (most or (
+            MAX_LOSSES if o in (Outcome.LOST, Outcome.DENIED) else MAX_TRIES))
 
     def _again(self, f: FileMeta, detail: str, part: int = 0, o: Outcome = Outcome.RETRY) -> bool:
         """Whether to try this file (or part) once more. If not, it is recorded as failed."""
