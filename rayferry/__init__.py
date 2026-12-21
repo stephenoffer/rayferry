@@ -162,8 +162,9 @@ def delete(
 ) -> dict[str, Any]:
     """Delete every file under uri that the filters select, and return the run summary.
 
-    The whole listing comes first: with more than max_delete files, nothing is deleted. Each
-    file is deleted only as it was listed: one changed or written since stays, and says so.
+    Files are deleted as they are listed. With max_delete the whole listing comes first, and
+    with more than max_delete files nothing is deleted. Each file is deleted only as it was
+    listed: one changed or written since stays, and says so.
     Links are not followed, nor deleted. Empty directories of a local disk stay. Deletes are
     sent at the rate the store takes, as copies are. dry_run lists and counts, and deletes
     nothing. What went, or would go, is listed in removed.parquet in the state directory.
@@ -375,7 +376,7 @@ def map(
     dst: str | None = None,
     *,
     fn: Callable[..., Any] | str | None = None,
-    lambda_function: str | None = None,
+    lambda_function: Callable[..., Any] | str | None = None,
     args: dict[str, str] | None = None,
     suffix: str = "",
     replace_extension: bool = False,
@@ -414,7 +415,11 @@ def map(
     with the event S3 Batch Operations sends (schema 2.0, one task, args as userArguments), so
     that a function written for it works unchanged. Its resultString goes in results.parquet; a
     TemporaryFailure is tried again later, and a PermanentFailure fails the object. Invocations
-    go at the rate the function takes, slowing down for TooManyRequestsException.
+    go at the rate the function takes, slowing down for TooManyRequestsException. Or the
+    function's handler, handler(event, context), as a function or "module:function": it is run
+    on the cluster's own nodes with that event, many at once in each process, and with each
+    node's credentials. A throttle it meets (HTTP 429 or 503) is waited out, and TryAgain has
+    the object tried again.
     """
     from rayferry.maps import endpoint
     from rayferry.meta import MapJob
@@ -422,14 +427,22 @@ def map(
     if (fn is None) == (lambda_function is None):
         raise ValueError("map needs a function: fn, or lambda_function, not both")
     if lambda_function is not None:
-        if not LAMBDA_ARN.fullmatch(lambda_function):
-            raise ValueError(f"not the ARN of a Lambda function: {lambda_function!r}")
+        kw = tuple(sorted((args or {}).items()))
+        if isinstance(lambda_function, str) and lambda_function.startswith("arn:"):
+            if not LAMBDA_ARN.fullmatch(lambda_function):
+                raise ValueError(f"not the ARN of a Lambda function: {lambda_function!r}")
+            job = MapJob(lambda_function, f"lambda://{lambda_function.split(':')[6]}", kw)
+        elif isinstance(lambda_function, str) and ":" not in lambda_function:
+            raise ValueError(f"lambda_function {lambda_function!r} must be an ARN, or "
+                             "module:function for its handler")
+        elif not (isinstance(lambda_function, str) or callable(lambda_function)):
+            raise ValueError("lambda_function must be an ARN, or a handler")
+        else:
+            job = MapJob(lambda_function, endpoint(lambda_function), kw, handler=True)
         if dst is not None or suffix or replace_extension:
             raise ValueError("a Lambda function writes where it likes: give it no destination")
         if not src.startswith("s3://"):
             raise ValueError("a Lambda function is given S3 objects: the source must be S3")
-        name = lambda_function.split(":")[6]
-        job = MapJob(lambda_function, f"lambda://{name}", tuple(sorted((args or {}).items())))
     else:
         if isinstance(fn, str) and ":" not in fn:
             raise ValueError(f"fn {fn!r} must be module:function")
@@ -903,10 +916,12 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         route = make_route(source, target, move, server_side)
         if reads and not mapping:
             route = replace(route, job=command, algos=algos, restore=restore_as)
+        if purge:
+            route = replace(route, job="delete")
         if mapping:
-            route = replace(route, job="lambda" if map_job.remote else (
+            route = replace(route, job="lambda" if map_job.invoked else (
                 "map" if map_job.writes else "apply"), map=map_job)
-            if map_job.remote:  # its invocations are the requests to pace
+            if map_job.invoked:  # its invocations are the requests to pace
                 route = replace(route, dst_ep=map_job.endpoint, dst_net=True)
         dst_posix = local_root(dst_spec) is not None
         key_prefix = roots.dst if dst_posix else target.prefix
@@ -958,7 +973,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
             if not disp.nodes:
                 raise TransferError("no node passed preflight: " + "; ".join(
                     problems or ["none answered"]))
-            if purge:
+            if purge and (max_delete is not None or dry_run):  # the whole listing first
                 sync.purge(disp, max_delete)
             elif undoing:
                 sync.undelete(disp)

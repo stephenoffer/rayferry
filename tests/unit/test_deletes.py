@@ -2,6 +2,9 @@
 
 import errno
 import os
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,7 +18,7 @@ from rayferry.backends import open_backend
 from rayferry.backends.base import CHANGED, aside, delete_each
 from rayferry.backends.fsspec_ import Fsspec
 from rayferry.backends.posixfs import Posix
-from rayferry.backends.s3 import S3
+from rayferry.backends.s3 import S3, SINGLE_DELETES
 from rayferry.meta import Classified, FileMeta, Kind, Spec
 
 
@@ -220,32 +223,75 @@ def keys(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "test")
 
 
-def test_s3_is_sent_the_etag_of_each_object() -> None:
-    """The local test servers ignore it, so check what is asked of the real one."""
-    store = s3()
-    with Stubber(store.client) as stub:
-        stub.add_response("delete_objects", {"Errors": [
-            {"Key": "p/b", "Code": "PreconditionFailed", "Message": "no match"},
-            {"Key": "p/c", "Code": "AccessDenied", "Message": "held"}]}, {
-                "Bucket": "b", "Delete": {"Quiet": True, "Objects": [
-                    {"Key": "p/a", "ETag": '"1"'}, {"Key": "p/b", "ETag": '"2"'},
-                    {"Key": "p/c", "ETag": '"3"'}, {"Key": "p/any"}]}})
-        kept = store.delete({"a": '"1"', "b": '"2"', "c": '"3"', "any": None})
-    assert kept == {"b": CHANGED, "c": "AccessDenied: held"}
+class Deletes:
+    """S3's DeleteObject, as far as a delete goes: what each key was sent with, and S3's answer
+    by key. Its requests come from many threads at once."""
+
+    def __init__(self, answers: dict[str, str], wait: float = 0.0) -> None:
+        self.answers, self.sent, self.lock = answers, dict[str, dict[str, Any]](), threading.Lock()
+        self.status = {"PreconditionFailed": 412, "SlowDown": 503, "AccessDenied": 403,
+                       "NoSuchKey": 404}
+        self.wait, self.out, self.most = wait, 0, 0  # seconds each takes; how many at once
+
+    def delete_object(self, Bucket: str, Key: str, **kw: Any) -> dict[str, Any]:
+        with self.lock:
+            self.sent[Key] = kw
+            self.out += 1
+            self.most = max(self.most, self.out)
+        time.sleep(self.wait)
+        with self.lock:
+            self.out -= 1
+        if code := self.answers.get(Key):
+            raise ClientError({"Error": {"Code": code, "Message": "no"}, "ResponseMetadata": {
+                "HTTPStatusCode": self.status[code]}}, "DeleteObject")
+        return {}
+
+
+def aws_deletes(answers: dict[str, str]) -> tuple[S3, Deletes]:
+    store, fake = s3(), Deletes(answers)
+    store.client = cast(Any, fake)
+    return store, fake
+
+
+def test_s3_deletes_each_key_only_as_the_version_listed() -> None:
+    """A request a key, each with its ETag as If-Match: S3 throttled DeleteObjects of 1,000 keys,
+    with ETags or without, and not single deletes. The local test servers ignore If-Match, so
+    check what is asked of the real one."""
+    store, fake = aws_deletes({"p/b": "PreconditionFailed", "p/c": "AccessDenied",
+                               "p/gone": "NoSuchKey"})
+    kept = store.delete({"a": '"1"', "b": '"2"', "c": '"3"', "any": None, "gone": '"4"'})
+    assert kept.keys() == {"b", "c"} and kept["b"] == CHANGED and "AccessDenied" in kept["c"]
+    assert fake.sent == {"p/a": {"IfMatch": '"1"'}, "p/b": {"IfMatch": '"2"'},
+                         "p/c": {"IfMatch": '"3"'}, "p/any": {}, "p/gone": {"IfMatch": '"4"'}}
 
 
 def test_s3_keys_throttled_alone_are_all_that_is_left_to_delete() -> None:
-    """DeleteObjects answers SlowDown key by key. Sent whole again, the batch counted every key
+    """S3 answers SlowDown request by request. Sent whole again, a batch counted every key
     against S3's limit once more."""
-    store = s3()
-    with Stubber(store.client) as stub:
-        stub.add_response("delete_objects", {"Errors": [
-            {"Key": "p/b", "Code": "SlowDown", "Message": "slow"},
-            {"Key": "p/c", "Code": "PreconditionFailed", "Message": "no match"}]})
-        with pytest.raises(ClientError) as err:
-            store.delete({"a": '"1"', "b": '"2"', "c": '"3"'})
+    store, _ = aws_deletes({"p/b": "SlowDown", "p/c": "PreconditionFailed"})
+    with pytest.raises(ClientError) as err:
+        store.delete({"a": '"1"', "b": '"2"', "c": '"3"'})
     assert (getattr(err.value, "left"), getattr(err.value, "kept")) == (  # noqa: B009
         {"b": '"2"'}, {"c": CHANGED})
+
+
+def test_s3_deletes_no_more_keys_at_once_than_a_process_sends_fast() -> None:
+    """A unit's threads each delete a batch: 64 keys at once each, four of them would overflow
+    the client's connections, for no more speed than 64 at once in all."""
+    store, fake = aws_deletes({})
+    fake.wait = 0.01
+    batches = [{f"{t}-{i}": None for i in range(200)} for t in range(4)]
+    with ThreadPoolExecutor(4) as pool:
+        assert list(pool.map(store.delete, batches)) == [{}] * 4
+    assert len(fake.sent) == 800 and fake.most == SINGLE_DELETES
+
+
+def test_s3_refusing_every_key_refuses_the_batch() -> None:
+    """As DeleteObjects refused whole: the op fails, and a run without the right to delete
+    stops, rather than reporting each key kept."""
+    store, _ = aws_deletes({"p/a": "AccessDenied", "p/b": "AccessDenied"})
+    with pytest.raises(ClientError, match="AccessDenied"):
+        store.delete({"a": '"1"', "b": '"2"'})
 
 
 def test_a_store_that_deletes_one_at_a_time_leaves_what_it_had_not_reached() -> None:

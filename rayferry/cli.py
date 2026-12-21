@@ -124,14 +124,15 @@ def _parser() -> argparse.ArgumentParser:
     u.add_argument("uri")
     u.add_argument("--dry-run", action="store_true", help="list and count, bring back nothing")
     m = sub.add_parser("map", help="give every file under SRC to a Python function, or every "
-                       "S3 object to an AWS Lambda function")
+                       "S3 object to an AWS Lambda function, on Lambda or here")
     m.add_argument("src")
     m.add_argument("dst", nargs="?", help="where the bytes the function returns are written")
     how = m.add_mutually_exclusive_group(required=True)
     how.add_argument("--fn", metavar="MODULE:FUNCTION",
                      help="a function every node can import, called fn(data, meta, **args)")
-    how.add_argument("--lambda", dest="lambda_function", metavar="ARN",
-                     help="a Lambda function, invoked with the event S3 Batch Operations sends")
+    how.add_argument("--lambda", dest="lambda_function", metavar="ARN|MODULE:FUNCTION",
+                     help="a Lambda function, invoked with the event S3 Batch Operations sends; "
+                          "or its handler, which every node can import, run here with it")
     m.add_argument("--arg", type=pair, action="append", default=[], metavar="KEY=VALUE",
                    help="a keyword argument for the function; a Lambda's userArguments")
     m.add_argument("--suffix", default="", help="added to each output's name")
@@ -210,7 +211,8 @@ def _parser() -> argparse.ArgumentParser:
     d = sub.add_parser("delete", help="delete everything under URI that the filters select")
     d.add_argument("uri")
     d.add_argument("--max-delete", type=int, metavar="N",
-                   help="delete nothing if there are more than N files")
+                   help="list everything first, and delete nothing if there are more than "
+                   "N files")
     d.add_argument("--dry-run", action="store_true", help="list and count, delete nothing")
     for c in (k, h, w, r, u, m, v, pk, cp, un, d):
         c.add_argument("--state-dir", help="where run state goes (a path or URI)")
