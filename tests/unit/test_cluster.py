@@ -75,14 +75,15 @@ def test_a_small_nodes_units_are_sized_so_its_slots_can_fill_it() -> None:
     assert node.unit_cap(("rx", "tx")) == 0.9 * 1.6e9 / 4
 
 
-def test_a_node_runs_at_most_one_unit_per_cpu() -> None:
+def test_a_node_runs_at_most_a_few_units_more_than_its_cpus() -> None:
     """Copies inside a store claim 1/64 of a CPU: by CPU alone a 32-CPU node would start
-    thousands of worker processes."""
+    thousands of worker processes. One a CPU left a function in Python at 70-86% of the CPUs:
+    a unit holds its process's one interpreter, and waits on reads."""
     node = cluster.new_node(cluster.NodeInfo("n", 32, 1e11, ""), None,
                             cluster.Preflight(ok=True, nic_bps=1.6e9, mem_limit=10**11))
-    node.running, node.held = 31, 0.5
+    node.running, node.held = 39, 0.5
     assert node.takes(0.0)
-    node.running = 32
+    node.running = 40
     assert not node.takes(0.0)
 
 
@@ -94,9 +95,9 @@ def test_a_node_with_every_unit_slot_taken_is_held_back_by_estimates_too_low_to_
     node = cluster.new_node(cluster.NodeInfo("n", 8, 1e11, ""), None,
                             cluster.Preflight(ok=True, nic_bps=1.6e9, mem_limit=10**11))
     node.res["rx"].cap = 0.36e9
-    node.running = 7
+    node.running = node.slots() - 1
     assert node.held_back(("rx", "disk_w")) == set()  # a free slot: a unit can still be sent
-    node.running = 8
+    node.running = node.slots()
     assert node.held_back(("rx", "disk_w")) == {"rx", "disk_w"}
     node.res["rx"].cap = cluster.UNIT_SHARE * node.res["proc"].cap  # each unit fills a process
     assert node.held_back(("rx", "disk_w")) == {"disk_w"}

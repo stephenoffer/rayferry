@@ -253,7 +253,7 @@ class Dispatcher:
         # Near the end, units of slow ops hold fewer, half as many as the node's slots could
         # fill it with: one sent late runs to the end, and ones on a few nodes leave the others
         # idle. Not copies inside a store, which wait on it alone: fewer at once copy less.
-        fewest = min(1.0, 2 * node.shares() / max(node.cpu, 1.0)) if (
+        fewest = min(1.0, 2 * node.shares() / node.slots()) if (
             target < TARGET and not (route.copy and not route.copy_bytes)) else 1.0
         out += [files_candidate(q, i, route, model, target, budget, proc, most, rates, fewest)
                 for i in range(len(LIMITS)) if q.count[i]]
@@ -521,7 +521,7 @@ class Dispatcher:
                 continue  # the last: over --max-gbps
             busy = set(map(id, flight.refs.values()))
             spare = [n for n in self.nodes.values() if n.alive and (alone or id(n) not in busy)
-                     and n.running < n.cpu and n.held + flight.unit.num_cpus <= n.limit
+                     and n.running < n.slots() and n.held + flight.unit.num_cpus <= n.limit
                      and n.mem_held + flight.unit.memory <= n.mem_limit()
                      and flight.unit.num_cpus <= self._left()
                      and flight.unit.threads <= n.threads
@@ -692,7 +692,7 @@ class Dispatcher:
                 step(f"node {node.id[:8]} {dim}", r, admitted, node.sig,
                       hard=retrans if dim == "tx" else None,  # what a node resends, it sent
                       blocked=dim in node.blocked, measured=measured.get(dim, 0.0),
-                      units=node.users.get(dim, 0), lag=1,
+                      units=node.users.get(dim, 0), lag=1, owns=dim == "cpu",
                       running=started.get(node.id, {}).get(dim, 0.0))
                 binding |= r.binding
             mem = node.res["mem"]

@@ -99,7 +99,7 @@ class Resource:
     def tick(self, admitted: float, sig: Signal, hard: float | None = None,
              remote: bool = False, measured: float | None = None, units: int = 2,
              blocked: bool = False, running: float | None = None, lag: int = 0,
-             smooth: bool = False) -> str:
+             smooth: bool = False, owns: bool = False) -> str:
         """One control step from this second's admitted demand and its congestion signal.
 
         `admitted` is what the dispatcher let run against this estimate; `measured`, where a
@@ -164,7 +164,11 @@ class Resource:
             if running is not None:
                 expected = min(expected, running)
             delivering = max(measured, sum(recent) / len(recent)) >= BINDING * min(old, expected)
-        cut = sig.congested and not self.cooldown and units > 1
+        # owns: a slowdown is this estimate's only where its counter shows it busy. A node's
+        # CPUs are as many as they were: under, units use less than they said, and a pack's
+        # ops slowed by a full card had its CPUs' estimate cut from 28.8 to the 12 they used.
+        cut = sig.congested and not self.cooldown and units > 1 and (
+            not owns or measured >= BINDING * old)
         why = ""
         if hard is not None:
             base = measured if unknown else old

@@ -23,6 +23,10 @@ from rayferry.roots import local_root, sample
 
 RATES = ("rx", "tx", "disk_r", "disk_w")
 UNIT_SHARE = 8  # at its estimates a node runs at least this many units: fine grain to pack
+# Units a node runs at most, for each CPU: each is a worker process, and 160 of them starting at
+# once on a node overran EC2's credential service. One a CPU left a function in Python on 8 nodes
+# at 70-86% of their CPUs: a unit holds its process's one interpreter, and waits on reads.
+SLOTS = 1.25
 LOSSY = 0.02  # more retransmits than this above a path's usual share mean congestion
 
 log = logging.getLogger("rayferry")
@@ -151,16 +155,19 @@ class Node:
         return {k: r.cap for k, r in self.res.items()}
 
     def takes(self, now: float) -> bool:
-        """Whether it can run another unit. At most one per CPU: each is a worker process, and
-        160 of them starting at once on a node overran EC2's credential service; up to 32
-        threads a unit give the rest of the concurrency."""
-        return (self.alive and self.running < self.cpu and self.held < self.limit - 1e-9
+        """Whether it can run another unit: no more than its slots, and up to 32 threads a unit
+        give the rest of the concurrency."""
+        return (self.alive and self.running < self.slots() and self.held < self.limit - 1e-9
                 and self.breaker.allows(now, self.running))
 
     def describe(self) -> str:
         caps = " ".join(f"{k} {self.res[k].cap:.3g}" for k in (*RATES, "cpu"))
         return (f"{self.id[:8]} held {self.held:.2f}/{self.limit:.1f} running {self.running} "
                 f"breaker {self.breaker.level} {caps}")
+
+    def slots(self) -> int:
+        """Units it may run at once: SLOTS a CPU."""
+        return max(1, int(SLOTS * self.cpu))
 
     def shares(self) -> float:
         """Units that share each estimate of the node at least: UNIT_SHARE, for fine grain to
@@ -179,7 +186,7 @@ class Node:
         unit may be sized for a share of each, and from one below the hardware it is too
         small to fill it, with no slot for another. Eight units of 8 CPUs filled a node at 80%
         of an estimate a quarter of its card's speed, and it never grew."""
-        if self.running < self.cpu:
+        if self.running < self.slots():
             return set()
         return {d for d in dims if self.res[d].cap / self.shares() < self.res["proc"].cap}
 
