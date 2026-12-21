@@ -13,6 +13,7 @@ import os
 import re
 import time
 from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -886,7 +887,12 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
                          "nothing archived out of reach")
     if command == "rewrite" and not (target.network and target.can_copy_from(source)):
         raise ValueError(STORES_THAT_COPY)
-    mode = cluster.connect()
+    # S3 says where each bucket is while Ray connects. From a driver in another region the
+    # question is redirected, which took a quarter of a second each.
+    with ThreadPoolExecutor(2) as pool:
+        told = [pool.submit(_with_region, *each) for each in (
+            (source, src_opts), (target, dst_opts))]
+        mode = cluster.connect()
     if mapping and callable(map_job.fn):  # once, for every unit to fetch
         import ray
 
@@ -894,7 +900,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     elif mapping:
         map_job = replace(map_job, run=os.urandom(8).hex())
     given = dst_opts  # what shapes an upload: a region found here does not, so none is redone
-    src_opts, dst_opts = _with_region(source, src_opts), _with_region(target, dst_opts)
+    src_opts, dst_opts = (found.result() for found in told)
     src_spec, dst_spec = Spec(roots.src, src_opts), Spec(roots.dst, dst_opts)
     source, target = open_backend(src_spec), open_backend(dst_spec)
     where = Spec(_normalize(state_dir) if state_dir else default_dir(src_spec, dst_spec) + (
