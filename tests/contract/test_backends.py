@@ -190,8 +190,6 @@ def test_a_file_from_a_disk_is_stored_as_the_type_its_name_says(store: Backend,
                                                                  tmp_path: Path) -> None:
     """Uploads from a disk carried no type, so S3 served every one as binary/octet-stream, and so
     were the files that pack, unpack, convert and map write. Whole, empty and in parts alike."""
-    if store.caps.dirs:
-        pytest.skip("a filesystem keeps no content type")
     site, big = tmp_path / "site", tmp_path / "big"
     site.mkdir()
     big.mkdir()
@@ -208,14 +206,16 @@ def test_a_file_from_a_disk_is_stored_as_the_type_its_name_says(store: Backend,
     def kind(rel: str, end: int | None = None) -> str | None:
         return store.read(rel, 0, end, None)[1].get("content_type")
 
-    assert [kind("index.html"), kind("empty.html"), kind("big.html", 1)] == ["text/html"] * 3
+    kept = not store.caps.dirs  # a filesystem keeps no type: there the files come back bare
+    html, tar = ("text/html", "application/x-tar") if kept else (None, None)
+    assert [kind("index.html"), kind("empty.html"), kind("big.html", 1)] == [html] * 3
     assert kind("rows.csv.gz") != "text/csv"
     pack(str(site), f"{store.spec.uri}/packed", name="site", dst_options=there,
          state_dir=str(tmp_path / "packing"))
-    assert kind("packed/site-000000.tar") == "application/x-tar"
+    assert kind("packed/site-000000.tar") == tar
     unpack(f"{store.spec.uri}/packed", f"{store.spec.uri}/unpacked", src_options=there,
            dst_options=there, state_dir=str(tmp_path / "unpacking"))
-    assert kind("unpacked/index.html") == "text/html"
+    assert kind("unpacked/index.html") == html
 
 
 @every()

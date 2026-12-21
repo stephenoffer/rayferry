@@ -597,7 +597,8 @@ def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
         known = f.crc32c if x.unit.verify and f.version else None  # for the store to check
         _, crc = _piped(x, f, 0, None, lambda body, attrs: x.meter.timed(
             x.dst, "w", tkey, f.size, cast(Pipes, x.dst).write_from, f.rel, body,
-            typed(f.rel, f.attrs, attrs), f, x.unit.no_clobber, known))
+            typed(f.rel, f.attrs, attrs, named=x.src.caps.dirs), f,
+            x.unit.no_clobber, known))
         return OpResult(i, Outcome.DONE, crc32c=crc)
     # Nothing to read in an empty file, unless its attributes are still to come, as from S3.
     bare = f.size == 0 and f.version and (f.attrs or not (x.src.network and x.dst.network))
@@ -606,7 +607,8 @@ def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     _compare(f, crc, x)
     _unchanged(f, x)
     x.meter.timed(x.dst, "w", tkey, len(data), x.dst.write, f.rel, data,
-                  typed(f.rel, f.attrs, attrs), f, x.unit.no_clobber, crc)
+                  typed(f.rel, f.attrs, attrs, named=x.src.caps.dirs), f,
+                  x.unit.no_clobber, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc)
 
 
@@ -662,7 +664,7 @@ def _start(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     if fresh.size < LIMITS[-1]:  # it shrank, and is copied whole
         return OpResult(i, Outcome.DONE, meta=fresh)
     # Kept for the end too: Azure sets them as it commits the blocks.
-    attrs = tuple(sorted(typed(f.rel, fresh.attrs or f.attrs).items()))
+    attrs = tuple(sorted(typed(f.rel, fresh.attrs or f.attrs, named=x.src.caps.dirs).items()))
     upload = x.meter.timed(x.dst, "u", "start", 0, x.dst.mpu_start, f.rel, dict(attrs), fresh,
                            x.unit.verify)
     return OpResult(i, Outcome.DONE, etag=upload, meta=fresh, attrs=attrs)
@@ -759,7 +761,8 @@ def _execute(i: int, op: Op, x: Ctx, bucket: TokenBucket) -> OpResult:
 def _stream(f: FileMeta, x: Ctx) -> int | None:
     """Sequential ranges into a destination that has no multipart upload."""
     dst, meter = x.dst, x.meter
-    writer = meter.timed(dst, "u", "open", 0, dst.open_write, f.rel, typed(f.rel, f.attrs), f)
+    writer = meter.timed(dst, "u", "open", 0, dst.open_write, f.rel,
+                         typed(f.rel, f.attrs, named=x.src.caps.dirs), f)
     crc: int | None = 0 if x.unit.verify else None
     try:
         for off in range(0, f.size, STREAM_CHUNK):

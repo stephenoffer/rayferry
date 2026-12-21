@@ -297,9 +297,11 @@ def named_type(rel: str) -> dict[str, str]:
     return {"content_type": kind} if kind and not encoding else {}
 
 
-def typed(rel: str, *attrs: Attrs | Iterable[tuple[str, str]]) -> dict[str, str]:
-    """The attributes to write a file with: the source's, over the type its name implies."""
-    out = named_type(rel)
+def typed(rel: str, *attrs: Attrs | Iterable[tuple[str, str]], named: bool) -> dict[str, str]:
+    """The attributes to write a file with: the source's, over the type its name implies if
+    named. Named from a filesystem, which keeps no type; an object store's object keeps its own,
+    or none, as when the store copies it."""
+    out = named_type(rel) if named else {}
     for layer in attrs:
         out.update(dict(layer))
     return out
