@@ -64,7 +64,8 @@ large files keep to it as well as many small ones. A copy made inside an object 
 because the data never crosses your network.
 
 Each task also reserves the memory it will need: 160 MiB for its worker process, and about twice the
-data its threads hold at once. A copy made inside a store holds no data, so its task reserves 160
+data its threads hold at once. A thread that writes a file while it reads it holds about 10 MiB,
+whatever the file's size. A copy made inside a store holds no data, so its task reserves 160
 MiB plus about 1.4 MiB a connection, rounded up to 256 or 512 MiB. Large files are sent in parts
 sized to the node. Some stores demand large parts for very large files, 4 GB for a file of 40 TB on
 S3 for example. If no node has the memory for one, that file fails and says so.

@@ -6,7 +6,38 @@ import rayferry
 summary = rayferry.transfer("s3://source/data", "/mnt/nvme/data", verify="checksum")
 ```
 
-`transfer(src, dst, **options)` does what the command line does and returns the summary as a dict.
+`transfer(src, dst, **options)` does what `rayferry copy` does, what `move` does with
+`move=True`, and what `sync` does with `mirror=True`. It returns [the summary](#the-summary) as a
+dict. Every other command has a function of its own, which returns its summary too:
+
+| Function | Does what this does | Counts in the summary |
+|---|---|---|
+| `check(src, dst, checksum=False)` | `rayferry check` | `missing`, `different`, `extra` and `same` |
+| `hashes(uri, algos=("crc32c",))` | `rayferry hash` | the rows of `hashes.parquet`, as `hashed` |
+| `rewrite(uri, options={...})` | `rayferry rewrite --set` | `files` rewritten, and `same` for those already as asked |
+| `restore(uri, days=7, tier="bulk")` | `rayferry restore` | `restoring`, `already_restoring` and `same` |
+| `undelete(uri)` | `rayferry undelete` | `undeleted` |
+| `delete(uri, max_delete=None)` | `rayferry delete` | `deleted` |
+| `map(src, dst=None, fn=..., args=None, suffix="", replace_extension=False)` | `rayferry map --fn`. `fn` is a function, which is shipped to every node, or `"module:function"`. | `mapped` |
+| `map(src, lambda_function=ARN, args=None)` | `rayferry map --lambda` | `mapped` |
+| `convert(src, dst, to=..., compression="", level=None, row_group_size=None, max_side=None, split_size=256 MiB)` | `rayferry convert` | `mapped` |
+| `pack(src, dst, target_size=1 GiB, name="shard")` | `rayferry pack` | `mapped`, and what it wrote as `outputs` |
+| `compact(src, dst, target_size=1 GiB, name="part", compression="", level=None, replace=False)` | `rayferry compact` | `mapped` and `outputs` |
+| `unpack(src, dst)` | `rayferry unpack` | `mapped` and `outputs` |
+| `stage(src, dst, overwrite="if-different", verify="size")` | `rayferry stage`: `dst` is a directory on every node's own disk | each node's summary under `nodes`, by IP address, and their totals |
+
+Besides their own, they all take the filters (`include`, `exclude`, `min_size`, `max_size`,
+`min_age`, `max_age` and `files_from`), `src_options`, `state_dir`, `max_cpus` and
+`max_connections`, and all but `stage` take `progress`. Some take more, all described under
+[Options](#options):
+
+- `dry_run`: all but `check` and `hashes`.
+- `symlinks`: all but `rewrite`, `restore`, `undelete` and `delete`.
+- `dst_options`: those with a destination, except `stage`.
+- `overwrite`: `map`, `convert`, `pack`, `compact` and `stage`.
+
+A function given to `map` raises `rayferry.TryAgain` to have a file tried again.
+
 If Ray is already initialized it uses that session. Otherwise it joins a running cluster, or starts
 Ray on this machine.
 
@@ -18,7 +49,7 @@ All are keyword-only. Those with a command-line twin behave [the same way](cli.m
 |---|---|---|
 | `move` | `False` | Delete each source file once its copy is safe. |
 | `mirror` | `False` | What `sync` does. Can't be combined with `move`. |
-| `max_delete` | `None` | With `mirror`, delete nothing if more files than this would go. |
+| `max_delete` | `None` | With `mirror`, and for `delete`, delete nothing if more files than this would go. |
 | `overwrite` | `"if-different"` | Or `"never"`, `"always"`. |
 | `verify` | `"size"` | Or `"checksum"`. |
 | `server_side` | `"auto"` | Or `"never"` or `"always"`, as `--server-side`. |

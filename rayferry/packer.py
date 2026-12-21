@@ -13,11 +13,12 @@ import math
 from collections import deque
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
-from itertools import islice
+from itertools import islice, takewhile
 
-from rayferry.backends.base import POOL, Caps, MiB
-from rayferry.meta import FileMeta, Op, OpKind
+from rayferry.backends.base import POOL, Caps, GiB, MiB
+from rayferry.meta import BATCHED, FileMeta, MapJob, Op, OpKind
 from rayferry.model import Model
+from rayferry.pipe import HELD
 
 KiB = 1024
 LIMITS = (64 * KiB, MiB, 16 * MiB, 256 * MiB)  # queues 0-3 hold whole files below these sizes
@@ -30,12 +31,24 @@ MAX_THREADS = 32
 COPY_THREADS = 128  # an op that moves no bytes here only waits on the store's reply
 MAX_FILES = 5000
 MAX_META = 16  # one thread each: a slow request holds up no more than 15 others
+DELETE_SHARE = 4  # units of deletes that fill a store's estimate between them
+DELETE_UNIT = 1.0  # seconds a unit of deletes runs, its threads each deleting batch after batch
 OVERHEAD = 160 * MiB  # a worker process before any data: 130-150 MiB measured
 CONNECTION = 1.4 * MiB  # a thread and its connection, where no data passes through it, for
 CONNECTIONS = 220  # so many: threads past that share what the others have allocated
 STREAM_CHUNK = 64 * MiB  # what a STREAM op reads and writes at a time
+CHECK_PIECE = 256 * MiB  # a larger file is checked in pieces of this size, side by side
 _STREAMED = (OpKind.FILE, OpKind.PART, OpKind.STREAM)
 _SERVER = (OpKind.COPY, OpKind.COPY_PART, OpKind.RENAME)
+PIPED_FROM = MiB  # a smaller file comes in a read or two: there is nothing to overlap
+
+
+def op_size(op: Op) -> int:
+    """The bytes an op reads: its range, or its whole file. A restore reads none."""
+    if op.kind in (OpKind.PART, OpKind.COPY_PART, OpKind.CHECK, OpKind.HASH, OpKind.RESTORE) or (
+            op.kind is OpKind.MAP and op.end):  # a part of a line file that convert splits
+        return op.end - op.start
+    return op.file.size if op.file else 0
 
 
 def queue_of(size: int) -> int:
@@ -62,6 +75,12 @@ def footprint(threads: int, held: int) -> int:
     read back, and the one at its peak a third."""
     return OVERHEAD + int(held * (1.5 * threads + 1) if held else (
         min(threads, CONNECTIONS) * CONNECTION))
+
+
+def held_by(peak: int, threads: int, size: float) -> float:
+    """What footprint() says each thread held, per byte of the file it was given, of a unit
+    whose memory peaked at `peak`: footprint(threads, size * held_by(...)) == peak."""
+    return max(0, peak - OVERHEAD) / (1.5 * threads + 1) / max(size, 1.0)
 
 
 def memory_for(threads: int, held: int) -> int:
@@ -97,42 +116,105 @@ class Route:
     copy_bytes: bool  # copies still move bytes through the node (POSIX kernel copies)
     rename: bool  # same-filesystem rename (moves only)
     caps: Caps  # destination limits
+    piped: bool = False  # reads go to their writes as they arrive (rayferry.pipe)
+    job: str = "copy"  # or "check" (both ends are read) or "hash" (the source is): no writes
+    algos: tuple[str, ...] = ()  # hash: the digests to make
+    restore: tuple[int, str] = (0, "")  # restore: days readable, and the tier
+    map: MapJob | None = None  # map, apply and lambda: what each file is given to
 
     @property
     def name(self) -> str:
         return "rename" if self.rename else ("server-side" if self.copy else "streamed")
 
 
-def op_cost(op: Op, route: Route, model: Model) -> tuple[float, float, int, int, int, int]:
-    """(seconds, CPU seconds, bytes through the node, bytes held in memory, source requests,
-    destination requests)."""
+def pipes(op: Op, size: int, piped: bool) -> bool:
+    """Whether this op's read goes to its write as it arrives, on a route where they can. Not a
+    whole file that has no version: its size is only a guess until it has been read."""
+    return piped and size >= PIPED_FROM and (op.kind is OpKind.PART or (
+        op.kind is OpKind.FILE and op.file is not None and bool(op.file.version)))
+
+
+Requests = tuple[tuple[str, float], ...]  # ("endpoint|r" or "endpoint|w", requests)
+OpCost = tuple[float, float, int, int, Requests]
+
+
+def op_cost(op: Op, route: Route, model: Model) -> OpCost:
+    """(seconds, CPU seconds, bytes through the node, bytes held in memory, requests to each
+    store's class of reads or writes)."""
     meta = op.file
     tkey = meta.type_key if meta else ""
-    size = op.end - op.start if op.kind in (OpKind.PART, OpKind.COPY_PART) else (
-        meta.size if meta else 0)
+    size = op_size(op)
+    src_r, dst_w = f"{route.src_ep}|r", f"{route.dst_ep}|w"
+    if op.kind is OpKind.CHECK:  # a chunk at a time from one end, then the other
+        chunk = min(size, STREAM_CHUNK)
+        n = max(1, math.ceil(size / STREAM_CHUNK)) if size else 0
+        tr, cr = model.predict(route.src_ep, "r", tkey, chunk)
+        td, cd = model.predict(route.dst_ep, "r", tkey, chunk)
+        return (tr + td) * max(n, 1), (cr + cd) * max(n, 1), size, chunk, (
+            (src_r, n), (f"{route.dst_ep}|r", n))
+    if op.kind is OpKind.HASH:  # a chunk at a time, digested as it is read
+        chunk = min(size, STREAM_CHUNK)
+        n = max(1, math.ceil(size / STREAM_CHUNK)) if size else 0
+        t, c = model.predict(route.src_ep, "r", hash_key(tkey, op.algos), chunk)
+        return t * max(n, 1), c * max(n, 1), size, chunk, ((src_r, n),)
     if op.kind in _STREAMED:
         chunk = min(size, STREAM_CHUNK) if op.kind is OpKind.STREAM else size
         chunks = size / chunk if chunk else 1.0
         tr, cr = model.predict(route.src_ep, "r", tkey, chunk)
         tw, cw = model.predict(route.dst_ep, "w", tkey, chunk)
+        if pipes(op, size, route.piped):  # the write starts with the read's first bytes
+            first, _ = model.predict(route.src_ep, "r", tkey, 0)
+            return max(tr, first + tw), cr + cw, size, min(size, HELD), ((src_r, 1), (dst_w, 1))
         n = math.ceil(chunks)
-        return (tr + tw) * chunks, (cr + cw) * chunks, size, chunk, n if size else 0, n
+        return ((tr + tw) * chunks, (cr + cw) * chunks, size, chunk,
+                ((src_r, n if size else 0), (dst_w, n)))
     if op.kind in _SERVER:
         t, c = model.predict(route.dst_ep, "c", tkey, size)
         moved = size if route.copy_bytes and op.kind is not OpKind.RENAME else 0
-        return t, c, moved, 0, 1, 1
-    if op.kind is OpKind.DELETE:
-        t, c = model.predict(route.src_ep, "m", "", 0)
-        return t, c, 0, 0, 1, 0
-    t, c = model.predict(route.dst_ep, "m", "", 0)
-    return t, c, 0, 0, 0, 1
+        return t, c, moved, 0, ((src_r, 1), (dst_w, 1))
+    if op.kind in BATCHED:
+        return delete_cost(op, route, model)
+    if op.kind is OpKind.MAP:
+        return map_cost(size, tkey, route, model, len(op.members) or 1)
+    if op.kind is OpKind.RESTORE:  # one request that changes the object
+        t, c = model.predict(route.src_ep, "u", "restore", 0)
+        return t, c, 0, 0, ((f"{route.src_ep}|w", 1),)
+    if op.kind is OpKind.START:  # the source is looked at again first
+        th, ch = model.predict(route.src_ep, "m", "head", 0)
+        t, c = model.predict(route.dst_ep, "u", "start", 0)
+        return th + t, ch + c, 0, 0, ((src_r, 1), (dst_w, 1))
+    name, n = ("finalize", len(op.parts)) if op.kind is OpKind.FINALIZE else ("abort", 0)
+    t, c = model.predict(route.dst_ep, "u", name, n)
+    return t, c, 0, 0, ((dst_w, 1),)
 
 
-def threads_for(cost: tuple[float, float, int, int, int, int], n_ops: int, mem_budget: float,
-                proc_cap: float, most: int = COPY_THREADS) -> int:
+def batch_key(op: Op) -> str:
+    """The type key a batch's keys are timed under: a delete's, or an undelete's."""
+    return "undelete" if op.kind is OpKind.UNDELETE else ""
+
+
+def delete_cost(op: Op, route: Route, model: Model) -> OpCost:
+    """A store counts each key of a delete as a request that changes it. A move's deletes are
+    at its source, after looking at the copies if an earlier attempt sent them; a mirror's at
+    its destination, after looking at the source."""
+    keys = len(op.spent)
+    at, looked = (route.dst_ep, route.src_ep) if op.mirror else (route.src_ep, route.dst_ep)
+    t, c = model.predict(at, "d", batch_key(op), keys)
+    reqs: Requests = ((f"{at}|w", keys),)
+    if op.mirror:
+        tl, cl = model.predict(looked, "m", "lookup", keys)
+        t, c, reqs = t + tl, c + cl, (*reqs, (f"{looked}|r", 1))
+    elif op.check:  # 16 at a time
+        th, ch = model.predict(looked, "m", "head", 0)
+        t, c, reqs = t + th * keys / 16, c + ch * keys, (*reqs, (f"{looked}|r", keys))
+    return t, c, 0, 0, reqs
+
+
+def threads_for(cost: OpCost, n_ops: int, mem_budget: float, proc_cap: float,
+                most: int = COPY_THREADS) -> int:
     """Threads that keep ~0.7 of a core busy on ops of this cost, within the memory and
     per-process ceilings, and `most`."""
-    seconds, cpu, nbytes, held, _, _ = cost
+    seconds, cpu, nbytes, held, _ = cost
     k = min(0.7 * seconds / max(cpu, 1e-6), threads_in(mem_budget, held))
     if nbytes:
         k = min(k, proc_cap * seconds / nbytes)
@@ -149,19 +231,18 @@ class Cost:
     cpu: float = 0.0
     moved: int = 0
     held: int = 0  # the most one op holds in memory
-    src_reqs: int = 0
-    dst_reqs: int = 0
+    reqs: dict[str, float] = field(default_factory=dict)  # by "endpoint|r" or "endpoint|w"
 
-    def add(self, cost: tuple[float, float, int, int, int, int], times: int = 1) -> None:
-        t, c, b, held, rs, rd = cost
+    def add(self, cost: OpCost, times: int = 1) -> None:
+        t, c, b, held, reqs = cost
         self.n += times
         self.total += t * times
         self.longest = max(self.longest, t)
         self.cpu += c * times
         self.moved += b * times
         self.held = max(self.held, held)
-        self.src_reqs += rs * times
-        self.dst_reqs += rd * times
+        for key, n in reqs:
+            self.reqs[key] = self.reqs.get(key, 0.0) + n * times
 
 
 def cost_of(ops: Iterable[Op], route: Route, model: Model) -> Cost:
@@ -184,9 +265,64 @@ class Candidate:
     ops: list[Op] = field(default_factory=list)  # filled when the unit is taken
 
 
-def byte_dims(route: Route) -> tuple[str, str]:
-    """The node resources a route's bytes pass through: in, then out."""
-    return "rx" if route.src_net else "disk_r", "tx" if route.dst_net else "disk_w"
+READERS = 16  # a group's files are read, and an archive's written, this many at a time
+UNPACKED = 256 << 10  # the size an archive's files are guessed at, to count their writes
+
+
+def map_cost(size: int, tkey: str, route: Route, model: Model, n: int = 1) -> OpCost:
+    """A file given to a map's function: read whole, the function run on it in the thread, and
+    what it returns written. A group's n files are read READERS at a time, and an archive's
+    files written so. A Lambda function is one request, and moves nothing here."""
+    job = route.map
+    assert job is not None
+    if job.remote:
+        t, c = model.predict(job.endpoint, "w", tkey, size)
+        return t, c, 0, 0, ((f"{job.endpoint}|w", 1),)
+    out, held = model.map_ratios(job.endpoint, min(queue_of(size), len(LIMITS) - 1))
+    tr, cr = model.predict(route.src_ep, "r", tkey, size // n)
+    tf, cf = model.predict(job.endpoint, "f", tkey, size)
+    reqs: Requests = ((f"{route.src_ep}|r", n),)
+    tr, cr = tr * n / min(n, READERS), cr * n
+    if not job.writes:
+        return tr + tf, cr + cf, size, int(size * held), reqs
+    k = max(1, size // UNPACKED) if job.unpacks else 1
+    tw, cw = model.predict(route.dst_ep, "w", tkey, int(size * out) // k)
+    return (tr + tf + tw * k / min(k, READERS), cr + cf + cw * k, size, int(size * held),
+            (*reqs, (f"{route.dst_ep}|w", k)))
+
+
+def hash_key(tkey: str, algos: tuple[str, ...]) -> str:
+    """The model's key for reads that are digested as they arrive: they cost more CPU."""
+    return f"{tkey}#{'+'.join(algos)}"
+
+
+ONE_SIDED = ("hash", "restore", "apply", "lambda")  # jobs that write nothing at the destination
+MAPS = ("map", "apply", "lambda")  # rayferry map: to a destination, or results alone, or Lambda
+MAP_MOST = GiB  # a larger file is more than a unit's memory budget holds, read whole
+
+
+def byte_dims(route: Route) -> tuple[str, ...]:
+    """The node resources a route's bytes pass through: in, then out. A check reads the same
+    bytes at both ends instead, each through its own: rx twice for two stores. A hash only
+    reads, and a restore or a Lambda function only asks."""
+    src = "rx" if route.src_net else "disk_r"
+    if route.job in ONE_SIDED:
+        return (src,)
+    if route.job == "check":
+        return src, "rx" if route.dst_net else "disk_r"
+    return src, "tx" if route.dst_net else "disk_w"
+
+
+def dst_side(route: Route) -> str:
+    """The class of requests a route's ops ask of its destination."""
+    return "r" if route.job == "check" else "w"
+
+
+def store_bytes(route: Route) -> tuple[str, ...]:
+    """The stores' byte estimates a route's bytes count against, in byte_dims' order."""
+    src = f"{route.src_ep}|r|bytes"
+    return (src,) if route.job in ONE_SIDED else (
+        src, f"{route.dst_ep}|{dst_side(route)}|bytes")
 
 
 def candidate(queue: int, cost: Cost, threads: int, route: Route, model: Model) -> Candidate:
@@ -197,14 +333,11 @@ def candidate(queue: int, cost: Cost, threads: int, route: Route, model: Model) 
     demand = {"cpu": cost.cpu / seconds}
     if cost.moved:
         rate = cost.moved / seconds
-        for dim in byte_dims(route):
-            demand[dim] = rate
-        demand[f"{route.src_ep}|r|bytes"] = rate
-        demand[f"{route.dst_ep}|w|bytes"] = rate
-    if cost.src_reqs:
-        demand[f"{route.src_ep}|r|ops"] = cost.src_reqs / seconds
-    if cost.dst_reqs:
-        demand[f"{route.dst_ep}|w|ops"] = cost.dst_reqs / seconds
+        for key in (*byte_dims(route), *store_bytes(route)):
+            demand[key] = demand.get(key, 0.0) + rate  # a check of a store against itself: 2x
+    for key, n in cost.reqs.items():
+        if n:
+            demand[f"{key}|ops"] = n / seconds
     return Candidate(queue, cost.n, threads, seconds, demand, memory_for(threads, cost.held))
 
 
@@ -214,14 +347,19 @@ def slow(cand: Candidate, times: float) -> Candidate:
                    demand={k: v / times for k, v in cand.demand.items()})
 
 
-def tightest(cand: Candidate, caps: dict[str, float]) -> tuple[float, str]:
-    """The unit's largest share of a node estimate, and which resource that is."""
-    return max(((cand.demand.get(d, 0.0) / caps[d], d) for d in NODE_DIMS
-                if 0 < caps.get(d, math.inf) < math.inf), default=(0.0, ""))
-
-
 def num_cpus(cand: Candidate, cpu: float, caps: dict[str, float]) -> float:
-    return ladder(cpu * tightest(cand, caps)[0], cpu)
+    """The CPUs the unit will use, as its share of the node's CPU estimate. What it moves
+    through the node's network card and disk is held to their estimates by the dispatcher
+    (short_of). Reserving its largest share of any of them instead, rounded up the ladder, held
+    every CPU of a node while its card was at 80%: S3 to a local disk, in tests/sim.py."""
+    cap = caps.get("cpu", math.inf)
+    return ladder(cpu * cand.demand.get("cpu", 0.0) / cap if 0 < cap < math.inf else 0.0, cpu)
+
+
+def short_of(cand: Candidate, caps: dict[str, float], used: dict[str, float]) -> set[str]:
+    """The node estimates without room for the unit. A node running nothing takes any one."""
+    return {d for d in NODE_DIMS if used.get(d, 0.0) > 0
+            and caps.get(d, math.inf) - used[d] < cand.demand.get(d, 0.0)}
 
 
 def alignment(cand: Candidate, caps: dict[str, float], used: dict[str, float]) -> float | None:
@@ -293,7 +431,7 @@ class Queues:
         self._heap: list[tuple[int, str]] = []
 
     def push(self, op: Op, front: bool = False) -> None:
-        size = op.file.size if op.file else 0
+        size = op_size(op)
         q = min(queue_of(size), len(LIMITS) - 1)
         (self.files[q].appendleft if front else self.files[q].append)(op)
         self.count[q] += 1
@@ -302,7 +440,7 @@ class Queues:
     def take(self, q: int, n: int) -> list[Op]:
         ops = [self.files[q].popleft() for _ in range(n)]
         self.count[q] -= n
-        self.bytes[q] -= sum(op.file.size if op.file else 0 for op in ops)
+        self.bytes[q] -= sum(op_size(op) for op in ops)
         return ops
 
     def reheap(self, rel: str) -> None:
@@ -328,8 +466,10 @@ def files_candidate(queues: Queues, q: int, route: Route, model: Model, target: 
                     mem_budget: float, proc_cap: float, most: int = COPY_THREADS) -> Candidate:
     """A whole-file unit from queue q, costed from the queue's average file: O(1)."""
     count, head = queues.count[q], queues.files[q][0]
-    meta = head.file
-    sample = Op(head.kind, replace(meta, size=queues.bytes[q] // count) if meta else None)
+    meta, size = head.file, queues.bytes[q] // count
+    # A check's or a hash's bytes are its range: without one the sample was free, and the first
+    # two units took every file of a check between them.
+    sample = replace(head, file=replace(meta, size=size) if meta else None, start=0, end=size)
     one = op_cost(sample, route, model)
     k = threads_for(one, count, mem_budget, proc_cap, most)
     seconds = one[0] * model.unit_scale(q)
@@ -350,7 +490,7 @@ def take_files(queues: Queues, cand: Candidate, route: Route, model: Model,
     budget = 1.5 * cand.n * queues.bytes[q] / max(queues.count[q], 1)
     n, total = 0, 0
     for op in itertools.islice(queues.files[q], cand.n):
-        size = op.file.size if op.file else 0
+        size = op_size(op)
         if n and total + size > budget:
             break
         n, total = n + 1, total + size
@@ -362,10 +502,49 @@ def take_files(queues: Queues, cand: Candidate, route: Route, model: Model,
     return real
 
 
-def meta_candidate(queues: Queues, route: Route, model: Model,
-                   most: int = COPY_THREADS) -> Candidate:
-    ops = list(islice(queues.meta, MAX_META))
-    cand = candidate(META, cost_of(ops, route, model), min(MAX_META, most), route, model)
+def meta_candidate(queues: Queues, route: Route, model: Model, most: int = COPY_THREADS,
+                   caps: dict[str, float] | None = None) -> Candidate:
+    """The next metadata ops, one a thread: deletes, or the others, never both, as uploads wait
+    for their starts."""
+    if queues.meta[0].kind in BATCHED:
+        return deletes_candidate(queues, route, model, most, caps or {})
+    ops = list(islice(takewhile(lambda op: op.kind not in BATCHED, queues.meta),
+                      min(MAX_META, most)))
+    cand = candidate(META, cost_of(ops, route, model), len(ops), route, model)
+    cand.ops = ops
+    return cand
+
+
+def deletes_candidate(queues: Queues, route: Route, model: Model, most: int,
+                      caps: dict[str, float]) -> Candidate:
+    """Deletes for a unit that asks their store for a DELETE_SHARE of what it is estimated to
+    take, at most, and runs about DELETE_UNIT seconds: no more keys than that share takes in that
+    time. A thread deleting 1,000 keys at a time asks S3 for some 1,800 a second, of the 3,500 it
+    takes: 16 such asked for 29,000, and one alone left the estimate half used, which it could
+    then never grow past. A batch is split where one alone would ask for more. Units sized by
+    their threads alone took every key waiting, 30,000, and ran for ten seconds while the
+    others found nothing to take: a move deleted 2,300 keys a second where S3 takes 3,500."""
+    head = queues.meta[0]
+    at = route.dst_ep if head.mirror else route.src_ep
+    room = caps.get(f"{at}|w|ops", math.inf) / DELETE_SHARE
+    p = model.params(at, "d", batch_key(head))
+    if p.beta * room < 1:  # k keys at a time, as k / (a + beta k) keys a second, within room
+        k = max(1, int(room * p.a / (1 - p.beta * room)))
+        if k < len(head.spent):
+            queues.meta.popleft()
+            queues.meta.extendleft(reversed([replace(head, spent=head.spent[i:i + k])
+                                             for i in range(0, len(head.spent), k)]))
+    most = min(most, MAX_META)
+    ops: list[Op] = []
+    keys, seconds = 0, 0.0
+    for op in takewhile(lambda op: op.kind is head.kind, queues.meta):
+        t = op_cost(op, route, model)[0]
+        if ops and (keys + len(op.spent) > room * DELETE_UNIT or seconds + t > most * DELETE_UNIT):
+            break
+        ops.append(op)
+        keys, seconds = keys + len(op.spent), seconds + t
+    threads = max(1, min(most, len(ops), int(seconds / DELETE_UNIT)))
+    cand = candidate(META, cost_of(ops, route, model), threads, route, model)
     cand.ops = ops
     return cand
 

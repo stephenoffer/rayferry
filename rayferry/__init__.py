@@ -1,7 +1,11 @@
-"""rayferry: copy or move files between storage systems on Ray, adapting to the hardware."""
+"""rayferry: bulk jobs over files in any store, on every node of a Ray cluster, adapting to the
+hardware: copy, move, sync and stage, and check, hash, delete, rewrite, restore, map, convert,
+pack and compact."""
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import logging
 import math
@@ -13,7 +17,10 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 __version__ = "0.1.0"
-__all__ = ["TransferError", "transfer"]
+__all__ = ["TransferError", "TryAgain", "check", "compact", "convert", "delete", "hashes", "map",
+           "pack", "restore", "rewrite", "stage", "transfer", "undelete", "unpack"]
+
+from rayferry.meta import TryAgain
 
 log = logging.getLogger("rayferry")
 
@@ -58,14 +65,15 @@ def _roots(src: str, dst: str, src_kind: str, folder: bool = False) -> Roots:
     return Roots(src, dst, single)
 
 
-def _overlaps(source: Any, target: Any, own: dict[str, Any], mirror: bool,
+def _overlaps(source: Any, target: Any, own: dict[str, Any], mirror: bool, itself: bool = False,
               ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """What to leave out of the source, and where in the destination nothing may be written:
-    each other, where one root lies inside the other, and this run's own files."""
+    each other, where one root lies inside the other, and this run's own files. itself: the
+    two are one place, as rewrite asks."""
     from rayferry.roots import within
 
     into, outer = within(target, source), within(source, target)
-    if into == "" or outer == "":
+    if (into == "" or outer == "") and not itself:
         raise ValueError("source and destination are the same place")
     if mirror and outer:  # from there, the source's own files are ones the source lacks
         raise ValueError("cannot sync: the source is inside the destination, so its own files "
@@ -125,20 +133,711 @@ def transfer(
     Re-running the same command resumes: the paired listing skips finished files and open
     multipart uploads continue from their recorded parts.
     """
+    return _run(src, dst, move=move, overwrite=overwrite, verify=verify, include=include,
+                exclude=exclude, symlinks=symlinks, server_side=server_side, max_gbps=max_gbps,
+                src_options=src_options, dst_options=dst_options, state_dir=state_dir,
+                profile=profile, dry_run=dry_run, abort_incomplete=abort_incomplete,
+                progress=progress, min_size=min_size, max_size=max_size, min_age=min_age,
+                max_age=max_age, files_from=files_from, max_cpus=max_cpus, mirror=mirror,
+                max_delete=max_delete, max_connections=max_connections, manifest=manifest)
+
+
+def delete(
+    uri: str,
+    *,
+    max_delete: int | None = None,
+    dry_run: bool = False,
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    src_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Delete every file under uri that the filters select, and return the run summary.
+
+    The whole listing comes first: with more than max_delete files, nothing is deleted. Each
+    file is deleted only as it was listed: one changed or written since stays, and says so.
+    Links are not followed, nor deleted. Empty directories of a local disk stay. Deletes are
+    sent at the rate the store takes, as copies are. dry_run lists and counts, and deletes
+    nothing. What went, or would go, is listed in removed.parquet in the state directory.
+    """
+    return _run(uri, "memory://rayferry-delete", command="delete", include=include,
+                exclude=exclude, symlinks="skip", src_options=src_options, state_dir=state_dir,
+                dry_run=dry_run, progress=progress, min_size=min_size, max_size=max_size,
+                min_age=min_age, max_age=max_age, files_from=files_from, max_cpus=max_cpus,
+                max_delete=max_delete, max_connections=max_connections)
+
+
+def check(
+    src: str,
+    dst: str,
+    *,
+    checksum: bool = False,
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    symlinks: str = "follow",
+    src_options: dict[str, str] | None = None,
+    dst_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Compare src with dst, change neither, and return the run summary. It counts the files dst
+    lacks as missing, those it has at another size or CRC32C as different, and those only it has
+    as extra, among what the filters select; each is in failures.parquet, with why. Pairs are
+    alike by size, and by CRC32C where both stores list one. With checksum, those are read at
+    both ends, at the rate each store takes, and compared by the CRC32C of their bytes.
+    """
+    return _run(src, dst, command="check", checksum=checksum, include=include,
+                exclude=exclude, symlinks=symlinks, src_options=src_options,
+                dst_options=dst_options, state_dir=state_dir, progress=progress,
+                min_size=min_size, max_size=max_size, min_age=min_age, max_age=max_age,
+                files_from=files_from, max_cpus=max_cpus, max_connections=max_connections)
+
+
+STORES_THAT_COPY = ("rewrite copies objects onto themselves inside a store that copies, with "
+                    "your credentials: S3 or Google Cloud Storage")
+
+
+def rewrite(
+    uri: str,
+    *,
+    options: dict[str, str],
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Copy every object under uri that the filters select onto itself, inside its store, with
+    options as transfer's dst_options take them: storage_class, sse, kms_key_id, acl on S3;
+    storage_class, kms_key on Google Cloud Storage. Return the run summary.
+
+    Each object is copied as it was listed, with its metadata: one changed since is left as it
+    is now, and says so. With storage_class alone, objects already in that class are left, so a
+    rerun picks up where one stopped; other options rewrite everything again. Objects over 5
+    GiB are copied in parts. Archived objects are left out (restore them first). In a versioned
+    bucket every old version stays, and is billed.
+    """
+    if not options:
+        raise ValueError("rewrite needs something to change: a storage class, encryption or ACL")
+    if not uri.startswith(("s3://", "gs://")):
+        raise ValueError(STORES_THAT_COPY)
+    return _run(uri, uri, command="rewrite", overwrite="always", server_side="auto",
+                dst_options=options, include=include, exclude=exclude, symlinks="skip",
+                src_options=src_options, state_dir=state_dir, dry_run=dry_run,
+                progress=progress, min_size=min_size, max_size=max_size, min_age=min_age,
+                max_age=max_age, files_from=files_from, max_cpus=max_cpus,
+                max_connections=max_connections)
+
+
+ALGOS = ("crc32c", *sorted(hashlib.algorithms_guaranteed - {"shake_128", "shake_256"}))
+
+
+def hashes(
+    uri: str,
+    *,
+    algos: Sequence[str] = ("crc32c",),
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    symlinks: str = "follow",
+    src_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Digest every file under uri that the filters select, and return the run summary.
+
+    hashes.parquet, in the state directory, gets a row a file: rel, size, mtime, version, and a
+    column of hex digests for each of algos (crc32c, or any of hashlib's, such as md5 and
+    sha256), with crc32c too wherever the store lists one. Files are read at the rate the store
+    takes, and digested as they arrive. A CRC32C the store lists is not read again, and for
+    CRC32C alone large files are read in pieces side by side. With no algos nothing is read:
+    the table is an inventory.
+    """
+    algos = tuple(dict.fromkeys(a.lower() for a in algos))
+    if unknown := [a for a in algos if a not in ALGOS]:
+        raise ValueError(f"unknown digest {', '.join(unknown)}: use any of {', '.join(ALGOS)}")
+    return _run(uri, "memory://rayferry-hash", command="hash", algos=algos, include=include,
+                exclude=exclude, symlinks=symlinks, src_options=src_options,
+                state_dir=state_dir, progress=progress, min_size=min_size, max_size=max_size,
+                min_age=min_age, max_age=max_age, files_from=files_from, max_cpus=max_cpus,
+                max_connections=max_connections)
+
+
+TIERS = ("bulk", "standard", "expedited")
+
+
+def restore(
+    uri: str,
+    *,
+    days: int = 7,
+    tier: str = "bulk",
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Ask for every archived object under uri that the filters select to be made readable,
+    and return the run summary. Objects readable already are counted as the same.
+
+    S3 (Glacier Flexible Retrieval, Deep Archive): a copy readable for `days`, ready in minutes
+    (expedited), hours (standard) or up to two days (bulk, the cheapest). Azure (archive tier):
+    the blob moves to the hot tier for good, at high priority for expedited. A copy run picks
+    the objects up once they are readable; until then it leaves them out, and says so.
+    """
+    tier = tier.lower()
+    if tier not in TIERS:
+        raise ValueError(f"tier must be one of {', '.join(TIERS)}, not {tier!r}")
+    if days < 1:
+        raise ValueError("days must be 1 or more")
+    return _run(uri, "memory://rayferry-restore", command="restore", restore_as=(days, tier),
+                include=include, exclude=exclude, min_size=min_size, max_size=max_size,
+                min_age=min_age, max_age=max_age, files_from=files_from, dry_run=dry_run,
+                src_options=src_options, symlinks="skip", state_dir=state_dir,
+                max_cpus=max_cpus, max_connections=max_connections, progress=progress)
+
+
+def undelete(
+    uri: str,
+    *,
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Bring back every deleted object under uri that the filters select, and return the run
+    summary. The age filters ask when it was deleted: max_age=3600 brings back what went in the
+    last hour.
+
+    S3 (a versioned bucket): the delete marker that hides an object is deleted, and the version
+    before it is the object again. Google Cloud Storage (soft delete on): the newest soft-deleted
+    generation is restored, unless a live object has its name. Azure (soft delete on): the blob
+    is undeleted, unless a live blob has its name.
+    """
+    return _run(uri, "memory://rayferry-undelete", command="undelete", include=include,
+                exclude=exclude, min_size=min_size, max_size=max_size, min_age=min_age,
+                max_age=max_age, files_from=files_from, dry_run=dry_run,
+                src_options=src_options, symlinks="skip", state_dir=state_dir,
+                max_cpus=max_cpus, max_connections=max_connections, progress=progress)
+
+
+LAMBDA_ARN = re.compile(r"arn:aws[a-z-]*:lambda:[a-z0-9-]+:\d{12}:function:[\w-]+(:[\w$-]+)?")
+
+
+def map(
+    src: str,
+    dst: str | None = None,
+    *,
+    fn: Callable[..., Any] | str | None = None,
+    lambda_function: str | None = None,
+    args: dict[str, str] | None = None,
+    suffix: str = "",
+    replace_extension: bool = False,
+    overwrite: str = "if-different",
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    symlinks: str = "follow",
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    dst_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Give every file under src that the filters select to fn, or every object to an AWS
+    Lambda function, and return the run summary. results.parquet, in the state directory, gets
+    a row a file done: its output's name, or what fn returned.
+
+    fn(data, meta, **args) gets the file's bytes and its FileMeta (rel, size, mtime, version).
+    Bytes it returns are written to dst as the file's output, named rel + suffix (with
+    replace_extension, in place of its extension and a compression extension after it); None
+    writes nothing; anything else is kept as text in results.parquet. It raises TryAgain to have
+    the file tried again later, and anything else to fail it, with its message. fn is a function,
+    shipped to every node, or "module:function", which every node must import: preflight checks.
+    Files are read whole: one over 1 GiB fails. Units are sized by what the function costs, as
+    learned: its time and CPU, the bytes it returns, and the memory it holds, per byte. A rerun
+    leaves files whose output is newer than they are; overwrite="always" does them all again.
+
+    lambda_function: the ARN of a Lambda function, invoked once for each object of an S3 src
+    with the event S3 Batch Operations sends (schema 2.0, one task, args as userArguments), so
+    that a function written for it works unchanged. Its resultString goes in results.parquet; a
+    TemporaryFailure is tried again later, and a PermanentFailure fails the object. Invocations
+    go at the rate the function takes, slowing down for TooManyRequestsException.
+    """
+    from rayferry.maps import endpoint
+    from rayferry.meta import MapJob
+
+    if (fn is None) == (lambda_function is None):
+        raise ValueError("map needs a function: fn, or lambda_function, not both")
+    if lambda_function is not None:
+        if not LAMBDA_ARN.fullmatch(lambda_function):
+            raise ValueError(f"not the ARN of a Lambda function: {lambda_function!r}")
+        if dst is not None or suffix or replace_extension:
+            raise ValueError("a Lambda function writes where it likes: give it no destination")
+        if not src.startswith("s3://"):
+            raise ValueError("a Lambda function is given S3 objects: the source must be S3")
+        name = lambda_function.split(":")[6]
+        job = MapJob(lambda_function, f"lambda://{name}", tuple(sorted((args or {}).items())))
+    else:
+        if isinstance(fn, str) and ":" not in fn:
+            raise ValueError(f"fn {fn!r} must be module:function")
+        if not (isinstance(fn, str) or callable(fn)):
+            raise ValueError("fn must be a function, or module:function")
+        if dst is None and (suffix or replace_extension):
+            raise ValueError("suffix names outputs: give a destination for them")
+        if replace_extension and not suffix:
+            raise ValueError("replace_extension needs a suffix to put in its place")
+        job = MapJob(fn, endpoint(fn), tuple(sorted((args or {}).items())), suffix,
+                     "ext" if replace_extension else "", writes=dst is not None)
+    return _run(src, dst or "memory://rayferry-map", command="map", map_job=job,
+                overwrite=overwrite, include=include, exclude=exclude, symlinks=symlinks,
+                src_options=src_options, dst_options=dst_options, state_dir=state_dir,
+                dry_run=dry_run, progress=progress, min_size=min_size, max_size=max_size,
+                min_age=min_age, max_age=max_age, files_from=files_from, max_cpus=max_cpus,
+                max_connections=max_connections)
+
+
+SPLIT = 256 << 20  # convert's parts of a line file: each is read whole, as map reads a file
+
+
+def convert(
+    src: str,
+    dst: str,
+    *,
+    to: str,
+    compression: str = "",
+    level: int | None = None,
+    row_group_size: int | None = None,
+    max_side: int | None = None,
+    split_size: int = SPLIT,
+    overwrite: str = "if-different",
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    symlinks: str = "follow",
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    dst_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Convert every file under src that the filters select and `to` reads into dst, one
+    output a file, and return the run summary. Files it does not read are left alone.
+
+    to: a table format (parquet, orc, arrow, csv, tsv, jsonl), read from CSV, TSV, JSON Lines,
+    Parquet, ORC, Arrow or Avro, compressed or not; a compression (gzip, bz2, xz, zstd, lz4,
+    brotli, uncompressed), byte for byte, of any file; or an image format (jpeg, png, webp),
+    from JPEG, PNG, WebP, GIF, BMP or TIFF. Each output is named as its file, with the new
+    extension in place of the old: a.csv.gz to a.parquet, or to a.csv.zst.
+
+    compression: within a Parquet, ORC or Arrow file; around a CSV, TSV or JSON Lines one.
+    level: of that compression, or of the recompression; an image's quality, 1 to 100.
+    row_group_size: rows in each Parquet row group. max_side: an image's longest side, in
+    pixels, kept in proportion. Line files (CSV, TSV, JSON Lines) over split_size bytes, and not
+    compressed, are converted in parts of it side by side, to name.partNNNNN.parquet and so on.
+    Each file or part is read whole: other files over 1 GiB fail. A rerun converts only files
+    changed since their output was written.
+    """
+    from rayferry.formats import IMAGES, TABLES, check, naming, reads
+    from rayferry.meta import MapJob
+
+    to = to.lower()
+    check(to, compression, level)
+    if to in IMAGES:
+        try:
+            import PIL  # noqa: F401 -- here, before the nodes find it missing file after file
+        except ImportError as exc:
+            raise ImportError("images need Pillow: pip install 'rayferry[images]'") from exc
+    if split_size < 1 << 20:
+        raise ValueError("split_size must be at least 1 MiB")
+    suffix, swap = naming(to, compression)
+    args = {"to": to, "compression": compression, "level": "" if level is None else str(level),
+            "row_group_size": str(row_group_size or ""), "max_side": str(max_side or "")}
+    job = MapJob("rayferry.formats:convert", f"fn://rayferry.formats.{to}",
+                 tuple(sorted((k, v) for k, v in args.items() if v)), suffix, swap,
+                 writes=True, split=split_size if to in TABLES else 0)
+    return _run(src, dst, command="convert", map_job=job, formats=reads(to), overwrite=overwrite,
+                include=include, exclude=exclude, symlinks=symlinks, src_options=src_options,
+                dst_options=dst_options, state_dir=state_dir, dry_run=dry_run,
+                progress=progress, min_size=min_size, max_size=max_size, min_age=min_age,
+                max_age=max_age, files_from=files_from, max_cpus=max_cpus,
+                max_connections=max_connections)
+
+
+GROUP = 1 << 30  # pack's and compact's outputs, and the most unpack reads whole
+
+
+def pack(
+    src: str,
+    dst: str,
+    *,
+    target_size: int = GROUP,
+    name: str = "shard",
+    overwrite: str = "if-different",
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    symlinks: str = "follow",
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    dst_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Pack every file under src that the filters select into tar shards in dst, as WebDataset
+    reads them, and return the run summary. Files go in sorted order into name-000000.tar and
+    on, a shard of about target_size bytes or 10,000 files, the files of a sample (the path up
+    to the first dot of the name) always in one shard. dst/index.parquet says where each file's
+    bytes begin in its shard. A rerun writes only shards that are missing, older than one of
+    their files, or of another size; adding a file moves the shards after it.
+    """
+    from rayferry.meta import MapJob
+
+    _grouped(target_size, name, overwrite)
+    job = MapJob("rayferry.shards:tar", "fn://rayferry.shards.tar", writes=True, gather="pack",
+                 target=target_size, name=name, overwrite=overwrite)
+    return _run(src, dst, command="pack", map_job=job, include=include, exclude=exclude,
+                symlinks=symlinks, src_options=src_options, dst_options=dst_options,
+                state_dir=state_dir, dry_run=dry_run, progress=progress, min_size=min_size,
+                max_size=max_size, min_age=min_age, max_age=max_age, files_from=files_from,
+                max_cpus=max_cpus, max_connections=max_connections)
+
+
+def compact(
+    src: str,
+    dst: str,
+    *,
+    target_size: int = GROUP,
+    name: str = "part",
+    compression: str = "",
+    level: int | None = None,
+    replace: bool = False,
+    overwrite: str = "if-different",
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    symlinks: str = "follow",
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    dst_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Join the files of each folder under src into fewer, of about target_size bytes or
+    10,000 files, in the same folder of dst, and return the run summary. Parquet files become
+    Parquet, compressed as compression says (snappy if not); their columns must match. Line
+    files (CSV, TSV, JSON Lines, text and logs) of one kind and compression become one of
+    them, a CSV's first line once. Outputs are named name-00000-<8 hexadecimal digits of their
+    files> with their files' extensions: a rerun writes only those whose files changed, then
+    deletes the outputs they replace, so every row is in one output. Other files are left
+    out: max_size picks the small ones. replace deletes each file from src once its output is
+    written, as a move does; outputs are then named name-<16 hexadecimal
+    digits of their files' names, sizes and times>, so a later run never writes over them.
+    """
+    from rayferry.formats import check
+    from rayferry.meta import MapJob
+    from rayferry.shards import JOINS
+
+    _grouped(target_size, name, overwrite)
+    check("parquet", compression, level)
+    args = {"compression": compression, "level": "" if level is None else str(level)}
+    job = MapJob("rayferry.shards:join", "fn://rayferry.shards.join",
+                 tuple(sorted((k, v) for k, v in args.items() if v)), writes=True,
+                 gather="compact", target=target_size, name=name, overwrite=overwrite)
+    return _run(src, dst, command="compact", map_job=job, formats=JOINS, move=replace,
+                include=include, exclude=exclude, symlinks=symlinks, src_options=src_options,
+                dst_options=dst_options, state_dir=state_dir, dry_run=dry_run,
+                progress=progress, min_size=min_size, max_size=max_size, min_age=min_age,
+                max_age=max_age, files_from=files_from, max_cpus=max_cpus,
+                max_connections=max_connections)
+
+
+def unpack(
+    src: str,
+    dst: str,
+    *,
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    symlinks: str = "follow",
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    dst_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+    progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
+    """Write every file of every tar archive (compressed or not) and zip archive under src to
+    dst, under the archive's folder: a/b.tar's c/d.jpg to dst/a/c/d.jpg. Returns the run
+    summary. Each archive is read whole: one over 1 GiB fails. A rerun unpacks every archive
+    again.
+    """
+    from rayferry.meta import MapJob
+    from rayferry.shards import ARCHIVES
+
+    job = MapJob("rayferry.shards:unpack", "fn://rayferry.shards.unpack", writes=True,
+                 unpacks=True)
+    return _run(src, dst, command="unpack", map_job=job, formats=ARCHIVES, include=include,
+                exclude=exclude, symlinks=symlinks, src_options=src_options,
+                dst_options=dst_options, state_dir=state_dir, dry_run=dry_run,
+                progress=progress, min_size=min_size, max_size=max_size, min_age=min_age,
+                max_age=max_age, files_from=files_from, max_cpus=max_cpus,
+                max_connections=max_connections)
+
+
+def _grouped(target_size: int, name: str, overwrite: str) -> None:
+    if not 1 << 20 <= target_size <= GROUP:
+        raise ValueError("target_size must be from 1 MiB to 1 GiB: an output is made in memory")
+    if not name or "/" in name or name in (".", ".."):
+        raise ValueError(f"name must be a file name's start, not {name!r}")
+    if overwrite not in ("if-different", "never", "always"):
+        raise ValueError(f"overwrite must be if-different, never or always, not {overwrite!r}")
+
+
+def stage(
+    src: str,
+    dst: str,
+    *,
+    overwrite: str = "if-different",
+    verify: str = "size",
+    include: Sequence[str] = (),
+    exclude: Sequence[str] = (),
+    min_size: int = 0,
+    max_size: int | None = None,
+    min_age: float | None = None,
+    max_age: float | None = None,
+    files_from: Iterable[str] | None = None,
+    symlinks: str = "follow",
+    dry_run: bool = False,
+    src_options: dict[str, str] | None = None,
+    state_dir: str | None = None,
+    max_cpus: float | None = None,
+    max_connections: int | None = None,
+) -> dict[str, Any]:
+    """Copy everything under src that the filters select to the directory dst on every node of
+    the cluster, each onto its own disk, and return a summary: each node's run summary under
+    "nodes", by its IP address, and their totals. Each node reads all of it from src, in a copy
+    of its own that uses that node alone: it lists its own disk, so a rerun copies only what a
+    node lacks, and adapts to that node's network and disk. max_cpus and max_connections are a
+    node's. A directory the nodes share, such as NFS, is refused: copy to it once, with
+    transfer(). With state_dir, each node keeps its state in a folder of it named for its IP
+    address; else in ~/.rayferry on the node.
+    """
+    import ray
+
+    from rayferry import cluster
+    from rayferry.meta import Spec
+    from rayferry.roots import local_root
+
+    root = local_root(Spec(_normalize(dst)))
+    if root is None:
+        raise ValueError(f"stage copies onto each node's own disk: {dst} is not a local directory")
+    _check(False, False, {"overwrite": overwrite, "verify": verify, "symlinks": symlinks},
+           {"max_cpus": max_cpus, "max_connections": max_connections, "min_size": min_size,
+            "max_size": max_size, "min_age": min_age, "max_age": max_age, "max_delete": None})
+    begun = time.monotonic()
+    mode = cluster.connect()
+    nodes = cluster.alive_nodes()
+    names = {i: n.ip for i, n in nodes.items()}
+    if len(set(names.values())) < len(names):  # nodes of one machine, as in a test
+        names = {i: f"{n.ip} {i[:8]}" for i, n in nodes.items()}
+    if not dry_run:
+        _not_shared(nodes, names, root)
+    options = {"overwrite": overwrite, "verify": verify, "include": include, "exclude": exclude,
+               "min_size": min_size, "max_size": max_size, "min_age": min_age,
+               "max_age": max_age, "files_from": None if files_from is None else list(files_from),
+               "symlinks": symlinks, "dry_run": dry_run, "src_options": src_options,
+               "max_cpus": max_cpus, "max_connections": max_connections}
+    refs = {i: _on(i, _stage_on, src, dst, i, options,
+                   state_dir and f"{state_dir.rstrip('/')}/{names[i].replace(' ', '-')}")
+            for i in nodes}
+    runs: dict[str, dict[str, Any]] = {}
+    for i, ref in refs.items():
+        try:
+            runs[names[i]] = ray.get(ref)
+        except Exception as exc:  # the node died, or its run could not start
+            runs[names[i]] = {"status": "failed", "error": str(exc).strip().splitlines()[-1]}
+    total = {k: sum(r.get(k, 0) for r in runs.values())
+             for k in ("files", "bytes", "same", "failed", "files_planned", "bytes_planned")}
+    done = runs and all(r["status"] == "complete" for r in runs.values())
+    return {"status": "complete" if done else "partial", "seconds": round(
+        time.monotonic() - begun, 2), "ray": mode, "dry_run": dry_run, **total, "nodes": runs}
+
+
+def _on(node_id: str, fn: Callable[..., Any], *args: Any) -> Any:
+    """fn on that node, holding none of its CPUs: a node's copy leaves them to its units."""
+    import ray
+    from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+    return ray.remote(num_cpus=0, max_retries=0)(fn).options(
+        scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False)).remote(*args)
+
+
+def _not_shared(nodes: dict[str, Any], names: dict[str, str], root: str) -> None:
+    """Raise unless each node has a directory of its own at root: each writes a file there, then
+    looks for the others'."""
+    import ray
+
+    token = os.urandom(6).hex()
+    marks = {i: f".rayferry-stage-{token}-{n}" for n, i in enumerate(nodes)}
+    try:
+        made = dict(zip(nodes, ray.get([_on(i, _mark, root, marks[i]) for i in nodes]),
+                        strict=True))
+        if cannot := [f"{names[i]}: {why}" for i, why in made.items() if why]:
+            raise ValueError(f"cannot write to {root} on every node: {'; '.join(cannot)}")
+        seen = ray.get([_on(i, _seen, root, sorted(marks.values())) for i in nodes])
+    finally:
+        ray.get([_on(i, _mark, root, marks[i], False) for i in nodes])
+    shared = sorted(names[i] for i, s in zip(nodes, seen, strict=True) if len(s) > 1)
+    if shared:
+        raise ValueError(f"{root} is one directory that nodes share ({', '.join(shared)} each "
+                         "see another's files there): copy to it once with rayferry copy")
+
+
+def _mark(root: str, name: str, make: bool = True) -> str:
+    """Make, or remove, a file of this name in root: what went wrong, or ""."""
+    path = os.path.join(root, name)
+    try:
+        if make:
+            os.makedirs(root, exist_ok=True)
+            with open(path, "x"):
+                pass
+        else:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path)
+    except OSError as exc:
+        return str(exc)
+    return ""
+
+
+def _seen(root: str, names: list[str]) -> list[str]:
+    return [n for n in names if os.path.exists(os.path.join(root, n))]
+
+
+def _stage_on(src: str, dst: str, node_id: str, options: dict[str, Any],
+              state_dir: str | None) -> dict[str, Any]:
+    """One node's copy onto its own disk, by that node alone."""
+    try:
+        return _run(src, dst, only=node_id, state_dir=state_dir, **options)
+    except TransferError as exc:
+        return {**(exc.summary or {}), "status": "stopped", "error": str(exc)}
+
+
+def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
+         algos: tuple[str, ...] = (), restore_as: tuple[int, str] = (0, ""), move: bool = False,
+         overwrite: str = "if-different",
+         verify: str = "size", include: Sequence[str] = (), exclude: Sequence[str] = (),
+         symlinks: str = "follow", server_side: str = "never", max_gbps: float | None = None,
+         src_options: dict[str, str] | None = None, dst_options: dict[str, str] | None = None,
+         state_dir: str | None = None, profile: str | None = None, dry_run: bool = False,
+         abort_incomplete: bool = False,
+         progress: Callable[[dict[str, Any]], None] | None = None, min_size: int = 0,
+         max_size: int | None = None, min_age: float | None = None,
+         max_age: float | None = None, files_from: Iterable[str] | None = None,
+         max_cpus: float | None = None, mirror: bool = False, max_delete: int | None = None,
+         max_connections: int | None = None, manifest: bool = False,
+         map_job: Any = None, formats: tuple[str, ...] | None = None,
+         only: str = "") -> dict[str, Any]:
+    """transfer(), or another command: delete() lists src against an empty dst, then deletes
+    it; check() and hash() write nothing but the run's state, which check keeps apart from
+    copies'. hash() lists against an empty dst too."""
     from rayferry import cluster, sync
     from rayferry.backends import open_backend
     from rayferry.backends.base import redact
     from rayferry.dispatch import Dispatcher
-    from rayferry.meta import Spec
+    from rayferry.meta import FileMeta, Spec
     from rayferry.model import Model
     from rayferry.plan import make_route
     from rayferry.roots import local_root, may_be_one
     from rayferry.scan import ScanConfig, scan_task, starts
     from rayferry.state import State, default_dir, hold
+    from rayferry.worker import patiently
 
     begun = time.monotonic()
-    _check(move, mirror, {"overwrite": overwrite, "verify": verify, "server_side": server_side,
-                          "symlinks": symlinks},
+    purge, check, hashing, restoring, undoing = (
+        command == c for c in ("delete", "check", "hash", "restore", "undelete"))
+    mapping = command in ("map", "convert", "pack", "compact", "unpack")
+    alone = mapping and bool(map_job.gather or map_job.unpacks)  # outputs of other names
+    applying = mapping and not map_job.writes  # results alone, or a Lambda function
+    reads = check or hashing or restoring or applying  # and writes nothing at the destination
+    one_sided = purge or hashing or restoring or undoing or applying  # lists against nothing
+    _check(move, mirror or purge, {"overwrite": overwrite, "verify": verify,
+                                   "server_side": server_side, "symlinks": symlinks},
            {"max_cpus": max_cpus, "max_connections": max_connections, "max_gbps": max_gbps,
             "max_delete": max_delete, "min_size": min_size, "max_size": max_size,
             "min_age": min_age, "max_age": max_age})
@@ -150,26 +849,46 @@ def transfer(
     # A mistake in an option or a name is found here, before Ray is looked for or started.
     source, target = open_backend(Spec(src, src_opts)), open_backend(Spec(dst, dst_opts))
     kind = source.stat_root()
+    if kind == "missing" and undoing:  # all of it may have been deleted
+        kind = "dir"
     if kind == "missing":
         raise TransferError(f"source not found: {redact(src)}")
     roots = _roots(src, dst, kind, folder or (
         kind == "file" and target.caps.dirs and target.stat_root() == "dir"))
     if mirror and roots.single:
         raise ValueError("mirror needs a source directory, not a single file")
+    if (one_sided or mapping) and roots.single:
+        raise ValueError(f"{command} takes a directory or a prefix, not a single file")
+    if undoing and not source.caps.undeletes:
+        raise ValueError("undelete works on S3 with versioning, and on Google Cloud Storage and "
+                         "Azure with soft delete: other stores keep nothing deleted")
+    if restoring and not source.caps.restores:
+        raise ValueError("restore works on Amazon S3 and Azure Blob Storage: other stores keep "
+                         "nothing archived out of reach")
+    if command == "rewrite" and not (target.network and target.can_copy_from(source)):
+        raise ValueError(STORES_THAT_COPY)
     mode = cluster.connect()
+    if mapping and callable(map_job.fn):  # once, for every unit to fetch
+        import ray
+
+        map_job = replace(map_job, fn=ray.put(map_job.fn), run=os.urandom(8).hex())
+    elif mapping:
+        map_job = replace(map_job, run=os.urandom(8).hex())
     src_spec, dst_spec = Spec(roots.src, src_opts), Spec(roots.dst, dst_opts)
     source, target = open_backend(src_spec), open_backend(dst_spec)
-    where = Spec(_normalize(state_dir) if state_dir else default_dir(src_spec, dst_spec))
+    where = Spec(_normalize(state_dir) if state_dir else default_dir(src_spec, dst_spec) + (
+        "-check" if check else ""))
     own = {"state directory": open_backend(where)}
     if profile:
         own["profile"] = open_backend(Spec(_normalize(profile)))
-    skip, reserved = _overlaps(source, target, own, mirror)
+    skip, reserved = _overlaps(source, target, own, mirror, itself=command == "rewrite")
     if dry_run and (move or mirror) and may_be_one(source, target):
         log.warning("source and destination may be one bucket under two names. A real run checks "
                     "that first, but a dry run writes nothing, so it cannot")
-    if not dry_run:
+    if not (dry_run or reads):
         target.mkdir("")
-    held, markers = None if dry_run else hold(where), cluster.Markers(write=not dry_run)
+    held, markers = None if dry_run else hold(where), cluster.Markers(
+        write=not (dry_run or reads))
     leaving: SystemExit | None = None
     try:
         state = State(where, redact(roots.src), redact(roots.dst),
@@ -182,12 +901,24 @@ def transfer(
             with open(profile) as f:
                 model.load_json(json.load(f))
         route = make_route(source, target, move, server_side)
+        if reads and not mapping:
+            route = replace(route, job=command, algos=algos, restore=restore_as)
+        if mapping:
+            route = replace(route, job="lambda" if map_job.remote else (
+                "map" if map_job.writes else "apply"), map=map_job)
+            if map_job.remote:  # its invocations are the requests to pace
+                route = replace(route, dst_ep=map_job.endpoint, dst_net=True)
         dst_posix = local_root(dst_spec) is not None
         key_prefix = roots.dst if dst_posix else target.prefix
         cfg = ScanConfig(
             overwrite=overwrite, run_start=state.start, resumed=state.resumed, skip=skip,
             reserved=reserved, single=roots.single, dry_run=dry_run, move=move,
-            mirror=mirror,
+            mirror=mirror, purge=purge, check=check, checksum=checksum, restore=restoring,
+            outputs=(map_job.suffix, map_job.swap, map_job.split) if mapping and (
+                map_job.writes and not alone) else None,
+            formats=formats, alone=alone,
+            keep_class=(dst_options or {}).get("storage_class", "").lower() if (
+                command == "rewrite" and set(dst_options or {}) == {"storage_class"}) else "",
             dst_dirs=target.caps.dirs, max_key=target.caps.key_limit,
             dst_prefix_bytes=len(key_prefix.encode("utf-8", "surrogateescape")) + 1,
             max_object=target.caps.max_object,
@@ -197,9 +928,14 @@ def transfer(
         source, target = open_backend(src_spec), open_backend(dst_spec)
         # Between object stores nothing in the listing waits on preflight: list meanwhile.
         early: list[Any] = [scan_task.remote(src_spec, dst_spec, w, cfg) for w in work] if (
-            source.caps.seekable and not dst_posix and len(work) == 1) else []
-        samples = () if dry_run or not source.network else _samples(source, cfg)
-        found = _preflight(src_spec, dst_spec, not dry_run, samples, move or mirror)
+            source.caps.seekable and not dst_posix and len(work) == 1 and not (
+                purge or undoing)) else []
+        samples = () if dry_run or purge or undoing or reads or not source.network else (
+            _samples(source, cfg))
+        imports = map_job.fn if mapping and isinstance(map_job.fn, str) and (
+            not map_job.remote) else ""
+        found = _preflight(src_spec, dst_spec, not (dry_run or purge or undoing or reads),
+                           samples, move or mirror, gone=undoing, imports=imports, only=only)
         if dst_posix:
             cfg = replace(cfg, case_insensitive=any(
                 pf.case_insensitive for _, _, pf in found.values()))
@@ -210,6 +946,7 @@ def transfer(
                           max_gbps * 1.25e8 if max_gbps else None, progress, max_cpus,
                           max_connections, samples, manifest)
         disp.phases["start"] = disp.started - begun
+        disp.gone, disp.imports, disp.only = undoing, imports, only  # for nodes that join later
         if early:
             disp.listing.adopt(zip(work, early, strict=True))
         try:
@@ -221,9 +958,14 @@ def transfer(
             if not disp.nodes:
                 raise TransferError("no node passed preflight: " + "; ".join(
                     problems or ["none answered"]))
-            disp.run([] if early else work)
-            if mirror and not disp.stopping:
-                sync.mirror(disp, max_delete)
+            if purge:
+                sync.purge(disp, max_delete)
+            elif undoing:
+                sync.undelete(disp)
+            else:
+                disp.run([] if early else work)
+            if (mirror or check) and not disp.stopping:
+                sync.mirror(disp, max_delete, check)
             if not disp.stopping:  # else there may be more that was never listed
                 disp.listing.report_unseen()
             disp.tell(last=True)
@@ -233,8 +975,15 @@ def transfer(
             disp.stopping, leaving = "terminated", exc
         finally:
             disp.close()
+        if hashing:
+            state.write_parquet("hashes.parquet", disp.plan.hashes.parquet())
+        if mapping and not dry_run:
+            state.write_parquet("results.parquet", disp.plan.results.parquet())
+        if command == "pack" and not dry_run and (index := disp.plan.index.parquet()):
+            patiently(target, target.write, "index.parquet", index, {},
+                      FileMeta("index.parquet", len(index)), False, None)
         summary = _finish(disp, state, model, target, profile, abort_incomplete, dry_run,
-                          ray=mode, route=route.name)
+                          ray=mode, route=route.name if command == "copy" else command)
     finally:
         markers.close()
         if held is not None:
@@ -316,15 +1065,17 @@ def _samples(source: Any, cfg: Any) -> tuple[Any, ...]:
 
 
 def _preflight(src: Any, dst: Any, write: bool, samples: tuple[Any, ...] = (),
-               deletes: bool = False) -> dict[str, Any]:
+               deletes: bool = False, gone: bool = False, imports: str = "",
+               only: str = "") -> dict[str, Any]:
     """Check every node in parallel; nodes that do not answer in time are left out."""
     import ray
 
     from rayferry import cluster
 
-    nodes = cluster.alive_nodes()
+    nodes = cluster.alive_nodes(only)
     probes = {i: cluster.start_probe(i) for i in nodes}
-    refs = {i: p.preflight.remote(src, dst, write, samples, deletes) for i, p in probes.items()}
+    refs = {i: p.preflight.remote(src, dst, write, samples, deletes, gone, imports)
+            for i, p in probes.items()}
     ready = set(ray.wait(list(refs.values()), num_returns=len(refs),
                          timeout=cluster.PREFLIGHT_TIMEOUT)[0]) if refs else set()
     found = {i: cluster.checked(nodes[i], probes[i], r if r in ready else None)

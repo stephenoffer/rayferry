@@ -1,5 +1,8 @@
 # Getting started
 
+Two commands take you from nothing to a copy you can stop and resume: one to install, one to copy.
+The same command runs on your laptop, or on every node of a Ray cluster.
+
 ## Install
 
 You need Python 3.11 or newer. Ray 2.40 or newer is installed with the package; it's tested with
@@ -12,7 +15,9 @@ pip install "rayferry[all] @ git+https://github.com/stephenoffer/rayferry"
 
 `all` brings in the client libraries for S3, Google Cloud Storage, Azure and SFTP. If you only use one,
 name it instead: `rayferry[s3]`, `rayferry[gcs]`, `rayferry[azure]` or `rayferry[sftp]`. Local paths
-need no extra. Other stores go through fsspec, and some need a package of their own.
+need no extra. Other stores go through fsspec, and some need a package of their own. `all` also
+brings in what `rayferry convert` needs to read Avro (`rayferry[avro]`) and to convert images
+(`rayferry[images]`).
 
 ## Make your first copy
 
@@ -62,6 +67,20 @@ rayferry copy s3://anonymous@ray-example-data/imagenet /mnt/nvme/imagenet
 
 [Stores and their options](stores.md) lists every setting, and how to pass keys by environment
 variable.
+
+## Other jobs
+
+The same command line runs other bulk jobs over a store's files, on every node of the cluster:
+
+```bash
+rayferry check s3://my-bucket/data /mnt/nvme/data       # what is missing or different
+rayferry convert s3://my-bucket/logs s3://my-bucket/logs-parquet --to parquet
+rayferry stage s3://my-bucket/model /mnt/local_storage/model   # onto every node's own disk
+```
+
+[The command line](cli.md) has them all: deleting, hashing, changing storage classes, bringing back
+archived or deleted objects, running your own function or AWS Lambda function on every file, packing
+files into WebDataset shards and joining small files into bigger ones.
 
 ## Use more machines
 

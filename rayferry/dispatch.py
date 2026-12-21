@@ -12,6 +12,7 @@ import logging
 import math
 import os
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -31,13 +32,14 @@ from rayferry.backends.base import POOL, Backend, hush
 from rayferry.control import SHORT, Resource, Signal, step
 from rayferry.ledger import Ledger
 from rayferry.listing import Listing
-from rayferry.meta import FileMeta, OpKind, Outcome, StatKey, Unit, UnitResult
+from rayferry.meta import WRITES, FileMeta, OpKind, Outcome, StatKey, Unit, UnitResult
 from rayferry.model import Model
-from rayferry.pack import (
+from rayferry.packer import (
     COPY_THREADS,
     LIMITS,
     META,
     NODE_DIMS,
+    ONE_SIDED,
     QUEUE_NAMES,
     RANGE,
     Candidate,
@@ -46,16 +48,19 @@ from rayferry.pack import (
     byte_dims,
     candidate,
     cost_of,
+    dst_side,
     files_candidate,
+    held_by,
     meta_candidate,
     num_cpus,
     range_candidate,
     rung,
+    short_of,
     slow,
+    store_bytes,
     take_files,
     take_meta,
     take_parts,
-    tightest,
 )
 from rayferry.plan import Plan
 from rayferry.probe import Preflight
@@ -68,7 +73,9 @@ log = logging.getLogger("rayferry")
 TARGET = 5.0  # seconds per unit; shrinks to 0.5 s over the last 10% of the work
 # Requests a second to start from, (reads, writes). S3's are what it documents one key prefix to
 # serve at least; it is asked for less when it answers SlowDown, and for more while it does not.
-OPS_PRIORS = {"s3": (5500.0, 3500.0), "gs": (2500.0, 500.0), "az": (10_000.0, 10_000.0)}
+# A Lambda function runs 1,000 at once by default: a thousand a second of runs near a second.
+OPS_PRIORS = {"s3": (5500.0, 3500.0), "gs": (2500.0, 500.0), "az": (10_000.0, 10_000.0),
+              "lambda": (math.inf, 1000.0)}
 NO_NODES_GRACE = 300.0
 RECHECK = 300.0  # a node that failed preflight is checked again after this long
 OVERDUE = 300.0  # seconds a unit runs before it may be reported as stuck
@@ -96,6 +103,10 @@ class Flight:
 
 
 class Dispatcher:
+    # For the preflight of nodes that join: rayferry undelete's source may be all deleted, and
+    # map's --fn must import there. only: the one node to use, for rayferry stage.
+    gone, imports, only = False, "", ""
+
     def __init__(self, src: Backend, dst: Backend, route: Route, cfg: ScanConfig, state: State,
                  model: Model, verify: bool, move: bool, max_bps: float | None,
                  progress: Callable[[dict[str, Any]], None] | None = None,
@@ -106,10 +117,13 @@ class Dispatcher:
         self.model, self.verify, self.progress = model, verify, progress
         self.ledger = Ledger(state, manifest)
         self.plan = Plan(route, src, state, self.ledger, move, verify,
-                         lambda rel, size: covers(rel, size, cfg), lambda f: refused(f, cfg))
+                         lambda rel, size: covers(rel, size, cfg), lambda f: refused(f, cfg),
+                         listed=cfg.purge)
         self.nodes: dict[str, cluster.Node] = {}
         self.flights: dict[Any, Flight] = {}
         self.ep_res: dict[str, Resource] = {}
+        self.ep_moved: dict[str, float] = {}  # bytes units reported against each, this tick
+        self.ep_rates: dict[str, deque[float]] = {}  # and per second, in the last five ticks
         self.ep_used: dict[str, float] = {}
         self.ep_users: dict[str, int] = {}
         self.ep_sig: dict[tuple[str, str], Signal] = {}
@@ -130,11 +144,16 @@ class Dispatcher:
         self.claimed = False
         self.stopping = ""
         self.lost_since = 0.0
-        for ep, side in ((route.src_ep, "r"), (route.dst_ep, "w")):
+        # A move's deletes change its source, in the store's class of writes, as a delete's do.
+        for ep, side, net in ((route.src_ep, "r", route.src_net),
+                              *([(route.src_ep, "w", route.src_net)] if move or cfg.purge else []),
+                              (route.dst_ep, dst_side(route), route.dst_net)):
+            self.ep_sig[(ep, side)] = Signal()
+            if not net:  # a node's own disk: its estimates are the node's disk_r and disk_w
+                continue
             prior = OPS_PRIORS.get(ep.split("://", 1)[0], (math.inf, math.inf))
             self.ep_res[f"{ep}|{side}|ops"] = Resource(prior[side == "w"], floor=5.0)
             self.ep_res[f"{ep}|{side}|bytes"] = Resource(math.inf, floor=1e6)
-            self.ep_sig[(ep, side)] = Signal()
         self.capped = f"{route.dst_ep}|w|bytes" if max_bps else ""  # by --max-gbps
         if max_bps:
             self.ep_res[self.capped] = Resource(max_bps, floor=1e6, ceiling=max_bps)
@@ -202,7 +221,8 @@ class Dispatcher:
     def _candidates(self, node: cluster.Node) -> list[Candidate]:
         q, plan, route, model = self.plan.queues, self.plan, self.route, self.model
         most = min(self._most_threads(), node.threads)
-        out = [meta_candidate(q, route, model, most)] if q.meta else []
+        caps = {k: r.cap for k, r in self.ep_res.items()}
+        out = [meta_candidate(q, route, model, most, caps)] if q.meta else []
         budget, proc, target = node.mem_budget(), node.unit_cap(byte_dims(route)), self._target()
         if self.capped:
             proc = min(proc, self.ep_res[self.capped].cap)
@@ -271,9 +291,12 @@ class Dispatcher:
                 continue  # wait for more room than that, rather than crawl
             if times > 1:
                 cand = slow(cand, times)
+            if full := short_of(cand, node_caps, node.demand):
+                node.blocked |= full
+                continue
             nc = self._num_cpus(cand, node)
             if node.held + nc > node.limit + 1e-9:
-                node.blocked.add(tightest(cand, node_caps)[1])  # what set its num_cpus
+                node.blocked.add("cpu")
                 continue
             if nc > left or not self._connects(cand.threads):
                 continue
@@ -337,7 +360,8 @@ class Dispatcher:
         unit = Unit(self.uid, cand.queue, cand.ops, cand.threads, self.src.spec, self.dst.spec,
                     self.verify, self.cfg.overwrite == "never", 2 * rate or math.inf,
                     cand.seconds, nc, memory, node.id, cand.demand.get(self.capped, math.inf),
-                    self.plan.move)
+                    self.plan.move, self.cfg.case_insensitive, self.route.restore,
+                    self.route.map)
         self._launch(Flight(unit, cand, now, self.model.unit_scale(cand.queue)), node)
         self.explore_until = self.explore_until or now + 2 * TARGET
 
@@ -381,6 +405,9 @@ class Dispatcher:
         if not self.listing.busy and not self.claimed:
             self.claimed = True
             self.plan.finish_earlier(self.src.caps.delete_batch)
+        if self.plan.waits():  # work waits while every unit slot is taken
+            for n in self.nodes.values():
+                n.blocked |= n.held_back(byte_dims(self.route))
         # The least busy node first. One that finds nothing it has room for is not asked again
         # this time: each unit that goes out leaves less room, and fewer files.
         ready = [(n.held / n.limit, i, n) for i, n in enumerate(self.nodes.values())
@@ -407,7 +434,7 @@ class Dispatcher:
         """Whether the stores have requests to spare for a twin. What hung units were to ask
         for is not counted, as they send nothing: one could keep its own twin waiting."""
         for k, need in cand.demand.items():
-            if k.endswith("|ops"):
+            if k.endswith("|ops") and k in self.ep_res:
                 used = self.ep_used.get(k, 0.0) - sum(f.cand.demand.get(k, 0.0) for f in hung)
                 if used > 1e-6 and used + need > self.ep_res[k].cap:
                     return False
@@ -487,12 +514,23 @@ class Dispatcher:
             ray.cancel(other)  # the twin stops between ops; its writes are atomic
         inside = sum(st.s for (_, side, _), st in result.stats.items() if side == "c") if (
             self.route.copy_bytes) else 0.0  # what the kernel copied between two filesystems
-        for dim, n in zip(byte_dims(self.route), (result.bytes_read, result.bytes_written),
-                          strict=True):
+        # A check reads as much at each end, and a hash only reads: neither writes.
+        job, read = self.route.job, result.bytes_read
+        sides = (read,) if job in ONE_SIDED else (read / 2, read / 2) if job == "check" else (
+            read, result.bytes_written)
+        for dim, n in zip(byte_dims(self.route), sides, strict=True):
             node.carried[dim] = node.carried.get(dim, 0.0) + n + inside
+        for key, n in zip(store_bytes(self.route), sides, strict=True):
+            if key in self.ep_res:
+                self.ep_moved[key] = self.ep_moved.get(key, 0.0) + n + inside
         moved = max(result.bytes_read, result.bytes_written)
         node.peak_unit = max(node.peak_unit, moved / max(result.duration, 1e-3))
         self._learn(result, node, flight.sent)
+        if (job := self.route.map) and not job.remote and result.bytes_read and result.peak:
+            ops = len(flight.unit.ops)
+            held = held_by(result.peak, min(flight.unit.threads, ops), result.bytes_read / ops)
+            self.model.mapped(job.endpoint, flight.unit.queue, result.bytes_read,
+                              result.bytes_written, held)
         for r in result.results:
             self.plan.outcome(flight.unit.ops[r.index], r)
             if r.outcome is Outcome.FATAL:
@@ -529,8 +567,9 @@ class Dispatcher:
         for key, st in result.stats.items():
             predicted = self.model.expected(key, st)
             sig = self.ep_sig.get(self._side(key))
+            served = st.s if key[1] == "d" else st.n  # a store counts each key deleted
             if sig is not None:
-                sig.add(st.t, predicted, st.n)
+                sig.add(st.t, predicted, served)
             node.sig.add(st.t, predicted, st.n)
         if "adapt" not in ABLATE:
             self.model.update(result.stats, time.monotonic())
@@ -543,18 +582,36 @@ class Dispatcher:
             if time.monotonic() - ago > self.cut_at.get(f"{ep}|{side}|ops", -math.inf):
                 self.throttled.add((ep, side))
 
-    def _side(self, key: StatKey) -> tuple[str, str]:
-        """The endpoint limit an op counts against: reads at the source, writes at the dest."""
-        ep, side, _ = key
-        if side in ("w", "c") or (side == "m" and ep == self.route.dst_ep):
-            return ep, "w"
-        return ep, "r"
+    @staticmethod
+    def _side(key: StatKey) -> tuple[str, str]:
+        """The endpoint limit a request counts against: the store's class of requests that
+        change it, or of those that read. Until December 2026 a look at the destination counted
+        as a write, and a delete at the source as a read."""
+        return key[0], "w" if key[1] in WRITES else "r"
 
     # -- control -----------------------------------------------------------------------------
 
     def _tick(self, now: float) -> None:
         self._read_counters()
         dt, self.ticked = now - self.ticked, now
+        binding = self._step_nodes(now, dt)
+        self._share()
+        self._step_endpoints(now, dt, binding)
+        self.throttled.clear()
+        self.blocked.clear()
+        self._report(now)
+        if now >= self.next_discover:
+            self.next_discover = now + 5.0
+            self._discover()
+        self.state.flush(now)
+        self.ledger.timeline(now - self.started, self.nodes, self.ep_res, self.ep_used,
+                             self.ep_users)
+        self.tell()
+
+    def _step_nodes(self, now: float, dt: float) -> bool:
+        """One control step for each node's estimates. Returns whether any of them limits the
+        work: 85% used, by what was admitted or by what its counter shows, or holding a unit
+        back. Then a slowdown is not the stores'."""
         binding = False
         for node in self.nodes.values():
             if not node.alive:
@@ -567,11 +624,11 @@ class Dispatcher:
             retrans, measured = 0.85 if node.losing else None, node.measured(dt)
             for dim in (*cluster.RATES, "cpu"):
                 admitted, r = node.demand.get(dim, 0.0), node.res[dim]
-                binding |= admitted >= 0.85 * r.cap
                 step(f"node {node.id[:8]} {dim}", r, admitted, node.sig,
                       hard=retrans if dim == "tx" else None,  # what a node resends, it sent
                       blocked=dim in node.blocked, measured=measured.get(dim, 0.0),
                       units=node.users.get(dim, 0))
+                binding |= r.binding
             mem = node.res["mem"]
             if not node.oom and ("mem" in node.blocked or node.mem_held >= 0.85 * mem.cap):
                 mem.cap = min(mem.cap * 1.05, mem.ceiling)
@@ -579,18 +636,7 @@ class Dispatcher:
             step(f"node {node.id[:8]} proc", node.res["proc"], node.peak_unit, node.sig,
                   units=2)  # one unit's threads can reach a process's ceiling on their own
             node.oom, node.peak_unit = False, 0.0
-        self._share()
-        self._step_endpoints(now, binding)
-        self.throttled.clear()
-        self.blocked.clear()
-        self._report(now)
-        if now >= self.next_discover:
-            self.next_discover = now + 5.0
-            self._discover()
-        self.state.flush(now)
-        self.ledger.timeline(now - self.started, self.nodes, self.ep_res, self.ep_used,
-                             self.ep_users)
-        self.tell()
+        return binding
 
     def tell(self, last: bool = False) -> None:
         """Report progress, about once a second, and the last word when all is done."""
@@ -636,7 +682,7 @@ class Dispatcher:
             if time.monotonic() - self.lost_since > NO_NODES_GRACE:
                 self.stopping = "no live nodes for five minutes"
 
-    def _step_endpoints(self, now: float, binding: bool) -> None:
+    def _step_endpoints(self, now: float, dt: float, binding: bool) -> None:
         """One control step for each endpoint estimate. A slowdown that no node estimate explains
         gives an endpoint with no estimate its first one, but only for what the work running
         against it presses on: set from the same moment, the other would hold back later work of
@@ -649,12 +695,21 @@ class Dispatcher:
             pressed = self._pressed(ep, side)
             for kind in ("ops", "bytes"):
                 key = f"{ep}|{side}|{kind}"
+                if key not in self.ep_res:
+                    continue
                 hard = 0.7 if kind == "ops" and (ep, side) in self.throttled else None
                 if step(key, self.ep_res[key], self.ep_used.get(key, 0.0), sig, hard=hard,
                         remote=not binding and kind == pressed, units=self.ep_users.get(key, 0),
                         blocked=key in self.blocked,
-                        measured=self._served(ep, side) if kind == "ops" else None):
+                        measured=self._served(ep, side) if kind == "ops" else self._moved(key, dt)):
                     self.cut_at[key] = now
+
+    def _moved(self, key: str, dt: float) -> float:
+        """Bytes a second that units moved against an endpoint, over the last five ticks: each
+        reports its bytes when it ends, so one tick alone comes in bursts."""
+        seen = self.ep_rates.setdefault(key, deque(maxlen=5))
+        seen.append(self.ep_moved.pop(key, 0.0) / max(dt, 1e-3))
+        return sum(seen) / len(seen)
 
     def _pressed(self, ep: str, side: str) -> str:
         """"bytes" if the work running against an endpoint spends, by the model, more of its time
@@ -665,9 +720,11 @@ class Dispatcher:
 
     def _served(self, ep: str, side: str) -> float:
         """Requests a second the endpoint has finished, over ~5 s. A copy inside the store is a
-        request to both ends, but only the destination's is timed."""
-        return SHORT * self.ep_sig[(self.route.dst_ep, "w") if self.route.copy else (
-            ep, side)].recent
+        request to both ends, but only the destination's is timed: the source's reads are served
+        as the copies are. Nothing else is: a move's deletes at its source were judged by its
+        copies, and their estimate grew to twice what the store took."""
+        copied = self.route.copy and (ep, side) == (self.route.src_ep, "r")
+        return SHORT * self.ep_sig[(self.route.dst_ep, "w") if copied else (ep, side)].recent
 
     def _read_counters(self) -> None:
         refs = {n.pending: n for n in self.nodes.values() if n.pending is not None}
@@ -685,7 +742,7 @@ class Dispatcher:
 
     def _discover(self) -> None:
         """Notice nodes that died or joined; check new ones before giving them work."""
-        alive = cluster.alive_nodes()
+        alive = cluster.alive_nodes(self.only)
         for node in self.nodes.values():
             node.alive &= node.id in alive  # Ray never brings a dead node back under its id
         known = set(self.nodes) | {info.id for info, _, _ in self.joining.values()}
@@ -693,8 +750,11 @@ class Dispatcher:
         for node_id, info in alive.items():
             if node_id not in known and self.rejected.get(node_id, 0.0) <= now:
                 probe = cluster.start_probe(node_id)
-                ref = probe.preflight.remote(self.src.spec, self.dst.spec, not self.cfg.dry_run,
-                                             self.samples, self.cfg.move or self.cfg.mirror)
+                ref = probe.preflight.remote(
+                    self.src.spec, self.dst.spec,
+                    not (self.cfg.dry_run or self.cfg.purge or self.cfg.check),
+                    self.samples, self.cfg.move or self.cfg.mirror, gone=self.gone,
+                    imports=self.imports)
                 self.joining[ref] = (info, probe, now)
         ready = ray.wait(list(self.joining), num_returns=len(self.joining), timeout=0)[0] if (
             self.joining) else []
@@ -725,6 +785,8 @@ class Dispatcher:
                 self.phases.setdefault("list", now - self.started)
             if not self.stopping:
                 self._list()
+                if not self.listing.busy:  # the last files are in: pack and compact group them
+                    self.plan.all_listed()
                 if not self.cfg.dry_run:
                     self._fill(now)
             if not self.nodes and not self.stopping:

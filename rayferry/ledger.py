@@ -30,13 +30,13 @@ class Rows:
     """Rows of text, all but the latest of them packed: a run in which a million files fail must
     not take up the driver's memory with them."""
 
-    def __init__(self, *columns: str) -> None:
-        self.schema = pa.schema([(c, pa.string()) for c in columns])
-        self.first: list[dict[str, str]] = []  # ten, for the summary
-        self.latest: list[dict[str, str]] = []
+    def __init__(self, *columns: str, types: dict[str, pa.DataType] | None = None) -> None:
+        self.schema = pa.schema([(c, (types or {}).get(c, pa.string())) for c in columns])
+        self.first: list[dict[str, Any]] = []  # ten, for the summary
+        self.latest: list[dict[str, Any]] = []
         self.out, self.writer = io.BytesIO(), None
 
-    def add(self, *rows: dict[str, str]) -> None:
+    def add(self, *rows: dict[str, Any]) -> None:
         self.first += rows[:10 - len(self.first)]
         self.latest += rows
         if len(self.latest) >= PACKED:
@@ -70,7 +70,10 @@ class Ledger:
         self.resumed_bytes = 0  # sent by earlier attempts, in uploads this one goes on with
         self.selected = 0  # files found that the filters select, copied or not
         self.counts: dict[str, int] = {"same": 0, "skipped": 0, "vanished": 0, "failed": 0,
-                                       "special": 0, "listed": 0, "deleted": 0, "removed": 0}
+                                       "special": 0, "listed": 0, "deleted": 0, "removed": 0,
+                                       "missing": 0, "different": 0, "extra": 0, "hashed": 0,
+                                       "restoring": 0, "already_restoring": 0, "mapped": 0,
+                                       "undeleted": 0, "outputs": 0}
         self.failures = Rows("rel", "outcome", "detail")
         self.removed = Rows("rel")  # what a sync deleted at the destination, or would
         self.rows: list[dict[str, Any]] = []
@@ -90,6 +93,8 @@ class Ledger:
         self.counts["same"] += info.same
         for rel, why in info.special:
             self.leave(rel, why)
+        for rel, how, why in info.differ:  # rayferry check
+            self.record(rel, how, why)
 
     def leave(self, rel: str, why: str) -> None:
         """A file that is not to be copied."""

@@ -6,7 +6,8 @@ A chart is asked for by a comment above a table whose columns include Tool, How 
 
 It is written to assets/bench-NAME-light.svg and -dark.svg: one bar per row with a time,
 Rayferry's in color, and any bar striped where the Missing column says the copy was not complete.
-A table with a "Times faster" column instead gets one bar per copy, as long as that number.
+A table with a "Times faster" column instead gets one bar per row, as long as that number, named
+by the row's first column.
 
     python benchmarks/charts.py
 """
@@ -74,7 +75,8 @@ def draw(title: str, subtitle: str, table: str, theme: str) -> str:
 
 
 def draw_faster(title: str, subtitle: str, table: str, theme: str) -> str:
-    """One bar per copy: how many times as fast as the fastest other tool, with both times."""
+    """One bar per race, named by its first column: how many times as fast as the fastest other
+    tool, with both times."""
     ink, quiet, ours, _, line = THEMES[theme]
     races = sorted(rows(table), key=lambda r: -float(r["Times faster"]))
     scale = (WIDTH - LEFT - RIGHT) / max(float(r["Times faster"]) for r in races)
@@ -90,7 +92,7 @@ def draw_faster(title: str, subtitle: str, table: str, theme: str) -> str:
         note = f'{race["Rayferry"]} vs {race["Fastest other tool"]}, {race["Their time"]}'
         width = max(times * scale, 3)
         out += [f'<text x="{LEFT - 14}" y="{y + 9}" font-size="14" text-anchor="end" '
-                f'fill="{ink}" font-weight="600">{escape(race["Copy"])}</text>',
+                f'fill="{ink}" font-weight="600">{escape(next(iter(race.values())))}</text>',
                 f'<text x="{LEFT - 14}" y="{y + 26}" font-size="12" text-anchor="end" '
                 f'fill="{quiet}">{escape(note)}</text>',
                 bar(LEFT, y + 3, width, ours),

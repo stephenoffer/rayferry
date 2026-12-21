@@ -6,6 +6,8 @@ Methods: the other tools, listed in baselines.py, and rayferry:
   pack         the same with packing (streamed)
   full         rayferry, every byte through the cluster (--server-side never)
   full-server  rayferry, copying inside the store where it can (--server-side auto)
+Any of these as METHOD@DIR runs rayferry from the checkout at DIR instead, on every node, so that
+two versions can take turns on the same machines: full,full@/tmp/rayferry-main.
 
 Every run is sampled at 1 Hz with rayferry's node probes (NIC, disk, CPU on every node),
 so throughput, time to 90% of steady rate and steadiness come from the same counters for all.
@@ -37,6 +39,7 @@ import sys
 import threading
 import time
 import uuid
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
@@ -118,14 +121,19 @@ def shape(rows: list[dict[str, float]], dim: str) -> dict[str, float]:
             f"{dim}_cv": statistics.pstdev(middle) / mean if mean else 0.0}
 
 
-def run_rayferry(src: str, dst: str, ablate: str, extra: list[str]) -> dict[str, Any]:
+def run_rayferry(src: str, dst: str, ablate: str, extra: list[str],
+                 checkout: str = "") -> dict[str, Any]:
     if src.startswith("gs://anonymous@"):  # pyarrow's way to say it; rayferry takes an option
         src, extra = "gs://" + src.removeprefix("gs://anonymous@"), [*extra, "--src-opt",
                                                                        "anonymous=true"]
     state = f"/tmp/rayferry-bench-state-{uuid.uuid4().hex}"
+    env = {**os.environ, "RAYFERRY_ABLATE": ablate}
+    if checkout:  # outside the job's environment, the CLI ships its own code to its workers
+        env["PYTHONPATH"] = checkout
+        env.pop("RAY_JOB_CONFIG_JSON_ENV_VAR", None)
     code = baselines.run_command(
         [sys.executable, "-m", "rayferry.cli", "copy", src, dst, "--state-dir", state, "-q",
-         *extra], {**os.environ, "RAYFERRY_ABLATE": ablate})
+         *extra], env, cwd=checkout or None)
     try:  # the state directory's copy: Ray may forward worker output to the same stdout
         with open(f"{state}/summary.json") as f:
             summary = json.load(f)
@@ -160,9 +168,11 @@ def drop_caches() -> None:
 def start(method: str, src: str, dst: str, extra: list[str]) -> dict[str, Any]:
     """Run a method to its end: its exit code, or the error it ended in, and what it reports."""
     try:
-        if method in RAYFERRY:
-            ablate, server_side = RAYFERRY[method]
-            return run_rayferry(src, dst, ablate, ["--server-side", server_side, *extra])
+        name, _, checkout = method.partition("@")
+        if name in RAYFERRY:
+            ablate, server_side = RAYFERRY[name]
+            return run_rayferry(src, dst, ablate, ["--server-side", server_side, *extra],
+                                checkout)
         return RUNNERS[method](src, dst)
     except GetTimeoutError:
         return {"exit": TIMED_OUT}
@@ -242,18 +252,24 @@ def table(rows: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def made_with() -> dict[str, Any]:
+def commit_of(path: str) -> str:
+    with contextlib.suppress(OSError, subprocess.CalledProcessError):  # no git, or no checkout
+        return subprocess.run(
+            ["git", "describe", "--always", "--dirty", "--abbrev=40"], text=True, check=True,
+            cwd=path, capture_output=True).stdout.strip()
+    return ""
+
+
+def made_with(methods: Sequence[str] = ()) -> dict[str, Any]:
     """What it takes to repeat these runs, or to tell why others differ."""
     versions = {"python": platform.python_version()}
     for package in ("rayferry", "ray", "pyarrow", "pandas", "boto3", "google-crc32c"):
         with contextlib.suppress(PackageNotFoundError):
             versions[package] = version(package)
-    commit = ""
-    with contextlib.suppress(OSError, subprocess.CalledProcessError):  # no git, or no checkout
-        commit = subprocess.run(
-            ["git", "describe", "--always", "--dirty", "--abbrev=40"], text=True, check=True,
-            cwd=os.path.dirname(os.path.abspath(__file__)), capture_output=True).stdout.strip()
-    return {"when": datetime.now(UTC).isoformat(), "commit": commit,
+    checkouts = {m: commit_of(m.partition("@")[2]) for m in methods if "@" in m}
+    return {"when": datetime.now(UTC).isoformat(),
+            "commit": commit_of(os.path.dirname(os.path.abspath(__file__))),
+            "checkouts": checkouts,
             "versions": versions, "nodes": baselines.machines(),
             "tools": {**{name: url for name, (url, _) in baselines.RELEASES.items()},
                       "awscli": baselines.AWSCLI, "s3p": baselines.S3P[0]}}
@@ -297,7 +313,8 @@ def main() -> None:
                              ".manifest.parquet or copy of the source: for results to publish")
     args = parser.parse_args()
     methods, rows = args.methods.split(","), []
-    if unknown := set(methods) - {*RUNNERS, *RAYFERRY}:
+    if unknown := {m for m in methods
+                   if m not in RUNNERS and m.partition("@")[0] not in RAYFERRY}:
         parser.error(f"unknown methods: {', '.join(sorted(unknown))}")
     dst = own_folder(args.src, args.dst)
     ray.init(address="auto")
@@ -310,7 +327,7 @@ def main() -> None:
     global KEEP, DROP
     KEEP, DROP = args.keep, args.drop_caches
     baselines.install(methods)
-    made = made_with()
+    made = made_with(methods)
     try:
         for rep in range(args.repeats):
             for method in methods[rep % len(methods):] + methods[:rep % len(methods)]:

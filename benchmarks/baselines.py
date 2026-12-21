@@ -234,10 +234,11 @@ def machines() -> list[dict[str, Any]]:
     return ray.get([_on(node, machine) for node in alive_nodes()], timeout=120)
 
 
-def run_command(cmd: list[str], env: dict[str, str] | None = None) -> int:
+def run_command(cmd: list[str], env: dict[str, str] | None = None, cwd: str | None = None) -> int:
     """Run a command to its end or TIMEOUT, and the processes it started with it; what landed by
     then is still counted."""
-    process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, env=env, start_new_session=True)
+    process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, env=env, cwd=cwd,
+                               start_new_session=True)
     try:
         return process.wait(TIMEOUT)
     except subprocess.TimeoutExpired:
@@ -436,18 +437,21 @@ def patient(uri: str) -> tuple[pafs.FileSystem, str]:
     return fs, path
 
 
-def run_raydata(src: str, dst: str, num_cpus: float | None = None,
-                shuffle: Literal["files"] | None = None) -> None:
+def stored_bytes(paths: str | list[str], **kw: Any) -> Any:
+    """read_binary_files' datasource, reading the bytes as stored. Ray takes compression=None
+    to mean "infer it from the name", so read_binary_files gunzips anything named *.gz (and
+    fails on a .gz that is not gzip): it cannot copy such files byte for byte."""
     from ray.data._internal.datasource.binary_datasource import BinaryDatasource
 
     class StoredBytes(BinaryDatasource):
-        """read_binary_files' datasource, reading the bytes as stored. Ray takes compression=None
-        to mean "infer it from the name", so read_binary_files gunzips anything named *.gz (and
-        fails on a .gz that is not gzip): it cannot copy such files byte for byte."""
-
         def resolve_compression(self, path: str, open_args: dict[str, Any]) -> str | None:
             return None
 
+    return StoredBytes(paths, **kw)
+
+
+def run_raydata(src: str, dst: str, num_cpus: float | None = None,
+                shuffle: Literal["files"] | None = None) -> None:
     ray.data.DataContext.get_current().execution_no_progress_timeout_s = STALLED
     sfs, root = patient(src)
 
@@ -461,7 +465,7 @@ def run_raydata(src: str, dst: str, num_cpus: float | None = None,
                 out.write(data.as_buffer())
         return {"files": [batch.num_rows]}
 
-    source = StoredBytes(root, include_paths=True, filesystem=sfs, shuffle=shuffle)
+    source = stored_bytes(root, include_paths=True, filesystem=sfs, shuffle=shuffle)
     ds = ray.data.read_datasource(source, num_cpus=num_cpus,
                                   ray_remote_args={"retry_exceptions": True})
     ds.map_batches(write, batch_format="pyarrow", num_cpus=num_cpus,

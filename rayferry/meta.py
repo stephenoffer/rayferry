@@ -6,6 +6,7 @@ import math
 import mimetypes
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Any
 
 
 class Kind(StrEnum):
@@ -50,7 +51,15 @@ class OpKind(StrEnum):
     START = "start"  # open a multipart upload
     FINALIZE = "finalize"  # complete a multipart upload
     ABORT = "abort"  # abandon a multipart upload
-    DELETE = "delete"  # batched source deletes after a verified move
+    DELETE = "delete"  # a batch of deletes: a move's copied sources, sync's extras, rayferry delete
+    CHECK = "check"  # read a byte range at both ends, and compare their CRC32Cs: rayferry check
+    HASH = "hash"  # read a byte range and digest it: rayferry hash
+    RESTORE = "restore"  # ask for an archived object to be made readable: rayferry restore
+    UNDELETE = "undelete"  # bring back a batch of deleted objects: rayferry undelete
+    MAP = "map"  # a function on a whole file, or a Lambda function on an object: rayferry map
+
+
+BATCHED = (OpKind.DELETE, OpKind.UNDELETE)  # ops on the many files of Op.spent at once
 
 
 class Outcome(StrEnum):
@@ -100,6 +109,15 @@ class FileMeta:
     special: str = ""  # non-empty: not copied, and why (fifo, archived, name-too-long, ...)
 
 
+def past(prefix: str) -> str | None:
+    """A key after every key that begins with prefix, and before every other key after them."""
+    head = prefix.rstrip(chr(0x10FFFF))
+    if not head:
+        return None
+    nxt = ord(head[-1]) + 1
+    return head[:-1] + chr(0xE000 if 0xD800 <= nxt <= 0xDFFF else nxt)  # no surrogate halves
+
+
 _TEXT = ("json", "xml", "csv", "yaml", "javascript", "x-sh", "toml", "sql")
 _ARCHIVE = ("zip", "gzip", "x-tar", "x-bzip2", "x-7z-compressed", "zstd", "x-xz", "x-rar")
 _COLUMNAR = (".parquet", ".orc", ".arrow", ".feather", ".avro", ".npy", ".npz", ".safetensors")
@@ -142,8 +160,11 @@ class Op:
     parts: tuple[tuple[int, str, int, int | None], ...] = ()  # (number, etag, size, crc32c)
     crc32c: int | None = None  # whole-object CRC32C for FINALIZE
     attrs: tuple[tuple[str, str], ...] = ()
-    spent: tuple[FileMeta, ...] = ()  # DELETE: the sources as they were copied
+    spent: tuple[FileMeta, ...] = ()  # DELETE: the files, as they were listed
     check: bool = False  # DELETE: by an earlier attempt, so look at the copies first
+    mirror: bool = False  # DELETE: at the destination, what the source lacks: look there first
+    algos: tuple[str, ...] = ()  # HASH: the digests to make, crc32c or hashlib's names
+    members: tuple[FileMeta, ...] = ()  # MAP of a group: the files of the output file names
 
 
 @dataclass(slots=True)
@@ -165,6 +186,36 @@ class Unit:
     node: str = ""
     bytes_rate: float = math.inf  # bytes per second it may write, for --max-gbps
     move: bool = False  # a copy goes in place only while its source is the version it read
+    fold: bool = False  # names that differ only in case are one file (a mirror's lookups)
+    restore: tuple[int, str] = (0, "")  # rayferry restore: days readable, and how fast
+    map: MapJob | None = None  # rayferry map: what each file is given to
+
+
+class TryAgain(Exception):
+    """Raise it from a map's function to have the file tried again later: three tries in all."""
+
+
+@dataclass(frozen=True, slots=True)
+class MapJob:
+    """What rayferry map gives each file to, and where what it returns goes."""
+
+    fn: Any  # "module:function", a Ray reference to a callable, or a Lambda function's ARN
+    endpoint: str  # where the model learns its cost: fn://module.function or lambda://name
+    args: tuple[tuple[str, str], ...] = ()  # keyword arguments, or a Lambda's userArguments
+    suffix: str = ""  # added to each output's name
+    swap: str = ""  # in place of its extension ("ext") or compression extension ("codec")
+    writes: bool = False  # bytes it returns are written to the destination
+    run: str = ""  # this run's id: the job id a Lambda function is given
+    split: int = 0  # rayferry convert: line files over so many bytes go in parts of it
+    gather: str = ""  # rayferry pack or compact: files are grouped so, each group one output
+    target: int = 0  # and an output ends once it holds so many bytes
+    name: str = ""  # its name, before -NNNNN
+    unpacks: bool = False  # rayferry unpack: the function returns (name, bytes) for each file
+    overwrite: str = "if-different"  # of a group's output: newer than its files is done
+
+    @property
+    def remote(self) -> bool:
+        return isinstance(self.fn, str) and self.fn.startswith("arn:") and ":lambda:" in self.fn
 
 
 @dataclass(slots=True)
@@ -201,7 +252,19 @@ class Stats:
         self.merge(self, factor - 1.0)
 
 
-StatKey = tuple[str, str, str]  # (endpoint, side, type_key); side is r, w, c (copy) or m (meta)
+# (endpoint, side, type key). Sides: r, w and c (copy) move bytes, under the file's type; m
+# looks (head, lookup), u changes metadata (start, finalize, abort, open, commit), d deletes.
+# Their type keys name the request; finalize's size is its parts, a lookup's or delete's keys.
+StatKey = tuple[str, str, str]
+WRITES = ("w", "c", "u", "d")  # sides in the store's class of requests that change it
+STILL_THERE = "the source has it, or may"  # a mirror's delete, not done: not a failure
+# An earlier attempt's delete, not done: the version it copied is no longer at the destination.
+# Not a failure either: a run that lists that version still at the source copies it again.
+NO_COPY = "kept: its copy is not at the destination"
+# A delete the store throttled: not done, and handed back to be sent again at the pace the
+# dispatcher sets once it has heard. Recorded as a failure only if it never got through.
+AGAIN = "throttled by the store: not deleted yet"
+RESTORING = "already being restored"  # an archived object someone had asked for already
 
 
 @dataclass(slots=True)

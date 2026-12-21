@@ -36,9 +36,15 @@ _OBJECT = {
     "w": Params(0.040, 1 / 60e6, 0.003, 1 / 1.2e9),
     "c": Params(0.100, 1 / 50e6, 0.001, 0.0),  # S3 copies ran ~25 MB/s a request, 2,600 at once
     "m": Params(0.040, 0.0, 0.002, 0.0),
+    "u": Params(0.060, 5e-4, 0.003, 2e-5),  # per part, of a finalize
+    "d": Params(0.050, 5e-4, 0.002, 3e-5),  # per key: 1,000 in about half a second
 }
 PRIORS: dict[str, dict[str, Params]] = {
-    "s3": _OBJECT,
+    # S3's DeleteObjects took 0.75 s for 100 keys and 0.9 s for 1,000 on 19 December, and with
+    # each key's ETag, as rayferry deletes, 1.55 s for 250 and for 1,000. Guessed at 0.05 s, the
+    # first units split their batches into requests of 77 keys, each as slow as a thousand, and
+    # ran them on one thread: 100,000 objects were deleted at 650-1,130 a second.
+    "s3": {**_OBJECT, "d": Params(1.5, 2e-5, 0.002, 3e-5)},
     "gs": _OBJECT,
     "az": _OBJECT,
     "file": {
@@ -46,14 +52,23 @@ PRIORS: dict[str, dict[str, Params]] = {
         "w": Params(0.002, 1 / 5e8, 0.0003, 1 / 3e9),
         "c": Params(0.001, 1 / 1e9, 0.0002, 1 / 8e9),
         "m": Params(0.001, 0.0, 0.0002, 0.0),
+        "u": Params(0.002, 1e-5, 0.0003, 1e-6),
+        "d": Params(0.0002, 2e-5, 0.0001, 1e-5),
     },
     "other": {
         "r": Params(0.050, 1 / 30e6, 0.003, 1 / 1e9),
         "w": Params(0.060, 1 / 25e6, 0.003, 1 / 1e9),
         "c": Params(0.060, 1 / 25e6, 0.003, 1 / 1e9),
         "m": Params(0.050, 0.0, 0.003, 0.0),
+        "u": Params(0.060, 5e-4, 0.003, 2e-5),
+        "d": Params(0.060, 1e-3, 0.003, 3e-5),
     },
 }
+# rayferry map: a function of the user's, run on a file's bytes in the unit's thread, at the
+# speed of a pure-Python one; and a Lambda function, a request that waits on its run.
+PRIORS["fn"] = {**PRIORS["other"], "f": Params(0.001, 1 / 50e6, 0.001, 1 / 50e6)}
+PRIORS["lambda"] = {**PRIORS["other"], "w": Params(0.200, 1 / 50e6, 0.0005, 0.0)}
+MAP_OUT, MAP_HELD = 1.0, 3.0  # a map's bytes out, and held, per byte in, until units tell
 
 
 def endpoint_kind(endpoint: str) -> str:
@@ -99,6 +114,7 @@ class Model:
         self.parents: dict[tuple[str, str], Stats] = {}
         self.last: dict[tuple[str, ...], float] = {}  # when each key last got data
         self.slow: dict[int, float] = {}  # per queue: unit time over what its ops predict
+        self.maps: dict[tuple[str, int], tuple[float, float]] = {}  # map_ratios, learned
         self._cache: dict[StatKey, Params] = {}
 
     def update(self, stats: dict[StatKey, Stats], now: float) -> None:
@@ -110,6 +126,24 @@ class Model:
                 acc.merge(st)
                 self.last[k] = now
         self._cache.clear()
+
+    def map_ratios(self, endpoint: str, queue: int) -> tuple[float, float]:
+        """Of a map's function, per byte of a file it is given: the bytes it returns, and the
+        bytes a thread holds at its peak, the file's among them. By queue: a function's own
+        memory weighs more on small files."""
+        return self.maps.get((endpoint, queue), (MAP_OUT, MAP_HELD))
+
+    def mapped(self, endpoint: str, queue: int, given: int, made: int, held: float) -> None:
+        """Learn map_ratios from a unit: the bytes given and returned, and what a thread held
+        per byte given. More held is taken at once: too little ends in running out of memory."""
+        if given <= 0:
+            return
+        if (endpoint, queue) not in self.maps:
+            self.maps[endpoint, queue] = (made / given, max(held, 1.0))
+            return
+        out, most = self.maps[endpoint, queue]
+        self.maps[endpoint, queue] = (out + 0.3 * (made / given - out),
+                                      max(held if held > most else most + 0.3 * (held - most), 1.0))
 
     def unit_scale(self, queue: int) -> float:
         """How much longer than its ops predict a unit of this queue takes: threads waiting

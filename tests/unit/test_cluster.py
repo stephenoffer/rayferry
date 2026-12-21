@@ -53,6 +53,14 @@ def test_a_unit_is_sized_to_an_eighth_of_the_node_it_runs_on() -> None:
     assert node.unit_cap(("rx", "tx")) == 0.9 * 1.6e9 / cluster.UNIT_SHARE
 
 
+def test_a_small_nodes_units_are_sized_so_its_slots_can_fill_it() -> None:
+    """One unit a CPU: eight units of an eighth each, threads rounded down, filled an 8-CPU
+    node's slots and half its card."""
+    node = cluster.new_node(cluster.NodeInfo("n", 8, 1e11, ""), None,
+                            cluster.Preflight(ok=True, nic_bps=1.6e9, mem_limit=10**11))
+    assert node.unit_cap(("rx", "tx")) == 0.9 * 1.6e9 / 4
+
+
 def test_a_node_runs_at_most_one_unit_per_cpu() -> None:
     """Copies inside a store claim 1/64 of a CPU: by CPU alone a 32-CPU node would start
     thousands of worker processes."""
@@ -62,6 +70,22 @@ def test_a_node_runs_at_most_one_unit_per_cpu() -> None:
     assert node.takes(0.0)
     node.running = 32
     assert not node.takes(0.0)
+
+
+def test_a_node_with_every_unit_slot_taken_is_held_back_by_estimates_too_low_to_fill() -> None:
+    """Eight units on an 8-CPU node, each sized for an eighth of an estimate a quarter of its
+    card's speed, filled it at 80% of that estimate. With no slot for a ninth, no unit was ever
+    refused for want of room, the estimate never grew, and 67 GB took 205 s where the card
+    allowed 44. An estimate is held back when units sized from it cannot fill the node."""
+    node = cluster.new_node(cluster.NodeInfo("n", 8, 1e11, ""), None,
+                            cluster.Preflight(ok=True, nic_bps=1.6e9, mem_limit=10**11))
+    node.res["rx"].cap = 0.36e9
+    node.running = 7
+    assert node.held_back(("rx", "disk_w")) == set()  # a free slot: a unit can still be sent
+    node.running = 8
+    assert node.held_back(("rx", "disk_w")) == {"rx", "disk_w"}
+    node.res["rx"].cap = cluster.UNIT_SHARE * node.res["proc"].cap  # each unit fills a process
+    assert node.held_back(("rx", "disk_w")) == {"disk_w"}
 
 
 @pytest.mark.parametrize(("limits", "most"), [

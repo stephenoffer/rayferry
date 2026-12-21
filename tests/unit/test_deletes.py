@@ -5,17 +5,18 @@ import os
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
+from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import CHANGED, aside
+from rayferry.backends.base import CHANGED, aside, delete_each
 from rayferry.backends.fsspec_ import Fsspec
 from rayferry.backends.posixfs import Posix
 from rayferry.backends.s3 import S3
-from rayferry.meta import FileMeta, Kind, Spec
+from rayferry.meta import Classified, FileMeta, Kind, Spec
 
 
 @pytest.fixture
@@ -231,6 +232,34 @@ def test_s3_is_sent_the_etag_of_each_object() -> None:
                     {"Key": "p/c", "ETag": '"3"'}, {"Key": "p/any"}]}})
         kept = store.delete({"a": '"1"', "b": '"2"', "c": '"3"', "any": None})
     assert kept == {"b": CHANGED, "c": "AccessDenied: held"}
+
+
+def test_s3_keys_throttled_alone_are_all_that_is_left_to_delete() -> None:
+    """DeleteObjects answers SlowDown key by key. Sent whole again, the batch counted every key
+    against S3's limit once more."""
+    store = s3()
+    with Stubber(store.client) as stub:
+        stub.add_response("delete_objects", {"Errors": [
+            {"Key": "p/b", "Code": "SlowDown", "Message": "slow"},
+            {"Key": "p/c", "Code": "PreconditionFailed", "Message": "no match"}]})
+        with pytest.raises(ClientError) as err:
+            store.delete({"a": '"1"', "b": '"2"', "c": '"3"'})
+    assert (getattr(err.value, "left"), getattr(err.value, "kept")) == (  # noqa: B009
+        {"b": '"2"'}, {"c": CHANGED})
+
+
+def test_a_store_that_deletes_one_at_a_time_leaves_what_it_had_not_reached() -> None:
+    done: list[str] = []
+
+    def one(rel: str, version: str | None) -> None:
+        if rel == "b":
+            raise TimeoutError("slow")
+        done.append(rel)
+
+    store = SimpleNamespace(classify=lambda exc: Classified(Kind.TRANSIENT))
+    with pytest.raises(TimeoutError) as err:
+        delete_each(cast(Any, store), {"a": None, "b": "2", "c": None}, one)
+    assert done == ["a"] and getattr(err.value, "left") == {"b": "2", "c": None}  # noqa: B009
 
 
 @pytest.mark.parametrize(("conditional", "sent"), [

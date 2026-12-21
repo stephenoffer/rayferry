@@ -11,8 +11,20 @@ import pytest
 
 from rayferry.backends.base import GiB, MiB
 from rayferry.ledger import Ledger
-from rayferry.meta import Classified, FileMeta, Kind, Op, OpKind, OpResult, Outcome, Scope, Spec
-from rayferry.pack import Route
+from rayferry.meta import (
+    NO_COPY,
+    STILL_THERE,
+    Classified,
+    FileMeta,
+    Kind,
+    Op,
+    OpKind,
+    OpResult,
+    Outcome,
+    Scope,
+    Spec,
+)
+from rayferry.packer import Route
 from rayferry.plan import MAX_LOSSES, MAX_TRIES, Plan
 from rayferry.scan import FILTERED
 from rayferry.state import State
@@ -471,6 +483,19 @@ def test_a_move_deletes_what_an_earlier_attempt_had_copied(setup: Setup) -> None
     assert set(state.deletes) == {"out/side", "kept"} and ledger.counts["deleted"] == 1
 
 
+def test_a_delete_owed_for_a_copy_that_has_gone_is_settled(setup: Setup) -> None:
+    """Its source was written again, and that copied: every rerun tried to delete the version
+    that had gone, and said that it failed. A source still as it was is copied again by a run
+    that lists it, and then deleted."""
+    _, ledger, state, src = setup
+    state.spent(FileMeta("c", 10, version="v1"))
+    plan = Plan(ROUTE, cast(Any, src), state, ledger, move=True, verify=True)
+    plan.finish_earlier(1000)
+    [op] = plan.queues.meta
+    plan.outcome(op, OpResult(0, Outcome.DONE, kept=(("c", NO_COPY),)))
+    assert state.deletes == {} and not ledger.failures.first and not ledger.counts["deleted"]
+
+
 def test_a_copy_after_a_move_deletes_nothing(setup: Setup) -> None:
     _, ledger, state, src = setup
     state.spent(FileMeta("done", 10, version="v1"))
@@ -486,3 +511,17 @@ def test_deletes_go_out_in_batches(setup: Setup) -> None:
     assert [len(op.spent) for op in plan.queues.meta] == [1000, 1000]
     plan.flush_deletes(1000, final=True)
     assert [len(op.spent) for op in plan.queues.meta] == [1000, 1000, 500]
+
+
+def test_a_mirrors_deletes_count_as_removed_and_what_stayed_says_why(setup: Setup) -> None:
+    """Unlike a move's, which delete the sources it copied."""
+    plan, ledger, _, _ = setup
+    op = Op(OpKind.DELETE, spent=tuple(FileMeta(rel, 1, version="v") for rel in "abcd"),
+            mirror=True)
+    plan.outcome(op, OpResult(0, Outcome.DONE, kept=(("b", STILL_THERE), ("c", "changed"))))
+    assert ledger.counts["removed"] == 2 and ledger.counts["deleted"] == 0
+    assert [r["rel"] for r in ledger.removed.first] == ["a", "d"]
+    assert [(f["rel"], f["detail"]) for f in ledger.failures.first] == [
+        ("c", "at the destination: changed")]
+    plan.outcome(op, OpResult(0, Outcome.RETRY, "slow down"))
+    assert plan.queues.meta.popleft() is op

@@ -9,19 +9,48 @@ import os
 import time
 from collections import deque
 from collections.abc import Callable
-from typing import Any
+from dataclasses import replace
+from typing import Any, cast
+
+import pyarrow as pa
 
 from rayferry.backends.base import CHANGED, MISREAD, UNVERSIONED, Backend, GiB
 from rayferry.crc import crc32c_combine
-from rayferry.ledger import Ledger
-from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome, Scope
-from rayferry.pack import LIMITS, Large, Queues, Route, footprint, part_size
+from rayferry.ledger import Ledger, Rows
+from rayferry.maps import parts
+from rayferry.meta import (
+    AGAIN,
+    BATCHED,
+    NO_COPY,
+    RESTORING,
+    STILL_THERE,
+    FileMeta,
+    Op,
+    OpKind,
+    OpResult,
+    Outcome,
+    Scope,
+)
+from rayferry.packer import (
+    CHECK_PIECE,
+    LIMITS,
+    MAP_MOST,
+    MAPS,
+    Large,
+    Queues,
+    Route,
+    footprint,
+    part_size,
+)
 from rayferry.roots import local_root
+from rayferry.shards import Group, compact_groups, pack_groups
 from rayferry.state import State
 from rayferry.worker import retry_delay
 
 log = logging.getLogger("rayferry")
 MAX_TRIES = 3
+TOO_BIG = ("over 1 GiB: map reads each file whole, and more than a unit's memory holds "
+           "would take a node to itself")
 MAX_LOSSES = 10  # the same for tries that ended with their node, or without valid credentials,
 # which say little of the file
 COPY_WHOLE = GiB  # server-side copies above this use ranged part copies when the store can
@@ -32,9 +61,24 @@ _AGAIN = (Outcome.RETRY, Outcome.LOST, Outcome.DENIED)
 class Plan:
     def __init__(self, route: Route, src: Backend, state: State, ledger: Ledger, move: bool,
                  verify: bool, covers: Callable[[str, int], bool] = lambda rel, size: True,
-                 refused: Callable[[FileMeta], str] = lambda f: "") -> None:
+                 refused: Callable[[FileMeta], str] = lambda f: "", listed: bool = False,
+                 ) -> None:
         self.covers = covers  # whether this run's filters take in a file of this name and size
         self.refused = refused  # why one that has changed is not to be copied any more, or ""
+        self.listed = listed  # what is deleted goes in removed.parquet: rayferry delete
+        # rayferry check and hash: of each file being read, its pieces left, and those done
+        self.pieces: dict[str, tuple[list[int], list[tuple[int, int, OpResult]]]] = {}
+        self.hashes = Rows("rel", "size", "mtime", "version", *dict.fromkeys(
+            ("crc32c", *route.algos)), types={"size": pa.int64(), "mtime": pa.float64()})
+        # rayferry map: a row a file done, with its output's name or what the function returned
+        self.results = Rows("rel", "size", "mtime", "version", "output", "result",
+                            types={"size": pa.int64(), "mtime": pa.float64()})
+        # rayferry pack and compact: the files, until all are listed and can be grouped; then
+        # each shard's files and where they begin, for index.parquet
+        self.gathered: list[FileMeta] = []
+        self.layout: dict[str, Group] = {}
+        self.index = Rows("rel", "shard", "offset", "size",
+                          types={"offset": pa.int64(), "size": pa.int64()})
         self.route, self.src, self.state, self.ledger = route, src, state, ledger
         self.move, self.verify = move, verify
         self.queues = Queues()
@@ -54,7 +98,7 @@ class Plan:
         return bool(not self.queues.empty() or self.waiting or self.streams or self.lookups)
 
     def empty(self) -> bool:
-        return not self.waits() and not self.deletes
+        return not self.waits() and not self.deletes and not self.gathered
 
     # -- adding work -------------------------------------------------------------------------
 
@@ -67,6 +111,15 @@ class Plan:
         for f in files:
             if count:
                 self.ledger.planned(f)
+            if r.job == "restore":
+                self.queues.push(Op(OpKind.RESTORE, f))
+                continue
+            if r.job in MAPS:
+                self._add_map(f)
+                continue
+            if r.job != "copy":
+                self._add_read(f)
+                continue
             if self.owed.pop(f.rel, None) is not None:  # its copy is not good, then
                 self.state.settled(f.rel)
             whole = r.rename or (r.copy and (f.size <= COPY_WHOLE or not r.caps.copy_part))
@@ -78,6 +131,65 @@ class Plan:
                 self.streams.append(Op(OpKind.STREAM, f))
             else:
                 self._add_large(f)
+
+    def _add_read(self, f: FileMeta) -> None:
+        """A file to check or hash: read whole, or in pieces that run side by side. A hash is
+        read whole for digests made only in order, and not at all for a CRC32C listed, or for
+        no digests: an inventory."""
+        algos = self.route.algos
+        if self.route.job == "hash" and (algos in ((), ("crc32c",)) and (
+                not algos or f.crc32c is not None)):
+            self._hashed(f, [])
+            return
+        step = CHECK_PIECE if self.route.job == "check" or algos == ("crc32c",) else f.size
+        starts = range(0, f.size, step) if f.size else range(1)
+        self.pieces[f.rel] = ([len(starts)], [])
+        kind = OpKind.CHECK if self.route.job == "check" else OpKind.HASH
+        for start in starts:
+            self.queues.push(Op(kind, f, start, min(start + step, f.size), algos=algos))
+
+    def _add_map(self, f: FileMeta) -> None:
+        """A file to give to a map's function: whole, or a line file in parts that run side by
+        side. A Lambda function is given an object of any size."""
+        job = self.route.map
+        assert job is not None
+        if job.gather:  # its group is made in memory, as a map's file is read
+            owed = self.owed.pop(f.rel, None)
+            if owed is not None and list(owed) == [f.version, f.size]:
+                # In an output an earlier attempt wrote, which stopped before deleting it.
+                self.ledger.planned(f, -1)
+                self.ledger.counts["same"] += 1
+                self._spend(f)
+            elif f.size > MAP_MOST:
+                self.ledger.settled(f, "failed", TOO_BIG)
+            else:
+                self.gathered.append(f)
+            return
+        n = parts(f.rel, f.size, job.split)
+        if n:
+            self.pieces[f.rel] = ([n], [])
+            for i in range(n):
+                self.queues.push(Op(OpKind.MAP, f, i * job.split, min((i + 1) * job.split, f.size),
+                                    part=i))
+        elif self.route.job != "lambda" and f.size > MAP_MOST:
+            self.ledger.settled(f, "failed", TOO_BIG)
+        else:
+            self.queues.push(Op(OpKind.MAP, f))
+
+    def all_listed(self) -> None:
+        """Every file is listed: rayferry pack and compact group them, an op a group."""
+        job = self.route.map
+        if job is None or not job.gather or not self.gathered:
+            return
+        for g in (pack_groups(self.gathered, job.target, job.name) if job.gather == "pack" else
+                  compact_groups(self.gathered, job.target, job.name, unique=self.move)):
+            out = FileMeta(g.rel, sum(m.size for m in g.members),
+                           mtime=max(m.mtime for m in g.members))  # what it reads, and when
+            if g.offsets:
+                self.layout[g.rel] = g
+            self.queues.push(Op(OpKind.MAP, out, members=g.members,
+                                attrs=(("last", "1"),) if g.last else ()))
+        self.gathered = []
 
     def _add_large(self, f: FileMeta) -> None:
         old = self.state.uploads.get(f.rel)
@@ -167,8 +279,18 @@ class Plan:
 
     def outcome(self, op: Op, r: OpResult) -> None:
         self.worked += r.outcome is Outcome.DONE
+        if op.kind in BATCHED and r.outcome is Outcome.DONE:
+            op, r = self._paced(op, r)
         if op.kind is OpKind.DELETE:
             self._deleted(op, r)
+        elif op.kind is OpKind.UNDELETE:
+            self._undeleted(op, r)
+        elif op.kind in (OpKind.CHECK, OpKind.HASH) or (op.kind is OpKind.MAP and op.end):
+            self._piece(op, r)
+        elif op.kind is OpKind.RESTORE:
+            self._restored(op, r)
+        elif op.kind is OpKind.MAP:
+            self._mapped(op, r)
         elif op.kind is OpKind.ABORT:
             self._aborted(op, r)
         elif op.kind in _WHOLE:
@@ -199,6 +321,135 @@ class Plan:
                  else self.queues.push(op, front=True))
         else:
             self.ledger.settled(f, o.value, r.detail)
+
+    def _piece(self, op: Op, r: OpResult) -> None:
+        """A piece of a file checked or hashed. The file is done once all its pieces are. One
+        that changed at the source as it was read is not known."""
+        f, o = op.file, r.outcome
+        assert f is not None
+        pieces = self.pieces.get(f.rel)
+        if pieces is None:  # settled by another of its pieces
+            return
+        left, done = pieces
+        if o is Outcome.DONE:
+            self.ledger.moved(op.end - op.start)
+            left[0] -= 1
+            done.append((op.start, op.end, r))
+            if not left[0]:
+                del self.pieces[f.rel]
+                done.sort(key=lambda p: p[0])
+                {OpKind.CHECK: self._checked, OpKind.HASH: self._hashed}.get(
+                    op.kind, self._mapped_parts)(f, done)
+        elif o in _AGAIN or o is Outcome.FATAL:
+            mapping = op.kind is OpKind.MAP  # a function that asked to try again: later
+            if self._again(f, r.detail, op.part if mapping else op.start // CHECK_PIECE, o):
+                self.queues.push(op, front=not mapping)
+            else:
+                del self.pieces[f.rel]
+        else:
+            del self.pieces[f.rel]
+            why = "changed as it was read" if o is Outcome.CHANGED else r.detail
+            self.ledger.settled(f, "failed" if o is Outcome.CHANGED else o.value, why)
+
+    def _restored(self, op: Op, r: OpResult) -> None:
+        """Asked for now, or already; or tried again, or failed."""
+        f, o = op.file, r.outcome
+        assert f is not None
+        if o is Outcome.DONE:
+            self.ledger.counts["already_restoring" if r.detail == RESTORING else "restoring"] += 1
+            self.ledger.moved(f.size)  # what is on its way: progress counts it done
+            self.ledger.finished(f)
+        elif o in _AGAIN or o is Outcome.FATAL:
+            if self._again(f, r.detail, 0, o):
+                self.queues.push(op, front=True)
+        else:
+            self.ledger.settled(f, o.value, r.detail)
+
+    def _mapped(self, op: Op, r: OpResult) -> None:
+        """Its row in results.parquet; or tried again later, or failed."""
+        f, o = op.file, r.outcome
+        assert f is not None
+        if op.members:
+            self._gathered(op, f, r)
+        elif o is Outcome.DONE:
+            got = dict(r.attrs)
+            self.results.add({"rel": f.rel, "size": f.size, "mtime": f.mtime,
+                              "version": f.version, "output": got.get("output"),
+                              "result": got.get("result")})
+            self.ledger.counts["mapped"] += 1
+            self.ledger.counts["outputs"] += int(got.get("outputs", 0))  # rayferry unpack
+            self.ledger.moved(f.size)  # read, or given to a Lambda function
+            self.ledger.finished(f)
+        elif o in _AGAIN or o is Outcome.FATAL:
+            if self._again(f, r.detail, 0, o):
+                self.queues.push(op)  # behind the rest, as Batch Operations redrives
+        else:
+            self.ledger.settled(f, o.value, r.detail)
+
+    def _gathered(self, op: Op, out: FileMeta, r: OpResult) -> None:
+        """A group's output written, or found newer than its files already: a row for each of
+        them, and pack's index; then a move deletes them. Else tried again, or all failed."""
+        o = r.outcome
+        if o in (Outcome.DONE, Outcome.SKIPPED):
+            done = o is Outcome.DONE
+            self.results.add(*({"rel": m.rel, "size": m.size, "mtime": m.mtime,
+                                "version": m.version, "output": out.rel, "result": None}
+                               for m in op.members))
+            if g := self.layout.pop(out.rel, None):
+                self.index.add(*({"rel": m.rel, "shard": out.rel, "offset": at, "size": m.size}
+                                 for m, at in zip(g.members, g.offsets, strict=True)))
+            for m in op.members:
+                if done:
+                    self.ledger.finished(m)
+                else:
+                    self.ledger.planned(m, -1)
+                if self.move:
+                    self._spend(m)
+            self.ledger.counts["mapped" if done else "same"] += len(op.members)
+            self.ledger.counts["outputs"] += done
+            if done:
+                self.ledger.moved(out.size)
+        elif o in _AGAIN or o is Outcome.FATAL:
+            if self._left(out.rel, 0, o):
+                self.queues.push(op)
+            else:
+                for m in op.members:
+                    self.ledger.settled(m, "failed", r.detail)
+        else:
+            for m in op.members:
+                self.ledger.settled(m, o.value, r.detail)
+
+    def _mapped_parts(self, f: FileMeta, done: list[tuple[int, int, OpResult]]) -> None:
+        """A row a part, for a file converted in parts, once all of them are."""
+        self.results.add(*({"rel": f.rel, "size": f.size, "mtime": f.mtime, "version": f.version,
+                            "output": dict(r.attrs).get("output"), "result": None}
+                           for _, _, r in done))
+        self.ledger.counts["mapped"] += 1
+        self.ledger.finished(f)
+
+    def _checked(self, f: FileMeta, done: list[tuple[int, int, OpResult]]) -> None:
+        """The same if all its pieces are; else different, as the first that is says."""
+        if why := next((r.detail for _, _, r in done if r.detail), ""):
+            self.ledger.settled(f, "different", why)
+        else:
+            self.ledger.counts["same"] += 1
+            self.ledger.finished(f)
+
+    def _hashed(self, f: FileMeta, done: list[tuple[int, int, OpResult]]) -> None:
+        """Its row in hashes.parquet: the CRC32C of its pieces joined, or the one listed."""
+        crc = f.crc32c
+        for start, end, r in done:
+            if r.crc32c is not None:
+                crc = r.crc32c if start == 0 else crc32c_combine(cast(int, crc), r.crc32c,
+                                                                 end - start)
+        self.hashes.add({"rel": f.rel, "size": f.size, "mtime": f.mtime, "version": f.version,
+                         "crc32c": None if crc is None else f"{crc:08x}",
+                         **(dict(done[0][2].attrs) if done else {})})
+        self.ledger.counts["hashed"] += 1
+        if done:
+            self.ledger.finished(f)
+        else:  # nothing to read: it is no longer work to do
+            self.ledger.planned(f, -1)
 
     def _large(self, large: Large, op: Op, r: OpResult) -> None:
         f, o, kind = large.meta, r.outcome, op.kind
@@ -282,18 +533,32 @@ class Plan:
         if outcome:
             self.ledger.settled(large.meta, outcome, detail)
 
-    def _left(self, what: str, part: int, o: Outcome) -> bool:
-        """Count one more try that ended this way. False once there were too many. For want of
-        valid credentials, one counts only if anything was done since the last: while nothing
-        works anywhere, it says nothing of this file, and the run stops before long."""
+    def _paced(self, op: Op, r: OpResult) -> tuple[Op, OpResult]:
+        """Keys of a batch the store throttled go back in the queue as a batch of their own,
+        and what was done settles now. A batch throttled whole counts toward giving up; one
+        that got some keys through does not."""
+        again = {rel for rel, why in r.kept if why == AGAIN}
+        rest = tuple(f for f in op.spent if f.rel not in again)
+        if not again or not (len(rest) > sum(why != AGAIN for _, why in r.kept) or self._left(
+                min(again), -2, Outcome.RETRY, MAX_LOSSES)):
+            return op, r  # what never got through is recorded as failed, AGAIN its reason
+        self.queues.meta.append(replace(op, spent=tuple(f for f in op.spent if f.rel in again)))
+        return replace(op, spent=rest), replace(r, kept=tuple(
+            (rel, why) for rel, why in r.kept if why != AGAIN))
+
+    def _left(self, what: str, part: int, o: Outcome, most: int = 0) -> bool:
+        """Count one more try that ended this way. False once there were too many: most, or
+        else as many as such an end allows. For want of valid credentials, one counts only if
+        anything was done since the last: while nothing works anywhere, it says nothing of this
+        file, and the run stops before long."""
         key = (what, part, o)
         if o is Outcome.DENIED:
             if self.denied.get(key) == self.worked:
                 return True
             self.denied[key] = self.worked
         self.tries[key] = self.tries.get(key, 0) + 1
-        return self.tries[key] <= (
-            MAX_LOSSES if o in (Outcome.LOST, Outcome.DENIED) else MAX_TRIES)
+        return self.tries[key] <= (most or (
+            MAX_LOSSES if o in (Outcome.LOST, Outcome.DENIED) else MAX_TRIES))
 
     def _again(self, f: FileMeta, detail: str, part: int = 0, o: Outcome = Outcome.RETRY) -> bool:
         """Whether to try this file (or part) once more. If not, it is recorded as failed."""
@@ -360,19 +625,56 @@ class Plan:
                         op.file.rel, r.detail)
 
     def _deleted(self, op: Op, r: OpResult) -> None:
-        if r.outcome is Outcome.DONE:
+        if op.mirror:
+            self._unmirrored(op, r)
+        elif r.outcome is Outcome.DONE:
             self.ledger.counts["deleted"] += len(op.spent) - len(r.kept)
             kept = dict(r.kept)
+            if self.listed:
+                self.ledger.removed.add(*({"rel": f.rel} for f in op.spent if f.rel not in kept))
             for rel, why in kept.items():
-                self.ledger.record(rel, "delete-failed", why)
-            for f in op.spent:  # a rerun tries the others again, unless it copies them first
-                if f.rel not in kept or kept[f.rel].startswith(CHANGED):
+                if why != NO_COPY:
+                    self.ledger.record(rel, "delete-failed", why)
+            # A rerun tries the others again, unless it copies them first. One whose copy has
+            # gone stayed owed for good: its source had been written again, and that copied.
+            for f in op.spent:
+                if f.rel not in kept or kept[f.rel].startswith(CHANGED) or kept[f.rel] == NO_COPY:
                     self.state.settled(f.rel)
         elif r.outcome in _AGAIN and self._left(op.spent[0].rel, -1, r.outcome):
             self.queues.meta.append(op)
         else:
             for f in op.spent:
                 self.ledger.record(f.rel, "delete-failed", r.detail)
+
+    def _undeleted(self, op: Op, r: OpResult) -> None:
+        """Brought back, or not, and why."""
+        if r.outcome is Outcome.DONE:
+            kept = dict(r.kept)
+            self.ledger.counts["undeleted"] += len(op.spent) - len(kept)
+            for rel, why in kept.items():
+                self.ledger.record(rel, "failed", why)
+        elif r.outcome in _AGAIN and self._left(op.spent[0].rel, -1, r.outcome):
+            self.queues.meta.append(op)
+        else:
+            for f in op.spent:
+                self.ledger.record(f.rel, "failed", r.detail)
+
+    def _unmirrored(self, op: Op, r: OpResult) -> None:
+        """A mirror's deletes at the destination: removed, or failed there. What the source has
+        again is neither."""
+        if r.outcome is Outcome.DONE:
+            kept = dict(r.kept)
+            gone = [f.rel for f in op.spent if f.rel not in kept]
+            self.ledger.counts["removed"] += len(gone)
+            self.ledger.removed.add(*({"rel": rel} for rel in gone))
+            for rel, why in kept.items():
+                if why != STILL_THERE:
+                    self.ledger.record(rel, "failed", f"at the destination: {why}")
+        elif r.outcome in _AGAIN and self._left(op.spent[0].rel, -1, r.outcome):
+            self.queues.meta.append(op)
+        else:
+            for f in op.spent:
+                self.ledger.record(f.rel, "failed", f"at the destination: {r.detail}")
 
     def summary(self) -> dict[str, Any]:
         return {"open_uploads": len(self.queues.open), "waiting": len(self.waiting)}
@@ -391,4 +693,5 @@ def make_route(src: Backend, dst: Backend, move: bool, server_side: str) -> Rout
     if copy and server_side == "auto":
         copy = not getattr(dst, "streams_faster_from", lambda _: False)(src)
     return Route(src.endpoint, dst.endpoint, src.network, dst.network, copy,
-                 copy and d_root is not None, rename, dst.caps)
+                 copy and d_root is not None, rename, dst.caps,
+                 src.caps.pipe_from and dst.caps.pipe_to and not (copy or rename))

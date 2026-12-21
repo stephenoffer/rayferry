@@ -10,7 +10,7 @@ import os
 import re
 import socket
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from typing import Protocol
@@ -19,6 +19,7 @@ from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec
 
 Attrs = Mapping[str, str]
 MiB = 1 << 20
+PIECE = MiB  # what read_chunks hands on at a time
 POOL = 256  # connections a worker process keeps open: one for each thread a unit can have. With
 # 512, one machine copied 11 TB inside S3 more slowly, and 1.1 TB no faster.
 GiB = 1 << 30
@@ -59,6 +60,10 @@ class Caps:
     always_crc: bool = False  # is sent that CRC32C with every write, --verify checksum or not
     checks: bool = True  # a write that comes with a CRC32C fails if something else arrived
     pool: int = POOL  # connections kept: a thread without one makes a new one for each request
+    pipe_from: bool = False  # reads a file a piece at a time (read_chunks): see rayferry.pipe
+    pipe_to: bool = False  # writes from a body as it arrives (write_from, part_from)
+    restores: bool = False  # can make archived objects readable: restore()
+    undeletes: bool = False  # can bring deleted objects back: deleted(), undelete()
 
 
 class Writer(Protocol):
@@ -149,11 +154,66 @@ class Backend(Protocol):
 
     def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:
         """Delete each path if it is still the version given (None: whatever it is now). Raise
-        what is worth retrying (deleting again is harmless); return the paths that were kept,
-        with why. Missing paths count as deleted."""
+        what is worth retrying, marked by partly() with the paths still to delete; return the
+        paths that were kept, with why. Missing paths count as deleted."""
+        ...
+
+    def restore(self, rel: str, days: int, tier: str) -> str:
+        """Ask for an archived object to be made readable, for days where the store keeps a
+        copy for a time, at a tier: bulk, standard or expedited. Returns "", or RESTORING where
+        that was asked for already. Only where caps.restores."""
+        ...
+
+    def deleted(self, rel_dir: str) -> Iterator[list[FileMeta]]:
+        """Pages of the deleted objects under rel_dir, in any depth, that undelete() can bring
+        back: each with when it was deleted as its mtime, and as its version what undelete()
+        needs. Only where caps.undeletes."""
+        ...
+
+    def undelete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        """Bring back each path as deleted() listed it; as delete() does, raise what is worth
+        retrying, marked by partly(), and return the paths not brought back, with why."""
         ...
 
     def classify(self, exc: BaseException) -> Classified: ...
+
+
+class Body(Protocol):
+    """Bytes for a write that arrive as they are read: exactly len(body) of them."""
+
+    # None if no CRC32C is wanted; else that of the bytes, whole once they have all been read
+    crc: int | None
+
+    def __len__(self) -> int: ...
+
+    def read(self, n: int | None = -1) -> bytes: ...
+
+
+class Pipes(Protocol):
+    """A backend whose caps say pipe_from reads a file a piece at a time; one whose caps say
+    pipe_to writes from a Body. A copy between two such stores uses both directions of the
+    network card at once (rayferry.pipe)."""
+
+    def read_chunks(
+        self, rel: str, start: int, end: int | None, version: str | None,
+    ) -> tuple[Iterator[bytes], dict[str, str]]:
+        """read(), as it arrives: content headers at once, then the bytes, in pieces of up to
+        PIECE. The pieces raise SourceChanged if the file changed while it was read."""
+        ...
+
+    def write_from(
+        self, rel: str, body: Body, attrs: Attrs, meta: FileMeta, no_clobber: bool,
+        crc: int | None,
+    ) -> None:
+        """write(), from a Body. Nothing lands unless every byte came, and, with crc or a
+        CRC32C kept by the body, unless what landed matches it."""
+        ...
+
+    def part_from(
+        self, rel: str, upload_id: str, number: int, offset: int, body: Body, crc: int | None,
+    ) -> str:
+        """mpu_part(), from a Body."""
+        ...
 
 
 def option(spec: Spec, name: str, default: str | None = None) -> str | None:
@@ -345,17 +405,29 @@ def delete_aside(rel: str, version: str, path: str, taken: str, look: Callable[[
     raise SourceChanged(rel)
 
 
+def partly(exc: BaseException, left: Mapping[str, str | None],
+           kept: dict[str, str]) -> BaseException:
+    """exc, from a delete that did part of its work: left is what it has still to delete, and
+    kept what it kept so far. A retry sends only what is left. Sent whole again, a batch of
+    1,000 keys with ten throttled counted all 1,000 against the store's limit once more, drew
+    more throttles, and S3 deletes fell to a quarter of what it takes."""
+    setattr(exc, "left", dict(left))  # noqa: B010
+    setattr(exc, "kept", kept)  # noqa: B010
+    return exc
+
+
 def delete_each(b: Backend, old: Mapping[str, str | None],
                 one: Callable[[str, str | None], object]) -> dict[str, str]:
     """Backend.delete for stores that delete one path per request."""
-    kept = {}
-    for rel, version in old.items():
+    kept: dict[str, str] = {}
+    items = list(old.items())
+    for i, (rel, version) in enumerate(items):
         try:
             one(rel, version)
         except Exception as exc:
             c = b.classify(exc)
             if c.retryable:
-                raise
+                raise partly(exc, dict(items[i:]), kept) from None
             if c.kind is Kind.PRECONDITION:
                 kept[rel] = f"{CHANGED}{f': {exc}' if str(exc) != rel else ''}"[:300]
             elif c.kind is not Kind.NOT_FOUND:

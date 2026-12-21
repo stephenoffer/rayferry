@@ -20,12 +20,22 @@ whole. What it hands back is listed with four times as many names a task, up to 
 first files are copied.
 
 S3 and Google Cloud Storage are split by key range, so a flat folder with a million files lists in
-parallel. A range that begins at a folder is first cut at that folder's subfolders, with one request
-and at most 64 cuts, before any of its keys are listed. A range that still has keys left after a
-task is cut where the keys of its first page suggest, and also at the folders past its last key,
-which takes one request for each folder above that key. Other stores are walked directory by
-directory. When only the source is split this way, its files are looked up at the destination by
-name, so a huge folder there isn't listed to find a few of them.
+parallel. With `--include 'logs/2025-*'` only the keys that begin with `logs/2025-` are listed. A
+range that begins at a folder is first cut at that folder's subfolders, with one request and at most
+64 cuts, before any of its keys are listed. A range that still has keys left after a task is cut
+where the keys of its first page suggest, and also at the folders past its last key, which takes one
+request for each folder above that key. When only the source is split this way, its files are looked
+up at the destination by name, so a huge folder there isn't listed to find a few of them. Other
+stores are walked directory by directory, and skip the folders an `--include` pattern can't reach.
+
+Up to two listings run at once for each node, or four on a cluster of one or two nodes. While no
+file waits to be copied, so that the run waits on listing alone, up to 16 run for each node.
+
+Before the cuts at folders and the wider listing, a tree of folders listed slowly. On S3, 100,000
+keys in 100 folders took 10 to 12 seconds in the races of the other jobs, and `rayferry scan` of
+them took 10.9 seconds on one machine. A copy of the benchmarks' 50 GB sample, 47,342 files already
+all at the destination, took 14.1 to 14.8 seconds from S3 to S3 at commit `5a9645d` and 7.7 to 7.8
+at `7f7f924`, which added both. To a local disk it took 11.5 to 12.0 seconds, then 8.1 to 8.3.
 
 A directory with more than 100,000 entries on a filesystem is split by name between several tasks. In
 Azure and S3 Express such a folder is listed in parts, one after another. One task still lists the
@@ -46,12 +56,16 @@ the start, while Rayferry is still learning, and at the end, so nodes finish tog
 ## Give each task the right share
 
 Each batch has a predicted use of five things on its node: network in, network out, disk reads, disk
-writes and CPU. The largest of those, as a fraction of what the node can do, sets the task's
-`num_cpus`.
+writes and CPU. A node takes a batch only while each of its estimates has room for it, as a store
+does for requests. A node running nothing takes any one batch, however large.
 
-Say a batch would use an eighth of a 32-CPU node's network and almost no CPU. It asks Ray for 4
-CPUs, and Ray's normal scheduling then stops a ninth such batch from landing there. The number is
-rounded up to one of a fixed set of values so that Ray can reuse its worker processes.
+The task asks Ray for the CPUs it is predicted to use, rounded up to one of a fixed set of values so
+that Ray can reuse its worker processes. A batch that moves an eighth of a 32-CPU node's network at
+a tenth of a core asks for an eighth of a CPU. Until December 2026 its share of the network set its
+CPUs, 4 of them, and eight such batches held every CPU of a node whose network card was at 80%.
+
+A batch is sized for at most an eighth of each estimate of its node, so that batches pack finely. On
+a node with fewer than 16 CPUs it may take more, as one batch per CPU must still fill the node.
 
 When a node has room, Rayferry picks the batch that best fits what is left on the node and at the
 stores.
@@ -61,6 +75,22 @@ makes the copy, a task moves no bytes and only waits for replies, so it may keep
 at once: enough to give the store its estimated rate for 5 seconds, shared among all the CPUs in the
 cluster, from 128 to 256 a task. With at most 128, a single machine left most of its CPUs idle.
 Memory, a short queue and the limits below can give a task fewer.
+
+## Read and write at once
+
+A file of 1 MiB or more, and each part of a larger one, is written while it is read. One thread reads
+it into a buffer of 8 MiB, and the task's thread sends on what has arrived, so the network card
+carries the file in and out at once. In a simulated run of eight nodes copying between buckets, this
+took the copy from 61 s to 38 s, where the network cards allowed 33.
+
+The last bytes go out only once the read has ended well and, with checksums, has matched the
+source's CRC32C, so a store never keeps a copy whose read failed. Both stores must support it: S3
+over HTTPS, and filesystems. An S3 bucket that checks a CRC32C sent with each write, as AWS buckets
+do by default, also needs `awscrt`, which `rayferry[s3]` installs. Without it, and between other
+stores, a file is read whole and then written. Uploads to S3 over HTTPS are sent unsigned, as the
+AWS SDKs send streamed uploads: TLS and the CRC32C protect them.
+
+## Keep to the limits
 
 A task also keeps to `--max-connections`, to the connections a store's client holds open (`max_pool`
 for S3), and to the threads and open files its node allows. A container can allow few.
@@ -77,6 +107,23 @@ Two things are learned: how long requests take, and how much each node and store
 The time a request takes is modeled as a fixed cost plus a cost per byte, for each store and type of
 file. Every finished batch updates the model, and data from 30 seconds ago counts half as much as
 new data.
+
+Requests that move no bytes are modeled by kind: looking at a file, starting, finishing or abandoning
+a multipart upload, and deleting. Finishing an upload costs more for each part, and a delete for
+each name in it. A store counts each name in a delete as a request in its class of writes, as S3
+does against its 3,500 a second, so Rayferry does too. A move's deletes at its source have an
+estimate of their own, and `sync` deletes through the same batches as copies. Until December 2026
+they shared one cost, and a delete of 1,000 names was counted as a single read.
+
+A task of deletes takes the names a quarter of its store's estimate deletes in about a second, and
+splits a batch when that is fewer than it holds. S3 took about 1.5 seconds to answer a delete of
+anything from 250 to 1,000 names, each deleted only as the version listed. Sized by threads alone,
+one task took every name waiting and ran for ten seconds while the others found none to take.
+Names the store throttles go back to the dispatcher, to be sent at the rate it allows once it has
+heard. Retried inside the task, they held it for up to 18 seconds while the estimate fell. A move
+still deletes a source only once the task that copied it reports, so what the last tasks copied is
+deleted after them: in a simulated move of 100,000 small files, about 29,000 deletes were still
+waiting when the copies ended.
 
 Capacity is adjusted once a second. An estimate that is holding work back
 goes up while requests keep their speed, and a store's only while it finishes about as many requests
@@ -101,16 +148,38 @@ Files sent whole get no second try with `--overwrite never`, and nothing does in
 filesystem, which renames. A second try needs a node with a CPU free, and waits while the store is
 at its estimated limit of requests.
 
+## The same loop for other jobs
+
+A copy is one bulk job of many. Each other command runs through the same loop: list, cost each file
+from what the listing says of it, fill units that fit what each node and store can take, and learn
+from what they report. What changes is the work a file gets, and so what it costs.
+
+| Command | What each file gets | What it is costed as |
+|---|---|---|
+| `delete` | A key in a batch delete: a thousand a request on S3 | One request a key, in the store's class of writes. S3 takes about 3,500 a second |
+| `check --checksum`, `hash` | A read, digested as the bytes arrive: of both sides, to check | The reads, and the CPU each digest takes per byte, learned while running |
+| `rewrite` | A copy onto itself that the store makes, only of the version listed | A copy inside the store |
+| `restore`, `undelete` | A request to make it readable, or to bring it back | One request each |
+| `map`, `convert` | A read, your function or a converter, and a write | The function as a resource of its own: its time, CPU and memory per byte, and the bytes it returns per byte it is given, learned while running |
+| `map --lambda` | An invocation of your Lambda function | A request to Lambda, whose limit is learned from its throttles |
+| `pack`, `compact` | A place in a group of files that becomes one output | The group's reads, 16 at a time, and one write |
+| `stage` | A copy onto every node's own disk | A copy for each node, run on that node alone |
+
+So a conversion that needs every CPU gets them, a delete runs at the rate the store takes keys, and
+a function that holds a lot of memory for each byte it is given gets fewer files at once.
+
 ## Where to look in the code
 
 | Module | Job |
 |---|---|
 | `scan.py`, `listing.py` | Paired listings |
-| `pack.py` | Queues, batches and `num_cpus` |
+| `packer.py` | Queues, batches and `num_cpus` |
 | `model.py` | Request times |
 | `control.py` | Capacity estimates, and pausing bad nodes |
 | `dispatch.py` | The loop that ties these together |
 | `worker.py` | The Ray task that moves bytes |
 | `sync.py` | What a `sync` may delete |
+| `maps.py`, `formats.py` | `map`'s functions and Lambda, and `convert`'s formats |
+| `shards.py` | `pack`, `compact` and `unpack` |
 | `roots.py` | Which place a URI means, and whether a node sees it |
 | `backends/` | One module per kind of store |

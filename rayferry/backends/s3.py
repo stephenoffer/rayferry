@@ -7,7 +7,7 @@ import functools
 import hashlib
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import Any
@@ -16,6 +16,7 @@ from urllib.parse import urlencode, urlparse
 import boto3
 import botocore.session
 from botocore import UNSIGNED
+from botocore.compat import HAS_CRT
 from botocore.config import Config
 from botocore.credentials import (
     AssumeRoleCredentialFetcher,
@@ -30,13 +31,16 @@ from botocore.exceptions import (
     HTTPClientError,
     NoCredentialsError,
     PartialCredentialsError,
+    UnseekableStreamError,
 )
 from botocore.exceptions import ConnectionError as BotoConnectionError
 
 from rayferry.backends.base import (
     CHANGED,
+    PIECE,
     POOL,
     Attrs,
+    Body,
     Caps,
     GiB,
     MiB,
@@ -51,12 +55,22 @@ from rayferry.backends.base import (
     http_class,
     join,
     option,
+    partly,
     retry_after,
     secret,
     split_uri,
 )
 from rayferry.backends.net import share_botocore
-from rayferry.meta import Classified, FileMeta, Kind, Scope, Spec, is_archived, type_key
+from rayferry.meta import (
+    RESTORING,
+    Classified,
+    FileMeta,
+    Kind,
+    Scope,
+    Spec,
+    is_archived,
+    type_key,
+)
 
 _THROTTLE = {
     "SlowDown", "Throttling", "ThrottlingException", "RequestLimitExceeded", "TooManyRequests",
@@ -91,6 +105,13 @@ def _restored(obj: dict[str, Any]) -> bool:
     status = obj.get("RestoreStatus", {})
     return 'ongoing-request="false"' in obj.get("Restore", "") or (
         "RestoreExpiryDate" in status and not status.get("IsRestoreInProgress"))
+
+
+def _pieces(body: Any) -> Iterator[bytes]:
+    try:
+        yield from body.iter_chunks(PIECE)
+    finally:
+        body.close()  # one given up: its connection is not put back with bytes still to come
 
 
 def _attrs_from(resp: dict[str, Any]) -> dict[str, str]:
@@ -201,6 +222,13 @@ class S3:
         # As resolved: an option and AWS_ENDPOINT_URL name one store, and AWS has one namespace.
         host = urlparse(self.client.meta.endpoint_url).netloc
         self.aws = ".amazonaws.com" in host
+        # A signed payload is read twice, once to sign it: a body that arrives as it is sent
+        # cannot be. Over TLS botocore leaves streamed bodies unsigned, when it sees a checksum
+        # sent with them; it does not see ours, so it is told. Over plain HTTP, bodies are sent
+        # whole and signed.
+        self.streams = urlparse(self.client.meta.endpoint_url).scheme == "https"
+        if self.streams:
+            self.client.meta.config.s3["payload_signing_enabled"] = False
         host = "" if self.aws else host
         self.endpoint = f"s3://{host + '/' if host else ''}{self.bucket}"
         self.network = True
@@ -235,6 +263,9 @@ class S3:
             # Stores that only resemble S3 may not know the header: there, when asked to.
             always_crc=flag(spec, "checksums", self.aws and not express),
             checks=flag(spec, "checksums", True),
+            pipe_from=True,
+            pipe_to=self.streams and (HAS_CRT or not flag(spec, "checksums", True)),
+            restores=self.aws and not express, undeletes=not express,
         )
 
     def key(self, rel: str) -> str:
@@ -338,9 +369,8 @@ class S3:
                                                **self.read_kw)["TagSet"]
         return {"tags": urlencode([(t["Key"], t["Value"]) for t in found])} if found else {}
 
-    def read(
-        self, rel: str, start: int, end: int | None, version: str | None,
-    ) -> tuple[bytes, dict[str, str]]:
+    def _get(self, rel: str, start: int, end: int | None, version: str | None,
+             ) -> tuple[Any, dict[str, str]]:
         kw: dict[str, Any] = {"Bucket": self.bucket, "Key": self.key(rel), **self.read_kw,
                               **self.sse_c}
         if version:
@@ -348,13 +378,37 @@ class S3:
         if start or end is not None:
             kw["Range"] = f"bytes={start}-{'' if end is None else end - 1}"
         resp = self.client.get_object(**kw)
-        data = resp["Body"].read()
-        if end is not None and len(data) != end - start:
-            raise SourceChanged(f"{rel}: expected {end - start} bytes, got {len(data)}")
         # Not only if it says that there are tags: without the permission it says nothing. The
         # attributes of a file read in parts come from head().
         tags = self._tags(rel) if self.tags and end is None else {}
-        return data, _attrs_from(resp) | tags
+        return resp["Body"], _attrs_from(resp) | tags
+
+    def read(
+        self, rel: str, start: int, end: int | None, version: str | None,
+    ) -> tuple[bytes, dict[str, str]]:
+        body, attrs = self._get(rel, start, end, version)
+        data = body.read()
+        if end is not None and len(data) != end - start:
+            raise SourceChanged(f"{rel}: expected {end - start} bytes, got {len(data)}")
+        return data, attrs
+
+    def read_chunks(
+        self, rel: str, start: int, end: int | None, version: str | None,
+    ) -> tuple[Iterator[bytes], dict[str, str]]:
+        body, attrs = self._get(rel, start, end, version)
+        return _pieces(body), attrs
+
+    def _piped(self, body: Body, crc: int | None) -> dict[str, str] | None:
+        """What to send with a body as it is read, for the store to check: the CRC32C if it is
+        known, or where one is kept, to have botocore work it out as it sends and send it after
+        the bytes. None where the body must be sent whole: over plain HTTP, and where that
+        CRC32C is wanted but botocore can work one out only with awscrt (botocore[crt])."""
+        if not self.streams:
+            return None
+        if crc is not None or body.crc is None or not self.caps.native_crc:
+            return {"ChecksumCRC32C": b64crc(crc)} if (
+                crc is not None and self.caps.native_crc) else {}
+        return {"ChecksumAlgorithm": "CRC32C"} if HAS_CRT else None
 
     def _exists_error(self, exc: ClientError, rel: str, no_clobber: bool) -> BaseException:
         """A 412 on a no-clobber write means the destination exists, not that the source moved."""
@@ -386,6 +440,23 @@ class S3:
         except ClientError as exc:
             raise self._exists_error(exc, rel, no_clobber) from exc
 
+    def write_from(
+        self, rel: str, body: Body, attrs: Attrs, meta: FileMeta, no_clobber: bool,
+        crc: int | None,
+    ) -> None:
+        sums = self._piped(body, crc)
+        if sums is None:
+            data = body.read()
+            self.write(rel, data, attrs, meta, no_clobber, body.crc if crc is None else crc)
+            return
+        kw = {"Bucket": self.bucket, "Key": self.key(rel), "Body": body,
+              "ContentLength": len(body), **_headers(attrs), **self.write_kw,
+              **self._absent(rel, no_clobber), **sums}
+        try:
+            self.client.put_object(**kw)
+        except ClientError as exc:
+            raise self._exists_error(exc, rel, no_clobber) from exc
+
     def open_write(self, rel: str, attrs: Attrs, meta: FileMeta) -> Writer:
         raise NotImplementedError("S3 uses multipart uploads for large files")
 
@@ -400,6 +471,19 @@ class S3:
         if crc and self.caps.native_crc:
             kw.update(ChecksumAlgorithm="CRC32C", ChecksumType="FULL_OBJECT")
         return self.client.create_multipart_upload(**kw)["UploadId"]
+
+    def part_from(
+        self, rel: str, upload_id: str, number: int, offset: int, body: Body, crc: int | None,
+    ) -> str:
+        sums = self._piped(body, crc)
+        if sums is None:
+            data = body.read()
+            return self.mpu_part(rel, upload_id, number, offset, data,
+                                 body.crc if crc is None else crc)
+        kw = {"Bucket": self.bucket, "Key": self.key(rel), "UploadId": upload_id,
+              "PartNumber": number, "Body": body, "ContentLength": len(body), **self.read_kw,
+              **self.sse_c, **sums}
+        return self.client.upload_part(**kw)["ETag"]
 
     def mpu_part(
         self, rel: str, upload_id: str, number: int, offset: int, data: bytes, crc: int | None,
@@ -539,23 +623,74 @@ class S3:
                     if now is not None and now.version != old[rel]:
                         kept[rel] = CHANGED
         rels = [rel for rel in old if rel not in kept]
+        return self._delete_objects(rels, old, kept, lambda rel: (
+            {"ETag": old[rel]} if old[rel] and self.caps.conditional else {}))
+
+    def deleted(self, rel_dir: str) -> Iterator[list[FileMeta]]:
+        """Objects whose latest version is a delete marker, with a version before it to bring
+        back: the marker's VersionId as their version, and the size of that version. A key's
+        versions may go on into the next page: keys before NextKeyMarker are complete."""
+        root, marker, size = self._base(), dict[str, tuple[str, float]](), dict[str, int]()
+        for page in self.client.get_paginator("list_object_versions").paginate(
+                Bucket=self.bucket, Prefix=self._base(rel_dir), **self.read_kw):
+            for m in page.get("DeleteMarkers", []):
+                if m.get("IsLatest"):
+                    marker[m["Key"]] = (m["VersionId"], m["LastModified"].timestamp())
+            for v in page.get("Versions", []):
+                size.setdefault(v["Key"], v.get("Size", 0))  # a key's newest comes first
+            done = page.get("NextKeyMarker") if page.get("IsTruncated") else None
+            ready = sorted(k for k in size.keys() | marker.keys() if done is None or k < done)
+            found = [(k, marker.pop(k, None), size.pop(k, None)) for k in ready]
+            yield [FileMeta(k[len(root):], s, mtime=m[1], changed=m[1], version=m[0])
+                   for k, m, s in found if m is not None and s is not None]
+
+    def undelete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        """Delete each delete marker: the version before it is the object again. One written
+        since has a newer version, which stays the object."""
+        return self._delete_objects(list(old), old, {}, lambda rel: {"VersionId": old[rel]})
+
+    def _delete_objects(self, rels: list[str], old: Mapping[str, str | None],
+                        kept: dict[str, str], extra: Callable[[str], dict[str, Any]],
+                        ) -> dict[str, str]:
+        again: dict[str, str | None] = {}  # what the store answered SlowDown for, key by key
+        first: ClientError | None = None
+        root = self._base()
         for i in range(0, len(rels), 1000):
-            objects = [{"Key": self.key(rel), **(
-                {"ETag": old[rel]} if old[rel] and self.caps.conditional else {})}
-                for rel in rels[i:i + 1000]]
-            resp = self.client.delete_objects(
-                Bucket=self.bucket, Delete={"Objects": objects, "Quiet": True}, **self.read_kw)
-            root = self._base()
+            objects = [{"Key": self.key(rel), **extra(rel)} for rel in rels[i:i + 1000]]
+            try:
+                resp = self.client.delete_objects(
+                    Bucket=self.bucket, Delete={"Objects": objects, "Quiet": True},
+                    **self.read_kw)
+            except Exception as exc:
+                if not self.classify(exc).retryable:
+                    raise
+                raise partly(exc, {**again, **{r: old[r] for r in rels[i:]}}, kept) from None
             for e in resp.get("Errors", []):
+                rel = e["Key"][len(root):]
                 err = ClientError({"Error": {"Code": e.get("Code", ""),  # e.g. SlowDown
                                              "Message": e.get("Message", "")}}, "DeleteObjects")
                 c = self.classify(err)
                 if c.retryable:
-                    raise err
-                if c.kind is not Kind.NOT_FOUND:
-                    kept[e["Key"][len(root):]] = CHANGED if c.kind is Kind.PRECONDITION else (
+                    again[rel], first = old[rel], first or err
+                elif c.kind is not Kind.NOT_FOUND:
+                    kept[rel] = CHANGED if c.kind is Kind.PRECONDITION else (
                         f"{e.get('Code')}: {e.get('Message')}"[:300])
+        if first is not None:
+            raise partly(first, again, kept)
         return kept
+
+    def restore(self, rel: str, days: int, tier: str) -> str:
+        """A temporary copy, for days, of an object in Glacier Flexible Retrieval or Deep
+        Archive. Asked twice, S3 answers that it is on its way."""
+        try:
+            self.client.restore_object(
+                Bucket=self.bucket, Key=self.key(rel), **self.read_kw, RestoreRequest={
+                    "Days": days, "GlacierJobParameters": {"Tier": tier.title()}})
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") == "RestoreAlreadyInProgress":
+                return RESTORING
+            raise
+        return ""
 
     def classify(self, exc: BaseException) -> Classified:
         if isinstance(exc, ClientError):
@@ -584,4 +719,6 @@ class S3:
             return Classified(Kind.TRANSIENT, Scope.NODE)
         if isinstance(exc, (BotoConnectionError, HTTPClientError)):
             return Classified(Kind.TRANSIENT)
+        if isinstance(exc, UnseekableStreamError):  # sent again once part of a piped body had
+            return Classified(Kind.TRANSIENT)  # gone: read again, it goes whole
         return classify_os(exc)

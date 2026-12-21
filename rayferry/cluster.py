@@ -52,12 +52,13 @@ class NodeInfo:
     ip: str
 
 
-def alive_nodes() -> dict[str, NodeInfo]:
-    """Nodes that can run tasks; nodes without CPUs (such as a dedicated head) are left out."""
+def alive_nodes(only: str = "") -> dict[str, NodeInfo]:
+    """Nodes that can run tasks; nodes without CPUs (such as a dedicated head) are left out.
+    With only, that node alone, if it can: rayferry stage runs a copy on each node by itself."""
     out = {}
     for n in ray.nodes():
         res: dict[str, Any] = n.get("Resources", {})
-        if n.get("Alive") and res.get("CPU", 0) > 0:
+        if n.get("Alive") and res.get("CPU", 0) > 0 and only in ("", n["NodeID"]):
             out[n["NodeID"]] = NodeInfo(n["NodeID"], float(res["CPU"]), float(res.get("memory", 0)),
                                         n.get("NodeManagerAddress", ""))
     return out
@@ -160,11 +161,26 @@ class Node:
         return (f"{self.id[:8]} held {self.held:.2f}/{self.limit:.1f} running {self.running} "
                 f"breaker {self.breaker.level} {caps}")
 
+    def shares(self) -> float:
+        """Units that share each estimate of the node at least: UNIT_SHARE, for fine grain to
+        pack, but no more than half its unit slots, one a CPU. Its units' threads are rounded
+        down, and an eighth of an 8-CPU node made units of one thread that filled every slot
+        and half of its card."""
+        return min(UNIT_SHARE, max(1.0, self.cpu / 2))
+
     def unit_cap(self, dims: tuple[str, ...]) -> float:
-        """Bytes/s one unit may be sized for: the per-process ceiling, and 1/UNIT_SHARE of the
-        estimate on each resource its bytes pass through. A unit claiming half a node packs
-        badly, and rounding its num_cpus up the ladder wastes up to 30% of it."""
-        return min(self.res["proc"].cap, *(self.res[d].cap / UNIT_SHARE for d in dims))
+        """Bytes/s one unit may be sized for: the per-process ceiling, and its share of the
+        estimate on each resource its bytes pass through."""
+        return min(self.res["proc"].cap, *(self.res[d].cap / self.shares() for d in dims))
+
+    def held_back(self, dims: tuple[str, ...]) -> set[str]:
+        """The estimates that hold the work back when every unit slot is taken, one a CPU: a
+        unit may be sized for a share of each, and from one below the hardware it is too
+        small to fill it, with no slot for another. Eight units of 8 CPUs filled a node at 80%
+        of an estimate a quarter of its card's speed, and it never grew."""
+        if self.running < self.cpu:
+            return set()
+        return {d for d in dims if self.res[d].cap / self.shares() < self.res["proc"].cap}
 
     def absorb(self, c: Counters) -> None:
         """Turn the probe's cumulative counters into per-second rates."""

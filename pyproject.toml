@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "rayferry"
 dynamic = ["version"]
-description = "Copy, move and sync files between clouds, buckets and disks with every machine in a Ray cluster."
+description = "Copy, move, sync, check, convert and stage files across clouds, buckets and disks with every machine in a Ray cluster."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
@@ -18,11 +18,15 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-s3 = ["boto3>=1.40.61", "urllib3>=1.26"]  # conditional copies and deletes
+# 1.40.61: conditional copies and deletes. crt: a CRC32C worked out as a body is sent, for
+# uploads that start before their read is over (rayferry.pipe).
+s3 = ["boto3[crt]>=1.40.61", "urllib3>=1.26"]
 gcs = ["google-cloud-storage>=3", "google-auth>=2.20", "requests>=2.31", "urllib3>=1.26"]
 azure = ["azure-storage-blob>=12.20", "azure-identity>=1.15", "requests>=2.31", "urllib3>=1.26"]
 sftp = ["paramiko>=3"]
-all = ["rayferry[s3,gcs,azure,sftp]"]
+avro = ["fastavro>=1.9"]  # rayferry convert from Avro
+images = ["Pillow>=10.1"]  # rayferry convert to JPEG, PNG or WebP
+all = ["rayferry[s3,gcs,azure,sftp,avro,images]"]
 test = ["pytest>=8", "hypothesis>=6.100"]
 bench = ["rayferry[s3]", "ray[data]"]  # for the scripts in benchmarks/
 

@@ -23,8 +23,9 @@ import ray
 
 from rayferry.backends import open_backend
 from rayferry.backends.base import Backend, ours, shown, unsafe
-from rayferry.meta import FileMeta, Spec
-from rayferry.pack import LIMITS, queue_of
+from rayferry.maps import kind_of, outputs
+from rayferry.meta import FileMeta, Spec, past
+from rayferry.packer import LIMITS, queue_of
 from rayferry.roots import confirm, leads_inside, local_root
 from rayferry.worker import patiently
 
@@ -68,6 +69,14 @@ class ScanConfig:
     dry_run: bool = False
     move: bool = False
     mirror: bool = False
+    purge: bool = False  # rayferry delete: what is listed is deleted, not copied
+    check: bool = False  # rayferry check: pairs are compared, nothing is copied
+    checksum: bool = False  # and those alike by size and listing are read at both ends
+    keep_class: str = ""  # rayferry rewrite: objects in this storage class are as asked
+    restore: bool = False  # rayferry restore: archived objects are planned, the rest readable
+    outputs: tuple[str, str, int] | None = None  # rayferry map: suffix, swap, split, as outputs
+    formats: tuple[str, ...] | None = None  # rayferry convert: the extensions it reads
+    alone: bool = False  # rayferry pack, compact and unpack: what dst has has no bearing
     case_insensitive: bool = False
     dst_dirs: bool = False  # the destination's names are paths through directories
     max_key: int = 1024
@@ -90,6 +99,7 @@ class ScanInfo:
     listed: int = 0
     same: int = 0
     found: list[str] = field(default_factory=list)  # of --files-from, copied or not
+    differ: list[tuple[str, str, str]] = field(default_factory=list)  # check: name, how, why
 
 
 def _digits(s: str, start: int) -> int:
@@ -224,6 +234,11 @@ def needs_copy(src: FileMeta, dst: FileMeta | None, cfg: ScanConfig) -> bool:
     """Whether the overwrite policy wants this file sent."""
     if dst is None or dst.special not in ("", "archived"):  # that one is there, in its own class
         return True
+    if cfg.keep_class and dst.type_key.split("|")[1] == cfg.keep_class:
+        return False
+    if cfg.outputs is not None:  # a map's output: done, unless its source changed since
+        return cfg.overwrite == "always" or (
+            cfg.overwrite != "never" and src.mtime > dst.mtime + 1.0)
     if cfg.overwrite == "never":
         return False
     crcs = src.crc32c is not None and dst.crc32c is not None
@@ -237,6 +252,19 @@ def needs_copy(src: FileMeta, dst: FileMeta | None, cfg: ScanConfig) -> bool:
     if crcs:
         return False
     return src.mtime > dst.mtime + 1.0  # the source changed after the destination was written
+
+
+def differs(src: FileMeta, dst: FileMeta | None) -> tuple[str, str]:
+    """rayferry check: ("missing" or "different", why), or ("", "") for a pair alike by what the
+    listings say: size, and CRC32C where both stores list one."""
+    if dst is None or dst.special not in ("", "archived"):
+        return "missing", "not at the destination"
+    if dst.size != src.size:
+        return "different", f"{src.size:,} bytes at the source, {dst.size:,} at the destination"
+    if src.crc32c is not None and dst.crc32c is not None and src.crc32c != dst.crc32c:
+        return "different", (f"CRC32C {src.crc32c:08x} at the source, {dst.crc32c:08x} at the "
+                             "destination")
+    return "", ""
 
 
 def _ours(rel: str) -> bool:
@@ -265,6 +293,8 @@ def wanted(rel: str, cfg: ScanConfig) -> bool:
         return False
     if cfg.include and not any(fnmatch.fnmatchcase(rel, p) for p in cfg.include):
         return False
+    if cfg.formats is not None and kind_of(rel)[0] not in cfg.formats:
+        return False  # rayferry convert leaves what it does not read alone, as a filter does
     return not any(fnmatch.fnmatchcase(rel, p) for p in cfg.exclude)
 
 
@@ -339,6 +369,7 @@ class _Collector:
                 parts = _key(f.rel, cfg).split("/")
                 dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
         lowered: set[str] = set()
+        outs: set[str] = set()  # a map's outputs' names
         self.info.listed += sum(not _ours(f.rel) for f in src)
         if cfg.files is not None:
             self.info.found += [f.rel for f in src if f.rel in cfg.files]
@@ -354,14 +385,26 @@ class _Collector:
                 continue
             if not fits(f, cfg):
                 continue
+            if cfg.restore:
+                if f.special == "archived":
+                    self.small.append(f)
+                else:  # readable already, or nothing a restore makes readable (a FIFO)
+                    self.info.same += 1
+                continue
             problem = _problem(f, cfg, dirs)
             if not problem and cfg.case_insensitive:
                 key = f.rel.lower()
                 problem = "case-conflict" if key in lowered else ""
                 lowered.add(key)
+            if not problem and cfg.outputs is not None:  # a.csv and a.json, both to a.parquet
+                made = outputs(f.rel, f.size, *cfg.outputs)
+                problem = "output-name-conflict" if outs.intersection(made) else ""
+                outs.update(made)
             if problem:
                 self.info.special.append((f.rel, problem))
-            elif not needs_copy(f, existing.get(f.rel), cfg):
+            elif cfg.check and not self._to_read(f, existing.get(f.rel), cfg):
+                continue
+            elif not cfg.check and not needs_copy(f, existing.get(f.rel), cfg):
                 self.info.same += 1
             else:
                 self.parents.add(parent(f.rel))
@@ -370,9 +413,23 @@ class _Collector:
                 else:
                     self.small.append(f)
 
+    def _to_read(self, f: FileMeta, dst: FileMeta | None, cfg: ScanConfig) -> bool:
+        """rayferry check: whether to read this pair at both ends. Otherwise the listings
+        settled it, alike or not."""
+        how, why = differs(f, dst)
+        if how:
+            self.info.differ.append((f.rel, how, why))
+            return False
+        if cfg.checksum and (f.crc32c is None or dst is None or dst.crc32c is None):
+            return True
+        self.info.same += 1
+        return False
+
     def result(self, dst: Backend, cfg: ScanConfig) -> tuple[pa.Table, ScanInfo]:
         info, blocked = self.info, dict[str, str]()
-        if cfg.dst_dirs and not cfg.dry_run:
+        # Not for pack, compact and unpack, whose outputs are not in their files' folders: each
+        # makes the folders it writes into.
+        if cfg.dst_dirs and not cfg.dry_run and not cfg.check and not cfg.alone:
             for rel_dir in sorted(self.parents):
                 try:
                     dst.mkdir(rel_dir)
@@ -410,11 +467,30 @@ def starts(b: Backend, cfg: ScanConfig) -> list[Work]:
     if cfg.single:  # just the keys around that name
         return [Work(lo=cfg.single[:-1], hi=cfg.single, ranged=True)]
     if cfg.files is None:
-        return [Work(dirs=("",), ranged=True, budget=FIRST)]
+        return [Work(lo=lo, hi=hi, ranged=True, budget=FIRST) for lo, hi in _spans(cfg)]
     names = sorted(n for n in cfg.files if shown(n) == n  # others no key can be
                    and len(f"{b.prefix}/{n}".encode()) <= b.caps.key_limit)
     return [Work(names=tuple(names[i:i + NAMES]), ranged=True)
             for i in range(0, len(names), NAMES)]
+
+
+def _spans(cfg: ScanConfig) -> list[tuple[str, str | None]]:
+    """The ranges of keys that hold every name the include patterns can match: those that begin
+    with each pattern's fixed beginning, or all keys where a pattern begins with a wildcard.
+    --include 'test_0000*' in a folder of 100,000 listed all of them to find 10,000: 10 s."""
+    begins = sorted({re.split(r"[*?[]", p, maxsplit=1)[0] for p in cfg.include})
+    if not begins or not begins[0]:
+        return [("", None)]
+    kept = [b for i, b in enumerate(begins) if not any(b.startswith(a) for a in begins[:i])]
+    spans: list[tuple[str, str | None]] = []
+    lo = ""
+    for b in kept:
+        hi = past(b)
+        spans.append((max(_before(b), lo), hi))
+        if hi is None:
+            break
+        lo = hi  # where the last one ended: no key is listed twice
+    return spans
 
 
 def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
@@ -473,14 +549,33 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
 def _beside(dst: Backend, page: Page, work: Work, cfg: ScanConfig) -> list[FileMeta]:
     """The destination's side of a source page, by the cheapest means the store offers. Files
     that cannot be written there are only reported: looking for some of their names fails."""
-    rels = sorted(f.rel for f in page.files
-                  if wanted(f.rel, cfg) and not _problem(f, cfg, set()))
+    if cfg.alone:  # each output is of many files, or many of one: its run looks for it
+        return []
+    files = {f.rel: f for f in page.files if wanted(f.rel, cfg) and not _problem(f, cfg, set())}
+    rels = sorted(files)
     if not rels:
         return []
-    if not work.ranged and not page.part:
+    if cfg.outputs is None:
+        return _found(dst, page, work.ranged, work.lo, rels)
+    # A map's outputs, under their sources' names: a file is done once all of its outputs are
+    # there, as old as the oldest. They need not sort as their sources do.
+    made = {rel: outputs(rel, files[rel].size, *cfg.outputs) for rel in rels}
+    named = {out: rel for rel, outs in made.items() for out in outs}
+    there: dict[str, list[FileMeta]] = {}
+    for f in _found(dst, page, work.ranged, "", sorted(named)):
+        if f.rel in named:
+            there.setdefault(named[f.rel], []).append(f)
+    return [replace(got[0], rel=rel, size=sum(f.size for f in got),
+                    mtime=min(f.mtime for f in got))
+            for rel, got in there.items() if len(got) == len(made[rel])]
+
+
+def _found(dst: Backend, page: Page, ranged: bool, lo: str, rels: list[str]) -> list[FileMeta]:
+    """Which of these names, sorted, the destination has."""
+    if not ranged and not page.part:
         return patiently(dst, dst.list_dir, page.at)[0]
     if dst.caps.seekable:
-        return _among(dst, work.lo, rels)
+        return _among(dst, lo, rels)
     n = len(rels) // 16 + 1
     with ThreadPoolExecutor(16) as pool:
         found = pool.map(lambda i: _look(dst, rels[i:i + n]), range(0, len(rels), n))

@@ -22,12 +22,11 @@ from typing import Any, cast
 import google_crc32c
 import pytest
 
-from rayferry import TransferError, transfer
+from rayferry import TransferError, transfer, undelete
 from rayferry.backends import open_backend
 from rayferry.backends.base import CHANGED, Backend, MiB
 from rayferry.meta import FileMeta, Kind, Spec
 from rayferry.roots import RootLost
-from rayferry.scan import ScanConfig
 from rayferry.state import State
 from rayferry.sync import lacking, still_there
 
@@ -69,6 +68,35 @@ def wipe(backend: Backend) -> None:
     for d in dirs:
         files += backend.list_dir(d)[0]
     backend.delete({f.rel: None for f in files})
+
+
+@pytest.mark.skipif("//localhost" not in os.environ.get("RAYFERRY_TEST_S3_ENDPOINT", ""),
+                    reason="needs a local S3 server, where it may make a versioned bucket")
+def test_undelete_brings_back_what_a_delete_marker_hides(tmp_path: Path) -> None:
+    import boto3
+
+    s3 = boto3.client("s3", endpoint_url=os.environ["RAYFERRY_TEST_S3_ENDPOINT"],
+                      region_name="us-east-1")
+    bucket = f"versions-{uuid.uuid4().hex[:8]}"
+    s3.create_bucket(Bucket=bucket)
+    s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Enabled"})
+    for key, body in (("p/a", b"alpha"), ("p/b", b"beta"), ("p/live", b"live")):
+        s3.put_object(Bucket=bucket, Key=key, Body=body)
+    for key in ("p/a", "p/b"):
+        s3.delete_object(Bucket=bucket, Key=key)
+    s3.put_object(Bucket=bucket, Key="p/gone", Body=b"x")
+    s3.delete_objects(Bucket=bucket, Delete={"Objects": [  # its only version too: nothing to bring
+        {"Key": "p/gone", "VersionId": v["VersionId"]} for v in s3.list_object_versions(
+            Bucket=bucket, Prefix="p/gone")["Versions"]]})
+    s3.delete_object(Bucket=bucket, Key="p/gone")
+    options = dict(spec_for("s3", tmp_path, "x").options)
+    uri = f"s3://{bucket}/p"
+    assert undelete(uri, src_options=options, dry_run=True)["undeleted"] == 2
+    done = undelete(uri, src_options=options, exclude=["b"], state_dir=str(tmp_path / "st"))
+    assert (done["undeleted"], done["failed"]) == (1, 0)
+    assert s3.get_object(Bucket=bucket, Key="p/a")["Body"].read() == b"alpha"
+    with pytest.raises(s3.exceptions.NoSuchKey):
+        s3.get_object(Bucket=bucket, Key="p/b")
 
 
 @pytest.mark.skipif("//localhost" not in os.environ.get("RAYFERRY_TEST_S3_ENDPOINT", ""),
@@ -377,7 +405,7 @@ def test_a_sync_knows_what_any_store_lacks(store: Backend) -> None:
         put(store, rel, b"x")
     asked = ["a", "a.", "b", "b/c", "b/d", "b/e", "b/e/f", "b/e/g/h", "no/such", "z", "zz"]
     for fold in (False, True):
-        gone, unsure = lacking(store, asked, ScanConfig("always", 0, case_insensitive=fold))
+        gone, unsure = lacking(store, asked, fold)
         assert sorted(gone) == ["a.", "b", "b/d", "b/e", "b/e/g/h", "no/such", "zz"]
         assert not unsure
     still_there(store, store)

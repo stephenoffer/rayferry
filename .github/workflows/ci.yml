@@ -56,8 +56,27 @@ jobs:
           mkdir -p /tmp/src/logs /tmp/dst
           echo new > /tmp/src/a && echo log > /tmp/src/logs/b && echo old > /tmp/dst/gone
           .venv/bin/python examples/report_progress.py /tmp/src /tmp/copy && diff -r /tmp/src /tmp/copy
+          .venv/bin/python examples/check_a_copy.py /tmp/src /tmp/copy
+          echo changed > /tmp/copy/a && ! .venv/bin/python examples/check_a_copy.py /tmp/src /tmp/copy
+          cp /tmp/src/a /tmp/copy/a
+          cp /tmp/src/a /tmp/src/twin && .venv/bin/python examples/find_duplicates.py /tmp/src | grep twin
+          rm /tmp/src/twin
+          .venv/bin/python examples/compress_files.py /tmp/src /tmp/gz
+          zcat /tmp/gz/a.gz | diff - /tmp/src/a && zcat /tmp/gz/logs/b.gz | diff - /tmp/src/logs/b
+          mkdir -p /tmp/tables/d && printf 'id,name\n1,a\n2,b\n' > /tmp/tables/t.csv
+          printf '{"id": 3, "name": "c"}\n' | gzip > /tmp/tables/d/j.jsonl.gz
+          .venv/bin/python examples/tables_to_parquet.py /tmp/tables /tmp/parquet | grep '^3 rows in 2 Parquet files'
+          .venv/bin/python -c "import pyarrow as pa, pyarrow.parquet as pq, os; os.makedirs('/tmp/events/day=1'); [pq.write_table(pa.table({'id': [i]}), f'/tmp/events/day=1/{i}.parquet') for i in range(5)]"
+          .venv/bin/python examples/compact_small_files.py /tmp/events /tmp/compacted | grep '^joined 5 files into 1 .* 5 rows before, 5 after$'
+          .venv/bin/python examples/pack_for_training.py /tmp/src /tmp/shards | grep '^packed 2 files'
+          tar -tf /tmp/shards/train-000000.tar | sort | diff - <(printf 'a\nlogs/b\n')
+          .venv/bin/python examples/stage_everywhere.py /tmp/src /tmp/staged | grep '^complete on 1 nodes'
+          diff -r /tmp/src /tmp/staged
           .venv/bin/python examples/sync_safely.py /tmp/src /tmp/dst --yes
           test -f /tmp/dst/a && test ! -e /tmp/dst/gone
+          touch -d '40 days ago' /tmp/dst/a
+          .venv/bin/python examples/delete_old_files.py /tmp/dst --yes
+          test ! -e /tmp/dst/a && test -f /tmp/dst/logs/b
       - name: Ray job
         env:
           PACKAGE: "rayferry[s3] @ git+https://github.com/${{ github.repository }}@${{ github.sha }}"

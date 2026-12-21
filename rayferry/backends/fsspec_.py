@@ -337,6 +337,15 @@ class Fsspec:
     def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:
         return delete_each(self, old, self._remove)
 
+    def restore(self, rel: str, days: int, tier: str) -> str:
+        raise NotImplementedError("this store keeps nothing archived out of reach")
+
+    def deleted(self, rel_dir: str) -> Iterator[list[FileMeta]]:
+        raise NotImplementedError("this store keeps nothing deleted to bring back")
+
+    def undelete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        raise NotImplementedError("this store keeps nothing deleted to bring back")
+
     def _remove(self, rel: str, version: str | None) -> None:
         """Delete a file if it is still this version. Where a rename is one step, take it out
         of reach first and look at what was taken, as on POSIX; elsewhere only look first."""

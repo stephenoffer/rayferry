@@ -1,0 +1,439 @@
+"""rayferry pack, compact and unpack: groups that come out the same every time, shards whose
+layout is known before a byte is read, joins that keep every row once, and archives that are
+never unpacked outside their folder."""
+
+import gzip
+import importlib
+import io
+import math
+import pkgutil
+import re
+import tarfile
+import threading
+import zipfile
+from dataclasses import replace
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Any, cast
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+import rayferry
+from rayferry import cli, shards, worker
+from rayferry.backends.base import GiB, MiB
+from rayferry.backends.posixfs import Posix
+from rayferry.meta import FileMeta, MapJob, Op, OpKind, OpResult, Outcome, Spec
+from rayferry.model import Model
+from rayferry.packer import READERS, Route, op_cost
+from rayferry.plan import TOO_BIG
+from rayferry.scan import ScanConfig, _beside
+from rayferry.shards import compact_groups, join, pack_groups, sample, tar, unpack
+from rayferry.worker import Ctx, Meter, Pace, TokenBucket
+from tests.unit.test_map import plan_of
+from tests.unit.test_pack import S3 as S3_CAPS
+
+PACK = MapJob("rayferry.shards:tar", "fn://rayferry.shards.tar", writes=True, gather="pack",
+              target=MiB, name="shard")
+COMPACT = MapJob("rayferry.shards:join", "fn://rayferry.shards.join", writes=True,
+                 gather="compact", target=MiB, name="part")
+UNPACK = MapJob("rayferry.shards:unpack", "fn://rayferry.shards.unpack", writes=True,
+                unpacks=True)
+
+
+def files(*names_sizes: tuple[str, int], mtime: float = 1000.0) -> list[FileMeta]:
+    return [FileMeta(rel, size, mtime=mtime, version="v") for rel, size in names_sizes]
+
+
+def body(m: FileMeta) -> bytes:
+    return (m.rel.encode() * (m.size // max(len(m.rel), 1) + 1))[:m.size]
+
+
+@pytest.mark.parametrize(("rel", "key"), [
+    ("a/b/x.jpg", "a/b/x"), ("a/b/x.seg.png", "a/b/x"), ("x", "x"), ("a.b/c.d", "a.b/c"),
+])
+def test_a_sample_is_its_path_up_to_the_first_dot_of_its_name(rel: str, key: str) -> None:
+    assert sample(rel) == key
+
+
+def test_shards_are_laid_out_as_tar_reads_them() -> None:
+    """Every file where index.parquet says it is, long and non-ASCII names included, and the
+    shard the size it was planned at."""
+    found = files(("a/1.jpg", 1000), ("a/1.json", 17), ("é/" + "n" * 150 + ".txt", 513),
+                  ("b/empty", 0), ("b/2.cls", 512))
+    [g] = pack_groups(found, GiB, "shard")
+    data = tar([body(m) for m in g.members], g.members)
+    assert len(data) == g.size == shards.tar_size(g.members)
+    with tarfile.open(fileobj=io.BytesIO(data)) as t:
+        got = t.getmembers()
+        assert [(m.name, m.size, m.offset_data) for m in got] == [
+            (m.rel, m.size, at) for m, at in zip(g.members, g.offsets, strict=True)]
+        assert all(cast(Any, t.extractfile(m)).read() == body(f)
+                   for m, f in zip(got, g.members, strict=True))
+
+
+def test_a_shard_ends_at_a_sample_once_it_is_full(monkeypatch: pytest.MonkeyPatch) -> None:
+    found = files(*((f"s{i // 3:03d}.{'abc'[i % 3]}", 300_000) for i in range(30)))
+    groups = pack_groups(reversed(found), MiB, "train")  # in any order: sorted first
+    assert [g.rel for g in groups] == [f"train-{i:06d}.tar" for i in range(len(groups))]
+    assert all(len({sample(m.rel) for m in g.members}) * 3 == len(g.members) for g in groups)
+    assert all(g.size >= MiB for g in groups[:-1])  # a sample's files stay together, past it
+    assert [m.rel for g in groups for m in g.members] == sorted(f.rel for f in found)
+    assert pack_groups(found, MiB, "train") == groups  # a rerun makes the same shards
+    monkeypatch.setattr(shards, "GROUP_FILES", 4)
+    assert [len(g.members) for g in pack_groups(found, GiB, "t")][:2] == [6, 6]
+
+
+def test_a_file_read_at_another_size_fails_its_shard() -> None:
+    [m] = files(("a", 10))
+    with pytest.raises(ValueError, match="11 bytes now, not the 10"):
+        tar([b"x" * 11], [m])
+
+
+def test_compact_joins_each_folder_and_kind_apart() -> None:
+    found = files(("d/a.parquet", 600_000), ("d/b.parquet", 600_000), ("d/c.parquet", 10),
+                  ("d/x.jsonl.gz", 5), ("d/y.jsonl.gz", 5), ("d/z.jsonl", 5), ("e/a.csv", 1),
+                  ("top.log", 3))
+    groups = compact_groups(found, MiB, "part")
+    assert all(re.fullmatch(r".*part-\d{5}-[0-9a-f]{8}\..*", g.rel) for g in groups)
+    got = {re.sub(r"-[0-9a-f]{8}\.", ".", g.rel): [m.rel for m in g.members] for g in groups}
+    assert [g.rel for g in groups if g.last] == [  # the last of each folder and kind
+        g.rel for g in groups if not re.search(r"d/part-00000-\w+\.parquet", g.rel)]
+    assert got == {"d/part-00000.parquet": ["d/a.parquet", "d/b.parquet"],
+                   "d/part-00001.parquet": ["d/c.parquet"],
+                   "d/part-00000.jsonl.gz": ["d/x.jsonl.gz", "d/y.jsonl.gz"],
+                   "d/part-00000.jsonl": ["d/z.jsonl"], "e/part-00000.csv": ["e/a.csv"],
+                   "part-00000.log": ["top.log"]}
+
+
+def test_an_output_is_named_for_its_number_and_its_files() -> None:
+    """Without --replace: the same files, the same name, whatever else changes; other files,
+    another name, which then replaces the output of its number (stale)."""
+    found = files(("d/a.jsonl", 5), ("d/b.jsonl", 5))
+    [g] = compact_groups(found, MiB, "part")
+    assert compact_groups(found, MiB, "part")[0].rel == g.rel
+    for changed in (replace(found[1], size=6), replace(found[1], mtime=1.0),
+                    replace(found[1], version="w"), replace(found[1], rel="d/b2.jsonl")):
+        [other] = compact_groups([found[0], changed], MiB, "part")
+        assert other.rel != g.rel and other.rel[:13] == g.rel[:13] == "d/part-00000-"
+    there = [FileMeta(rel, 1) for rel in (
+        "d/part-00000-00000000.jsonl", "d/part-00001-11111111.jsonl", "d/part-00000-22222222.csv",
+        "d/part-0123456789abcdef.jsonl", "d/x-00000-33333333.jsonl", "e/part-00000-44444444.jsonl",
+        g.rel)]
+    rel = [f.rel for f in there]
+    assert [f.rel for f in shards.stale(there, g.rel, False)] == rel[:1]
+    assert [f.rel for f in shards.stale(there, g.rel, True)] == rel[:2]  # the last: past it too
+    assert shards.stale(there, "d/part-0123456789abcdef.jsonl", True) == []  # --replace's
+
+
+def test_outputs_whose_files_are_deleted_are_named_for_those_files() -> None:
+    """compact --replace: a later run, of other files, never takes an earlier output's name."""
+    found = files(("d/a.jsonl", 5), ("d/b.jsonl", 5), ("e/c.csv", 1))
+    [d, e] = compact_groups(found, MiB, "part", unique=True)
+    assert re.fullmatch(r"d/part-[0-9a-f]{16}\.jsonl", d.rel) and e.rel.startswith("e/part-")
+    assert compact_groups(found, MiB, "part", unique=True)[0].rel == d.rel  # and again
+    for changed in (replace(found[1], size=6), replace(found[1], mtime=1001.0),
+                    replace(found[1], version="w"), replace(found[1], rel="d/b2.jsonl")):
+        assert compact_groups([found[0], changed], MiB, "part", unique=True)[0].rel != d.rel
+
+
+def parquet(table: pa.Table) -> bytes:
+    sink = pa.BufferOutputStream()
+    pq.write_table(table, sink)
+    return sink.getvalue().to_pybytes()
+
+
+def test_parquet_files_are_joined_row_for_row_and_must_match() -> None:
+    a, b = pa.table({"x": [1, 2], "y": ["a", None]}), pa.table({"x": [3], "y": [None]})
+    metas = files(("a.parquet", 1), ("b.parquet", 1))
+    out = join([parquet(a), parquet(b)], metas, compression="zstd")
+    assert pq.read_table(pa.BufferReader(out)).to_pylist() == [*a.to_pylist(), *b.to_pylist()]
+    with pytest.raises(ValueError, match=r"b\.parquet has other columns than a\.parquet"):
+        join([parquet(a), parquet(pa.table({"x": [3], "z": [1]}))], metas)
+    with pytest.raises(ValueError, match="columns of other types"):
+        join([parquet(a), parquet(pa.table({"x": ["3"], "y": ["b"]}))], metas)
+    swapped = join([parquet(a), parquet(pa.table({"y": ["c"], "x": [4]}))], metas)
+    assert pq.read_table(pa.BufferReader(swapped)).column("x").to_pylist() == [1, 2, 4]
+
+
+def test_line_files_are_joined_a_line_each_and_a_csv_header_once() -> None:
+    metas = files(("a.jsonl.gz", 1), ("b.jsonl.gz", 1))
+    out = join([gzip.compress(b'{"a": 1}\n{"a": 2}'), gzip.compress(b'{"a": 3}\n')], metas)
+    assert gzip.decompress(out) == b'{"a": 1}\n{"a": 2}\n{"a": 3}\n'
+    csvs = files(("a.csv", 1), ("b.csv", 1), ("c.csv", 1))
+    assert join([b"id,n\n1,a\n", b"id,n\r\n2,b\r\n", b"id,n\n"], csvs) == (
+        b"id,n\n1,a\n2,b\r\n")
+    with pytest.raises(ValueError, match=r"b\.csv has other columns than a\.csv"):
+        join([b"id,n\n1,a\n", b"id,m\n2,b\n"], csvs[:2])
+
+
+def archive(kind: str, members: dict[str, bytes]) -> bytes:
+    out = io.BytesIO()
+    if kind == "zip":
+        with zipfile.ZipFile(out, "w") as z:
+            z.writestr("dir/", b"")
+            for name, data in members.items():
+                z.writestr(name, data)
+        return out.getvalue()
+    with tarfile.open(fileobj=out, mode="w:gz" if kind in ("tgz", "tar.gz") else "w") as t:
+        folder = tarfile.TarInfo("dir")
+        folder.type = tarfile.DIRTYPE
+        t.addfile(folder)
+        link = tarfile.TarInfo("link")
+        link.type, link.linkname = tarfile.SYMTYPE, "/etc/passwd"
+        t.addfile(link)
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+    return out.getvalue()
+
+
+@pytest.mark.parametrize("kind", ["tar", "tar.gz", "tgz", "zip"])
+def test_an_archive_unpacks_to_its_files_alone(kind: str) -> None:
+    members = {"a/1.jpg": b"one", "./b.txt": b"two", "c": b""}
+    got = unpack(archive(kind, members), FileMeta(f"x/s.{kind}", 0))
+    assert got == [("a/1.jpg", b"one"), ("b.txt", b"two"), ("c", b"")]
+
+
+def test_a_name_twice_is_the_last_and_a_name_outside_fails_the_archive() -> None:
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as t:
+        for data in (b"old", b"new"):
+            info = tarfile.TarInfo("a")
+            info.size = 3
+            t.addfile(info, io.BytesIO(data))
+    assert unpack(out.getvalue(), FileMeta("s.tar", 0)) == [("a", b"new")]
+    for bad in ("../x", "/etc/x", "a/../../x"):
+        with pytest.raises(ValueError, match="would land outside its folder"):
+            unpack(archive("tar", {bad: b"x"}), FileMeta("d/s.tar", 0))
+
+
+class Store(SimpleNamespace):
+    """A store in memory, for a unit's reads and writes."""
+
+    def __init__(self, data: dict[str, bytes], times: dict[str, float] | None = None,
+                 dirs: bool = False) -> None:
+        super().__init__(endpoint="s3://x", data=data, times=times or {}, lock=threading.Lock(),
+                         reads=0, caps=replace(S3_CAPS, dirs=dirs), made=[])
+
+    def mkdir(self, rel_dir: str) -> None:
+        self.made.append(rel_dir)
+
+    def classify(self, exc: BaseException) -> Any:
+        return worker.maps.Function.classify(exc)
+
+    def read(self, rel: str, start: int, end: int | None, version: str | None) -> Any:
+        with self.lock:
+            self.reads += 1
+        return self.data[rel][start:end], {}
+
+    def head(self, rel: str) -> FileMeta | None:
+        return None if rel not in self.data else FileMeta(
+            rel, len(self.data[rel]), mtime=self.times.get(rel, 0.0))
+
+    def write(self, rel: str, data: bytes, *_: Any) -> None:
+        with self.lock:
+            self.data[rel] = data
+
+    def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
+        keys = sorted(k for k in self.data if k > lo and (hi is None or k <= hi))
+        return [FileMeta(k, len(self.data[k]), version="v") for k in keys[:limit]], len(
+            keys) > limit
+
+    def delete(self, old: dict[str, str | None]) -> dict[str, str]:
+        with self.lock:
+            for rel in old:
+                del self.data[rel]
+        return {}
+
+
+def run(job: MapJob, ops: list[Op], src: Store, dst: Store) -> list[OpResult]:
+    unit = SimpleNamespace(verify=False, no_clobber=False, threads=2, map=job)
+    x = Ctx(cast(Any, unit), cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
+    return worker._results(ops, x, lambda i, op: worker._run_op(
+        i, op, x, TokenBucket(math.inf, 2), threading.Event()))
+
+
+def test_a_shard_is_written_unless_one_as_new_and_as_big_is_there() -> None:
+    found = files(*((f"{i:03d}.jpg", 100 + i) for i in range(40)))
+    src = Store({m.rel: body(m) for m in found})
+    [g] = pack_groups(found, GiB, "s")
+    op = Op(OpKind.MAP, FileMeta(g.rel, sum(m.size for m in g.members), mtime=1000.0),
+            members=g.members)
+    dst = Store({})
+    assert [r.outcome for r in run(PACK, [op], src, dst)] == [Outcome.DONE]
+    assert len(dst.data[g.rel]) == g.size and src.reads == 40
+    dst.times[g.rel] = 2000.0  # newer than its files, and as big as it should be
+    assert run(PACK, [op], src, dst)[0].outcome is Outcome.SKIPPED and src.reads == 40
+    dst.data[g.rel] = dst.data[g.rel][:-1]  # cut short
+    assert run(PACK, [op], src, dst)[0].outcome is Outcome.DONE and src.reads == 80
+    dst.times[g.rel] = 1000.0 - 1e-7  # its newest file's time, as a disk gave it back
+    assert run(PACK, [op], src, dst)[0].outcome is Outcome.SKIPPED
+    dst.times[g.rel] = 500.0  # older than one of its files
+    assert run(PACK, [op], src, dst)[0].outcome is Outcome.DONE
+    dst.times[g.rel] = 2000.0
+    assert run(replace(PACK, overwrite="always"), [op], src, dst)[0].outcome is Outcome.DONE
+    dst.times[g.rel] = 1.0
+    assert run(replace(PACK, overwrite="never"), [op], src, dst)[0].outcome is Outcome.SKIPPED
+
+
+def test_a_compact_output_replaces_the_one_of_its_number_once_it_is_written() -> None:
+    """Found by its name, an output holds its files, whatever its time: nothing is read. The
+    last of a folder also deletes those numbered past it; never another kind's, another
+    name's or --replace's. --overwrite never leaves an output of its number alone."""
+    found = files(("d/a.jsonl", 6), ("d/b.jsonl", 6))
+    src = Store({m.rel: body(m) for m in found})
+    [g] = compact_groups(found, MiB, "part")
+    op = Op(OpKind.MAP, FileMeta(g.rel, 12, mtime=1000.0), members=g.members,
+            attrs=(("last", "1"),))
+    others = {"d/part-00000-22222222.csv": b"c", "d/part-0123456789abcdef.jsonl": b"r",
+              "d/x-00000-33333333.jsonl": b"x"}
+    dst = Store({"d/part-00000-00000000.jsonl": b"o", "d/part-00002-11111111.jsonl": b"p",
+                 **others})
+    assert run(COMPACT, [replace(op, attrs=())], src, dst)[0].outcome is Outcome.DONE
+    assert set(dst.data) == {g.rel, "d/part-00002-11111111.jsonl", *others}  # not the last
+    assert run(COMPACT, [op], src, dst)[0].outcome is Outcome.SKIPPED and src.reads == 2
+    assert set(dst.data) == {g.rel, *others}
+    dst.data["d/part-00000-00000000.jsonl"] = b"o"
+    assert run(replace(COMPACT, overwrite="never"), [op], src, dst)[0].outcome is (
+        Outcome.SKIPPED)
+    del dst.data[g.rel]
+    assert run(replace(COMPACT, overwrite="never"), [op], src, dst)[0].outcome is (
+        Outcome.SKIPPED) and src.reads == 2 and "d/part-00000-00000000.jsonl" in dst.data
+    assert run(replace(COMPACT, overwrite="always"), [op], src, dst)[0].outcome is Outcome.DONE
+    assert set(dst.data) == {g.rel, *others} and src.reads == 4
+
+
+@pytest.mark.parametrize("dirs", [False, True])
+def test_an_archive_is_unpacked_beside_itself(dirs: bool) -> None:
+    """Into folders it names, made first where a store has folders: a disk writes a file only
+    into one that is there."""
+    src = Store({"d/s.tar": archive("tar", {"a/1.jpg": b"one", "b": b"two"})})
+    dst = Store({}, dirs=dirs)
+    [r] = run(UNPACK, [Op(OpKind.MAP, FileMeta("d/s.tar", len(src.data["d/s.tar"])))], src, dst)
+    assert r.outcome is Outcome.DONE and dict(r.attrs)["outputs"] == "2"
+    assert dst.data == {"d/a/1.jpg": b"one", "d/b": b"two"}
+    assert dst.made == (["d", "d/a"] if dirs else [])
+
+
+def test_the_plan_groups_once_all_is_listed_and_settles_a_group_together(
+        tmp_path: Path) -> None:
+    plan = plan_of(PACK, "map", tmp_path)
+    found = files(("b.jpg", 10), ("a.jpg", 10), ("big", 2 * GiB))
+    plan.add(found)
+    assert plan.queues.empty() and plan.ledger.failures.first == [
+        {"rel": "big", "outcome": "failed", "detail": TOO_BIG}]
+    assert not plan.empty()  # its files wait to be grouped: the run is not over
+    plan.all_listed()
+    [op] = plan.queues.take(plan.queues.count.index(1), 1)
+    assert (cast(FileMeta, op.file).rel, [m.rel for m in op.members]) == (
+        "shard-000000.tar", ["a.jpg", "b.jpg"])
+    plan.outcome(op, OpResult(0, Outcome.DONE, attrs=(("output", "shard-000000.tar"),)))
+    assert (plan.ledger.counts["mapped"], plan.ledger.counts["outputs"]) == (2, 1)
+    index = pq.read_table(io.BytesIO(plan.index.parquet())).to_pylist()
+    assert [(r["rel"], r["shard"], r["size"]) for r in index] == [
+        ("a.jpg", "shard-000000.tar", 10), ("b.jpg", "shard-000000.tar", 10)]
+    assert index[1]["offset"] - index[0]["offset"] == 1024  # 10 bytes padded, and a header
+
+
+def test_a_group_that_fails_fails_each_of_its_files_and_one_done_is_moved(
+        tmp_path: Path) -> None:
+    plan = plan_of(COMPACT, "map", tmp_path)
+    plan.add(files(("d/a.jsonl", 10), ("d/b.jsonl", 10)))
+    plan.all_listed()
+    [op] = plan.queues.take(0, 1)
+    plan.outcome(op, OpResult(0, Outcome.FAILED, "b.jsonl has other columns"))
+    assert [f["rel"] for f in plan.ledger.failures.first] == ["d/a.jsonl", "d/b.jsonl"]
+    moving = plan_of(COMPACT, "map", tmp_path / "m")
+    moving.move = True
+    moving.add(files(("d/a.jsonl", 10), ("d/b.jsonl", 10)))
+    moving.all_listed()
+    [op] = moving.queues.take(0, 1)
+    moving.outcome(op, OpResult(0, Outcome.SKIPPED))  # written by an earlier run
+    assert moving.ledger.counts["same"] == 2 and [f.rel for f in moving.deletes] == [
+        "d/a.jsonl", "d/b.jsonl"]
+
+
+def test_a_file_an_earlier_attempt_joined_is_deleted_not_joined_again(
+        tmp_path: Path) -> None:
+    """That attempt wrote its output, then stopped before deleting all of its files: those left
+    go, unless they changed since. Joined again, their rows would be in two outputs."""
+    plan = plan_of(COMPACT, "map", tmp_path)
+    plan.move, plan.owed = True, {"d/a.jsonl": ["v", 10], "d/b.jsonl": ["old", 10]}
+    plan.add(files(("d/a.jsonl", 10), ("d/b.jsonl", 10)))
+    assert [f.rel for f in plan.deletes] == ["d/a.jsonl"] and plan.ledger.counts["same"] == 1
+    plan.all_listed()
+    [op] = plan.queues.take(0, 1)
+    assert [m.rel for m in op.members] == ["d/b.jsonl"] and plan.owed == {}
+
+
+def test_a_group_costs_a_read_a_file_some_at_a_time() -> None:
+    """64 files of 1,000 bytes, read 16 at a time: four reads long, and 64 requests."""
+    route = Route("s3://a", "s3://o", True, True, False, False, False, S3_CAPS, job="map",
+                  map=PACK)
+    model, out = Model(), FileMeta("s", 64_000)
+    t, cpu, moved, _, reqs = op_cost(Op(OpKind.MAP, out, members=tuple(
+        files(*((f"{i}", 1000) for i in range(64))))), route, model)
+    tr, cr = model.predict("s3://a", "r", out.type_key, 1000)
+    tf, cf = model.predict(PACK.endpoint, "f", out.type_key, 64_000)
+    tw, cw = model.predict("s3://o", "w", out.type_key, 64_000)
+    assert (t, cpu) == (pytest.approx(64 / READERS * tr + tf + tw),
+                        pytest.approx(64 * cr + cf + cw))
+    assert (moved, dict(reqs)) == (64_000, {"s3://a|r": 64, "s3://o|w": 1})
+
+
+def test_the_listing_leaves_the_destination_alone(tmp_path: Path) -> None:
+    (tmp_path / "a.jpg").write_bytes(b"x")  # a name the source has too: not the same file
+    page = SimpleNamespace(files=files(("a.jpg", 1)), at="", part=False)
+    assert _beside(Posix(Spec(str(tmp_path))), cast(Any, page),
+                   cast(Any, SimpleNamespace(ranged=False, lo="")),
+                   ScanConfig("if-different", 0, alone=True)) == []
+
+
+def test_the_api_keeps_its_names_once_every_module_is_loaded() -> None:
+    """A module named as a function of the API replaces it once imported: rayferry.pack was
+    the packer's module after any copy, and rayferry.convert would have been."""
+    for m in pkgutil.iter_modules(rayferry.__path__):
+        importlib.import_module(f"rayferry.{m.name}")
+    assert [n for n in rayferry.__all__ if isinstance(getattr(rayferry, n), ModuleType)] == []
+
+
+@pytest.mark.parametrize(("call", "match"), [
+    (lambda: rayferry.pack("s3://a/x", "s3://a/y", target_size=2 * GiB), "1 MiB to 1 GiB"),
+    (lambda: rayferry.compact("s3://a/x", "s3://a/y", name="a/b"), "a file name's start"),
+    (lambda: rayferry.pack("s3://a/x", "s3://a/y", overwrite="sometimes"), "if-different"),
+    (lambda: rayferry.compact("s3://a/x", "s3://a/y", compression="zstdd"),
+     "parquet compresses with one of"),
+])
+def test_refused_before_anything_is_listed(call: Any, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        call()
+
+
+def test_the_commands(monkeypatch: pytest.MonkeyPatch) -> None:
+    got: dict[str, Any] = {}
+
+    def fake(name: str) -> Any:
+        def run(*places: str, **kw: Any) -> dict[str, Any]:
+            got.update(command=name, places=places, **kw)
+            return {"status": "complete", "mapped": 3, "outputs": 1, "bytes": 2e9,
+                    "seconds": 4.0, "state_dir": "/st", "same": 0, "failed": 0}
+        return run
+
+    for name in ("pack", "compact", "unpack"):
+        monkeypatch.setattr(cli, name, fake(name))
+    assert cli._main(["pack", "s3://b/in", "s3://b/out", "--target-size", "256M", "--name",
+                      "train", "-q"], io.StringIO()) == 0
+    assert (got["command"], got["target_size"], got["name"]) == ("pack", 256 * MiB, "train")
+    assert cli._main(["compact", "s3://b/in", "s3://b/out", "--replace", "--max-size", "64M",
+                      "--compression", "zstd", "-q"], io.StringIO()) == 0
+    assert (got["replace"], got["max_size"], got["compression"]) == (True, 64 * MiB, "zstd")
+    assert cli._main(["unpack", "s3://b/in", "/mnt/x", "-q"], io.StringIO()) == 0
+    assert got["places"] == ("s3://b/in", "/mnt/x")
+    s = {"mapped": 3, "outputs": 2, "bytes": 2e9, "seconds": 4.0, "state_dir": "/st"}
+    assert cli.describe(cast(Any, {**s, "same": 5}), "pack") == (
+        "rayferry: packed 3 files (2.0 GB) into 2 shards in 4 s; 5 were in shards already")
+    assert cli.describe(cast(Any, s), "unpack") == (
+        "rayferry: unpacked 3 archives (2.0 GB) into 2 files in 4 s")

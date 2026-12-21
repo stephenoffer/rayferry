@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import logging
 import math
 import random
@@ -12,18 +13,24 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from dataclasses import dataclass, field, replace
+from typing import Any, Protocol, TypeVar, cast
 
 import google_crc32c
 import ray
 
+from rayferry import maps, shards
 from rayferry.backends import open_backend
-from rayferry.backends.base import MISREAD, Backend, SourceChanged
+from rayferry.backends.base import MISREAD, Backend, Pipes, SourceChanged
 from rayferry.meta import (
+    AGAIN,
+    BATCHED,
+    NO_COPY,
+    STILL_THERE,
     Classified,
     FileMeta,
     Kind,
+    MapJob,
     Op,
     OpKind,
     OpResult,
@@ -33,9 +40,11 @@ from rayferry.meta import (
     Stats,
     Unit,
     UnitResult,
+    past,
 )
-from rayferry.pack import LIMITS, STREAM_CHUNK
-from rayferry.roots import confirm
+from rayferry.packer import LIMITS, PIPED_FROM, READERS, STREAM_CHUNK, batch_key, hash_key, pipes
+from rayferry.pipe import Pipe
+from rayferry.roots import RootLost, confirm
 
 log = logging.getLogger("rayferry")
 ATTEMPTS = 8
@@ -126,6 +135,14 @@ class Pace:
         return self.pay(0, ahead=0.0)
 
 
+class Timed(Protocol):
+    """What the meter times: a store, or a map's function."""
+
+    endpoint: str
+
+    def classify(self, exc: BaseException) -> Classified: ...
+
+
 class Meter:
     """Thread-safe counters a unit returns: per-key sufficient statistics and error counts."""
 
@@ -136,11 +153,13 @@ class Meter:
         self.throttled: dict[tuple[str, str], float] = {}  # when, the last time
         self.read = self.written = self.transient = 0
 
-    def timed(self, backend: Backend, side: str, tkey: str, size: int,
-              fn: Callable[..., T], *args: Any) -> T:
+    def timed(self, backend: Timed, side: str, tkey: str, size: int,
+              fn: Callable[..., T], *args: Any, requests: int = 1) -> T:
+        """fn(*args), timed under (backend, side, tkey) and counted as requests to the store:
+        a delete of many keys is that many, as the store counts them."""
         key = (backend.endpoint, side)
         with self.lock:
-            self.requests[key] = self.requests.get(key, 0) + 1
+            self.requests[key] = self.requests.get(key, 0) + requests
         t, c = time.perf_counter(), time.thread_time()
         try:
             result = fn(*args)
@@ -172,6 +191,14 @@ class GivenUp(Exception):
     still brings must not be written."""
 
 
+@dataclass(eq=False)
+class Watch:
+    """A read under way, by an op's thread. Its own object, not its thread: a piped read can
+    outlast its op's attempt, and must not end the watch on the next attempt's read."""
+
+    deadline: float
+
+
 def _crc(data: bytes, verify: bool) -> int | None:
     return google_crc32c.value(data) if verify else None
 
@@ -183,25 +210,361 @@ class Ctx:
     dst: Backend
     meter: Meter
     pace: Pace
-    due: dict[int, float] = field(default_factory=dict)  # by thread, when its read is too late
+    due: dict[int, Watch] = field(default_factory=dict)  # by op thread, its read under way
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+def _watch(x: Ctx, size: int) -> tuple[int, Watch]:
+    """Start the clock on a read by this thread's op: _results gives the op up past it."""
+    me, w = threading.get_ident(), Watch(time.monotonic() + PATIENCE + size / CRAWL)
+    x.due[me] = w
+    return me, w
+
+
+def _take(x: Ctx, me: int, w: Watch) -> bool:
+    """End the watch on a read, if it is still on: the read when it ends, or _results when it
+    gives up on it. Only the first of the two gets it."""
+    with x.lock:
+        if x.due.get(me) is not w:
+            return False
+        del x.due[me]
+        return True
 
 
 def _read(x: Ctx, f: FileMeta, start: int = 0, end: int | None = None,
-          ) -> tuple[bytes, dict[str, str]]:
+          at: Backend | None = None, then: Callable[[bytes], Any] | None = None,
+          key: str = "") -> tuple[bytes, dict[str, str]]:
+    """Read from the source, as it was listed; or, for a check, from the destination. then()
+    is given the bytes inside the timing, under key, so the model learns what it costs."""
+    store = at or x.src
     size = (f.size if end is None else end) - start
     x.pace.pay(size)
-    me = threading.get_ident()
-    x.due[me] = time.monotonic() + PATIENCE + size / CRAWL
+    me, w = _watch(x, size)
+
+    def read(*args: Any) -> tuple[bytes, dict[str, str]]:
+        got = store.read(*args)
+        if then is not None:
+            then(got[0])
+        return got
+
     try:
-        data, attrs = x.meter.timed(x.src, "r", f.type_key, size, x.src.read, f.rel, start, end,
-                                    f.version)
+        data, attrs = x.meter.timed(store, "r", key or f.type_key, size, read, f.rel, start,
+                                    end, f.version if store is x.src else None)
     finally:
-        if x.due.pop(me, None) is None:  # taken by _results: only one of the two can get it
+        if not _take(x, me, w):  # taken by _results
             raise GivenUp
     if len(data) != size and (end is not None or f.version):  # without one, size is a guess
-        raise PhaseError("r", x.src.endpoint, Classified(Kind.PRECONDITION),
+        raise PhaseError("r", store.endpoint, Classified(Kind.PRECONDITION),
                          ValueError(f"got {len(data)} bytes, not {size}"))
     return data, attrs
+
+
+def _check(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    """Read a range of a file at both ends, a chunk at a time, and compare their CRC32Cs. A
+    destination that lacks it now, or has it at another size, differs: that is no error."""
+    crcs = []
+    for at in (x.src, x.dst):
+        crc = 0
+        for off in range(op.start, op.end, STREAM_CHUNK):
+            try:
+                data, _ = _read(x, f, off, min(off + STREAM_CHUNK, op.end), at)
+            except PhaseError as err:
+                if at is x.src or err.classified.kind not in (Kind.NOT_FOUND, Kind.PRECONDITION):
+                    raise
+                return OpResult(i, Outcome.DONE, f"at the destination: {err}"[:300])
+            crc = google_crc32c.extend(crc, data)
+        crcs.append(crc)
+    return OpResult(i, Outcome.DONE, "" if crcs[0] == crcs[1] else (
+        f"bytes {op.start:,} to {op.end:,} differ: CRC32C {crcs[0]:08x} at the source, "
+        f"{crcs[1]:08x} at the destination"))
+
+
+def _hash(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    """Read a range of a file a chunk at a time, and digest each chunk as it arrives."""
+    crc = 0
+    others = {a: hashlib.new(a) for a in op.algos if a != "crc32c"}
+
+    def digest(data: bytes) -> None:
+        nonlocal crc
+        if "crc32c" in op.algos:
+            crc = google_crc32c.extend(crc, data)
+        for h in others.values():
+            h.update(data)
+
+    key = hash_key(f.type_key, op.algos)
+    for off in range(op.start, op.end, STREAM_CHUNK):
+        _read(x, f, off, min(off + STREAM_CHUNK, op.end), then=digest, key=key)
+    return OpResult(i, Outcome.DONE, crc32c=crc if "crc32c" in op.algos else None,
+                    attrs=tuple((a, h.hexdigest()) for a, h in others.items()))
+
+
+def _restore(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    """Ask for an archived object to be made readable: its detail says if it was already."""
+    days, tier = x.unit.restore
+    asked = x.meter.timed(x.src, "u", "restore", 0, x.src.restore, f.rel, days, tier)
+    return OpResult(i, Outcome.DONE, asked)
+
+
+def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    """Give a file to the map's function. Bytes it returns are written as the file's output;
+    anything else but None is kept, as text, for results.parquet."""
+    job = cast(MapJob, x.unit.map)
+    if job.remote:
+        return _invoke(i, f, job, x)
+    if op.members:
+        return _gather(i, op, f, x, job)
+    suffix = job.suffix
+    if op.end:  # a part of a line file: its lines, after the file's first if that names columns
+        data = _lines(x, f, op.start, op.end, op.end - op.start)
+        head = _lines(x, f, 0, 1, job.split) if op.start and maps.kind_of(f.rel)[0] in (
+            maps.HEADED) else b""
+        if data is None or head is None:
+            return OpResult(i, Outcome.FAILED, "a line longer than the split size: raise "
+                            f"--split-size above {job.split:,} bytes")
+        data = head + data  # no lines at all, if a long one began in an earlier part
+        suffix = f".part{op.part:05d}{suffix}"
+    else:
+        data, _ = _read(x, f)
+    fn = maps.Function(job)
+    try:
+        got = x.meter.timed(fn, "f", f.type_key, len(data), fn, data, f)
+    except PhaseError as err:  # anything else it raises is this file's failure
+        if isinstance(err.__cause__, maps.TryAgain):
+            return OpResult(i, Outcome.RETRY, f"the function asked to try again: {err.__cause__}")
+        raise
+    if job.unpacks:  # (name, bytes) for each of an archive's files
+        return _scatter(i, f, got, x)
+    if got is None:
+        return OpResult(i, Outcome.DONE)
+    if not isinstance(got, (bytes, bytearray, memoryview)):
+        return OpResult(i, Outcome.DONE, attrs=(("result", str(got)[:RESULT_MOST]),))
+    if not job.writes:
+        return OpResult(i, Outcome.FAILED, "the function returned bytes, and there is no "
+                        "destination to write them to")
+    rel, out = maps.out_name(f.rel, suffix, job.swap), bytes(got)
+    crc = _crc(out, x.unit.verify)
+    made = replace(f, rel=rel, size=len(out), crc32c=crc, sparse=False)
+    x.meter.timed(x.dst, "w", f.type_key, len(out), x.dst.write, rel, out, {}, made,
+                  x.unit.no_clobber, crc)
+    return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", rel),))
+
+
+def _gather(i: int, op: Op, out: FileMeta, x: Ctx, job: MapJob) -> OpResult:
+    """A group's files, read READERS at a time, made one output by the function: rayferry pack
+    and compact. Not if the output is there already and newer than every one of them (a
+    shard, at the size it would be): SKIPPED. out's time is the newest of theirs. compact
+    without --replace names an output for its number and its files: one there by that name
+    holds these files, and once it is there, the outputs it replaces go (shards.stale)."""
+    numbered = shards.NUMBERED.fullmatch(out.rel)
+    found: list[FileMeta] = []
+    last = dict(op.attrs).get("last") == "1"
+    if numbered is not None:  # the outputs of its folder, name and kind, or of its number too
+        found = _beginning(x, f"{numbered['stem']}-" + ("" if last else f"{numbered['n']}-"))
+        there = any(f.rel == out.rel for f in found)
+        if job.overwrite == "never" and (there or shards.stale(found, out.rel, False)):
+            return OpResult(i, Outcome.SKIPPED)
+        if job.overwrite == "if-different" and there:
+            return _replaced(i, Outcome.SKIPPED, out, x, found, last)
+    elif job.overwrite != "always":
+        there = x.meter.timed(x.dst, "m", "head", 0, x.dst.head, out.rel)
+        # On a disk an output takes its newest file's time, which can come back a nanosecond
+        # earlier: as for a map's output, older means older by more than a second.
+        if there is not None and (job.overwrite == "never" or (
+                there.mtime + 1.0 >= out.mtime and (job.gather != "pack" or there.size == (
+                    shards.tar_size(op.members))))):
+            return OpResult(i, Outcome.SKIPPED)
+    with ThreadPoolExecutor(min(READERS, len(op.members))) as pool:
+        datas = list(pool.map(lambda m: _member(x, m), op.members))
+    fn = maps.Function(job)
+    got = x.meter.timed(fn, "f", out.type_key, out.size, fn, datas, list(op.members))
+    body = bytes(got)
+    crc = _crc(body, x.unit.verify)
+    _folders(x, [out.rel])
+    made = replace(out, size=len(body), crc32c=crc, version=None, sparse=False)
+    x.meter.timed(x.dst, "w", out.type_key, len(body), x.dst.write, out.rel, body, {}, made,
+                  False, crc)
+    if numbered is not None:
+        return _replaced(i, Outcome.DONE, out, x, found, last, crc)
+    return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", out.rel),))
+
+
+def _beginning(x: Ctx, prefix: str) -> list[FileMeta]:
+    """The destination's files whose names begin with prefix, all in one folder."""
+    if not x.dst.caps.seekable:
+        files, _ = x.meter.timed(x.dst, "m", "list", 0, x.dst.list_dir,
+                                 prefix.rpartition("/")[0])
+        return [f for f in files if f.rel.startswith(prefix)]
+    found: list[FileMeta] = []
+    at, more = prefix, True
+    while more:
+        got, more = x.meter.timed(x.dst, "m", "list", 0, x.dst.list_range, at, past(prefix),
+                                  1000)
+        found += [f for f in got if f.rel.startswith(prefix)]
+        if not got:
+            break
+        at = got[-1].rel
+    return found
+
+
+def _replaced(i: int, outcome: Outcome, out: FileMeta, x: Ctx, found: list[FileMeta],
+              last: bool, crc: int | None = None) -> OpResult:
+    """compact's output out is there: delete the outputs it replaces, each only as listed
+    before it was written. One kept would hold some of its rows twice, so the op fails with
+    why, and a rerun, finding out there, tries again."""
+    old = {f.rel: f.version for f in shards.stale(found, out.rel, last)}
+    kept = x.meter.timed(x.dst, "m", "delete", len(old), x.dst.delete, old,
+                         requests=len(old)) if old else {}
+    if kept:
+        rel, why = next(iter(kept.items()))
+        return OpResult(i, Outcome.FAILED, f"written, but an output it replaces, {rel}, was "
+                        f"kept: {why}")
+    if outcome is Outcome.SKIPPED:
+        return OpResult(i, outcome)
+    return OpResult(i, outcome, crc32c=crc, attrs=(("output", out.rel),))
+
+
+def _member(x: Ctx, m: FileMeta) -> bytes:
+    """One of a group's files, tried again as an op is: one throttle must not cost the group
+    every file it has read."""
+    started = time.monotonic()
+    for attempt in range(ATTEMPTS):
+        try:
+            return _read(x, m)[0]
+        except PhaseError as err:
+            delay = retry_delay(attempt, started, err.classified) if (
+                err.classified.retryable and err.classified.scope is not Scope.RUN) else None
+            if delay is None or attempt == ATTEMPTS - 1:
+                raise
+            x.meter.failed(err)
+            time.sleep(delay)
+    raise AssertionError("unreachable")
+
+
+def _scatter(i: int, f: FileMeta, got: Any, x: Ctx) -> OpResult:
+    """rayferry unpack: each of an archive's files, written READERS at a time beside it."""
+    folder = f.rel.rpartition("/")[0]
+    files = [(f"{folder}/{name}" if folder else name, bytes(data)) for name, data in got]
+    _folders(x, [rel for rel, _ in files])
+
+    def put(item: tuple[str, bytes]) -> None:
+        rel, body = item
+        crc = _crc(body, x.unit.verify)
+        made = replace(f, rel=rel, size=len(body), crc32c=crc, version=None, sparse=False)
+        x.meter.timed(x.dst, "w", made.type_key, len(body), x.dst.write, rel, body, {}, made,
+                      x.unit.no_clobber, crc)
+
+    if files:
+        with ThreadPoolExecutor(min(READERS, len(files))) as pool:
+            list(pool.map(put, files))
+    return OpResult(i, Outcome.DONE, attrs=(("result", f"{len(files)} files"),
+                                            ("outputs", str(len(files)))))
+
+
+def _folders(x: Ctx, rels: list[str]) -> None:
+    """Where a store has folders, those these files go in: a file there is written only into
+    one that is there."""
+    if x.dst.caps.dirs:
+        for folder in sorted({rel.rpartition("/")[0] for rel in rels} - {""}):
+            x.meter.timed(x.dst, "m", "mkdir", 0, x.dst.mkdir, folder)
+
+
+RESULT_MOST = 4096  # characters of a function's result kept for results.parquet
+TAIL = 1 << 20  # a part's last line is read past its end this much at a time
+
+
+def _lines(x: Ctx, f: FileMeta, start: int, end: int, most: int) -> bytes | None:
+    """The lines of a line file that start in bytes [start, end): from the first after a line
+    break at or after start - 1, to the line break at or after end - 1, or the file's end.
+    None if the last runs on more than `most` bytes past end."""
+    data, _ = _read(x, f, max(start - 1, 0), end)
+    if start:
+        first = data.find(b"\n")
+        if first < 0:  # the line it is in began in an earlier part
+            return b""
+        data = data[first + 1:]
+    at = end
+    while data and not data.endswith(b"\n"):  # the last line goes on
+        if at >= f.size:
+            return data
+        if at >= end + most:
+            return None
+        more, _ = _read(x, f, at, min(at + TAIL, f.size, end + most))
+        cut = more.find(b"\n")
+        if cut >= 0:
+            return data + more[:cut + 1]
+        data, at = data + more, at + len(more)
+    return data
+
+
+def _invoke(i: int, f: FileMeta, job: MapJob, x: Ctx) -> OpResult:
+    """Give an object to a Lambda function, as S3 Batch Operations would. A TemporaryFailure
+    is tried again later; a PermanentFailure, or the function raising, fails the object."""
+    fn = maps.lambda_for(cast(str, job.fn))
+    src = cast(Any, x.src)  # S3: other stores are refused before the run
+    code, text = x.meter.timed(fn, "w", f.type_key, f.size, fn.invoke, src.bucket,
+                               src.key(f.rel), dict(job.args), job.run)
+    if code == "Succeeded":
+        return OpResult(i, Outcome.DONE, attrs=(("result", text[:RESULT_MOST]),))
+    if code == "TemporaryFailure":
+        return OpResult(i, Outcome.RETRY, f"TemporaryFailure: {text}"[:1000])
+    return OpResult(i, Outcome.FAILED, f"{code}: {text}"[:1000])
+
+
+def _piped(x: Ctx, f: FileMeta, start: int, end: int | None,
+           write: Callable[[Pipe, dict[str, str]], T]) -> tuple[T, int | None]:
+    """Read bytes [start, end) of f on a thread of their own, and write them as they arrive:
+    write(body, attrs). As with _read, nothing is written from a read given up on; and a whole
+    file is checked, as _file checks one, before its last bytes go. Returns what write did and
+    the CRC32C of the bytes, if the unit keeps them."""
+    size = (f.size if end is None else end) - start
+    x.pace.pay(size)
+    me, w = _watch(x, size)  # on the op's thread, which _results watches
+    pipe, heard = Pipe(size, x.unit.verify), Future[dict[str, str]]()
+
+    def read() -> None:
+        pieces, attrs = cast(Pipes, x.src).read_chunks(f.rel, start, end, f.version)
+        heard.set_result(attrs)
+        got = 0
+        try:
+            for piece in pieces:
+                got += len(piece)
+                if got > size:
+                    break
+                pipe.put(piece)
+        finally:
+            close = getattr(pieces, "close", None)
+            if close is not None:
+                close()
+        if got != size:
+            raise PhaseError("r", x.src.endpoint, Classified(Kind.PRECONDITION),
+                             ValueError(f"got {got:,} bytes or more, not {size:,}"))
+
+    def pump() -> None:
+        try:
+            try:
+                x.meter.timed(x.src, "r", f.type_key, size, read)
+            finally:
+                if not _take(x, me, w):  # taken by _results, or the op has moved on
+                    raise GivenUp
+            if end is None:
+                _compare(f, pipe.crc, x)
+                _unchanged(f, x)
+        except BaseException as exc:
+            if not heard.done():
+                heard.set_exception(exc)
+            pipe.end(exc)
+        else:
+            pipe.end()
+
+    threading.Thread(target=pump, name="rayferry-read", daemon=True).start()
+    try:
+        return write(pipe, heard.result()), pipe.crc
+    except BaseException as exc:
+        if pipe.error is not None and pipe.error is not exc:  # the read failed first
+            raise pipe.error from exc
+        raise
+    finally:
+        pipe.stop()
 
 
 def _compare(f: FileMeta, crc: int | None, x: Ctx) -> None:
@@ -217,14 +580,25 @@ def _unchanged(f: FileMeta, x: Ctx) -> None:
     left. A read pins the version, but only while it reads."""
     if not (x.unit.move and f.version):
         return
-    now = x.meter.timed(x.src, "m", "", 0, x.src.head, f.rel)
+    now = x.meter.timed(x.src, "m", "head", 0, x.src.head, f.rel)
     if now is None or now.version != f.version:
         raise PhaseError("r", x.src.endpoint, Classified(
             Kind.NOT_FOUND if now is None else Kind.PRECONDITION), SourceChanged(f.rel))
 
 
+def _pipes(op: Op, size: int, x: Ctx) -> bool:
+    """As the packer assumed, unless this node lacks what one of the stores needs to."""
+    return size >= PIPED_FROM and pipes(op, size, x.src.caps.pipe_from and x.dst.caps.pipe_to)
+
+
 def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     tkey = f.type_key
+    if _pipes(op, f.size, x):
+        known = f.crc32c if x.unit.verify and f.version else None  # for the store to check
+        _, crc = _piped(x, f, 0, None, lambda body, attrs: x.meter.timed(
+            x.dst, "w", tkey, f.size, cast(Pipes, x.dst).write_from, f.rel, body,
+            {**dict(f.attrs), **attrs}, f, x.unit.no_clobber, known))
+        return OpResult(i, Outcome.DONE, crc32c=crc)
     # Nothing to read in an empty file, unless its attributes are still to come, as from S3.
     bare = f.size == 0 and f.version and (f.attrs or not (x.src.network and x.dst.network))
     data, attrs = (b"", {}) if bare else _read(x, f)
@@ -237,6 +611,12 @@ def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 
 
 def _part(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
+    size = op.end - op.start
+    if _pipes(op, size, x):
+        etag, crc = _piped(x, f, op.start, op.end, lambda body, _: x.meter.timed(
+            x.dst, "w", f.type_key, size, cast(Pipes, x.dst).part_from, f.rel, op.upload_id,
+            op.part, op.start, body, None))
+        return OpResult(i, Outcome.DONE, etag=etag, crc32c=crc)
     data, _ = _read(x, f, op.start, op.end)
     crc = _crc(data, x.unit.verify)
     etag = x.meter.timed(x.dst, "w", f.type_key, len(data), x.dst.mpu_part, f.rel,
@@ -251,7 +631,7 @@ def _inside(f: FileMeta, x: Ctx, how: Callable[..., None]) -> None:
         x.meter.timed(x.dst, "c", f.type_key, f.size, how, x.src, f.rel, f, x.unit.no_clobber)
     except PhaseError as err:
         if err.classified.kind is Kind.NOT_FOUND and x.meter.timed(
-                x.src, "m", "", 0, x.src.head, f.rel) is not None:
+                x.src, "m", "head", 0, x.src.head, f.rel) is not None:
             raise PhaseError("c", x.dst.endpoint, Classified(Kind.TRANSIENT), FileNotFoundError(
                 f"the store did not find the source, which is there: {err}")) from err
         raise
@@ -276,26 +656,27 @@ def _rename(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 
 
 def _start(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
-    fresh = x.meter.timed(x.src, "m", "", 0, x.src.head, f.rel)
+    fresh = x.meter.timed(x.src, "m", "head", 0, x.src.head, f.rel)
     if fresh is None:
         return OpResult(i, Outcome.VANISHED)
     if fresh.size < LIMITS[-1]:  # it shrank, and is copied whole
         return OpResult(i, Outcome.DONE, meta=fresh)
     attrs = fresh.attrs or f.attrs
-    upload = x.meter.timed(x.dst, "m", "", 0, x.dst.mpu_start, f.rel, dict(attrs), fresh,
+    upload = x.meter.timed(x.dst, "u", "start", 0, x.dst.mpu_start, f.rel, dict(attrs), fresh,
                            x.unit.verify)
     return OpResult(i, Outcome.DONE, etag=upload, meta=fresh, attrs=attrs)
 
 
 def _finalize(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     _unchanged(f, x)
-    x.meter.timed(x.dst, "m", "", 0, x.dst.mpu_complete, f.rel, op.upload_id, op.parts,
+    x.meter.timed(x.dst, "u", "finalize", len(op.parts), x.dst.mpu_complete, f.rel, op.upload_id,
+                  op.parts,
                   dict(op.attrs), f, op.crc32c, x.unit.no_clobber)
     return OpResult(i, Outcome.DONE)
 
 
 def _abort(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
-    x.meter.timed(x.dst, "m", "", 0, x.dst.mpu_abort, f.rel, op.upload_id)
+    x.meter.timed(x.dst, "u", "abort", 0, x.dst.mpu_abort, f.rel, op.upload_id)
     return OpResult(i, Outcome.DONE)
 
 
@@ -306,24 +687,70 @@ def _stream_op(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 HANDLERS: dict[OpKind, Callable[[int, Op, FileMeta, Ctx], OpResult]] = {
     OpKind.FILE: _file, OpKind.PART: _part, OpKind.STREAM: _stream_op, OpKind.COPY: _copy,
     OpKind.COPY_PART: _copy_part, OpKind.RENAME: _rename, OpKind.START: _start,
-    OpKind.FINALIZE: _finalize, OpKind.ABORT: _abort,
+    OpKind.FINALIZE: _finalize, OpKind.ABORT: _abort, OpKind.CHECK: _check,
+    OpKind.HASH: _hash, OpKind.RESTORE: _restore, OpKind.MAP: _map,
 }
+
+
+def _delete(i: int, op: Op, x: Ctx) -> OpResult:
+    """Delete a batch of files, each only as the version listed. A move's are its sources, once
+    copied, looked for at the destination first if an earlier attempt left them (check). A
+    mirror's are at the destination, and looked for at the source first. An undelete's are
+    brought back at the source, as it listed them."""
+    at, kept = x.dst if op.mirror else x.src, dict[str, str]()
+    call = at.undelete if op.kind is OpKind.UNDELETE else at.delete
+    if op.mirror:
+        kept = _found(op, x)
+    elif op.check:
+        with ThreadPoolExecutor(16) as pool:
+            heads = pool.map(lambda f: x.meter.timed(
+                x.dst, "m", "head", 0, x.dst.head, f.rel), op.spent)
+            kept = {f.rel: NO_COPY
+                    for f, copy in zip(op.spent, heads, strict=True)
+                    if copy is None or copy.size != f.size}
+    doomed = {f.rel: f.version for f in op.spent if f.rel not in kept}
+    started, attempt = time.monotonic(), 0
+    while doomed:
+        try:
+            kept |= x.meter.timed(at, "d", batch_key(op), len(doomed), call, doomed,
+                                  requests=len(doomed))
+            break
+        except PhaseError as err:  # partly done: try again with only what is left
+            left, c = getattr(err.__cause__, "left", None), err.classified
+            if left is not None and c.kind is Kind.THROTTLED and c.scope is not Scope.RUN:
+                # Back to the dispatcher, which paces them once it has heard. Retried here,
+                # 13 units held their keys for 18 s while S3's estimate fell from 3,500 keys a
+                # second to 840, and 100,000 deletes took 171 s.
+                x.meter.failed(err)
+                kept |= getattr(err.__cause__, "kept", {}) | dict.fromkeys(left, AGAIN)
+                break
+            delay = None if left is None or c.scope is Scope.RUN else retry_delay(
+                attempt, started, c)
+            if delay is None:
+                raise
+            x.meter.failed(err)
+            kept |= getattr(err.__cause__, "kept", {})
+            doomed, attempt = left, attempt + 1
+            time.sleep(delay)
+    return OpResult(i, Outcome.DONE, kept=tuple(kept.items()))
+
+
+def _found(op: Op, x: Ctx) -> dict[str, str]:
+    """Of a mirror's deletes, those the source has now, or may: they stay. None goes if the
+    source's root has gone, from where everything would look missing."""
+    from rayferry.sync import lacking, still_there  # which uses this module
+
+    rels = sorted(f.rel for f in op.spent)  # a batch may span pieces of the listing
+    gone, _ = x.meter.timed(x.src, "m", "lookup", len(rels), lacking, x.src, rels, x.unit.fold)
+    still_there(x.src, x.dst)
+    lacks = set(gone)
+    return {rel: STILL_THERE for rel in rels if rel not in lacks}
 
 
 def _execute(i: int, op: Op, x: Ctx, bucket: TokenBucket) -> OpResult:
     bucket.take()
-    if op.kind is OpKind.DELETE:
-        spent, kept = {f.rel: f for f in op.spent}, dict[str, str]()
-        if op.check:
-            with ThreadPoolExecutor(16) as pool:
-                heads = pool.map(lambda rel: x.meter.timed(
-                    x.dst, "m", "", 0, x.dst.head, rel), spent)
-                kept = {f.rel: "kept: its copy is not at the destination"
-                        for f, copy in zip(op.spent, heads, strict=True)
-                        if copy is None or copy.size != f.size}
-        kept |= x.meter.timed(x.src, "m", "", 0, x.src.delete,
-                              {rel: f.version for rel, f in spent.items() if rel not in kept})
-        return OpResult(i, Outcome.DONE, kept=tuple(kept.items()))
+    if op.kind in BATCHED:
+        return _delete(i, op, x)
     assert op.file is not None
     return HANDLERS[op.kind](i, op, op.file, x)
 
@@ -331,7 +758,7 @@ def _execute(i: int, op: Op, x: Ctx, bucket: TokenBucket) -> OpResult:
 def _stream(f: FileMeta, x: Ctx) -> int | None:
     """Sequential ranges into a destination that has no multipart upload."""
     dst, meter = x.dst, x.meter
-    writer = meter.timed(dst, "m", "", 0, dst.open_write, f.rel, dict(f.attrs), f)
+    writer = meter.timed(dst, "u", "open", 0, dst.open_write, f.rel, dict(f.attrs), f)
     crc: int | None = 0 if x.unit.verify else None
     try:
         for off in range(0, f.size, STREAM_CHUNK):
@@ -341,7 +768,7 @@ def _stream(f: FileMeta, x: Ctx) -> int | None:
             meter.timed(dst, "w", f.type_key, len(data), writer.write, data)
         _compare(f, crc, x)
         _unchanged(f, x)
-        meter.timed(dst, "m", "", 0, writer.commit, x.unit.no_clobber)
+        meter.timed(dst, "u", "commit", 0, writer.commit, x.unit.no_clobber)
     except BaseException:
         with contextlib.suppress(Exception):
             writer.abort()
@@ -384,6 +811,9 @@ def _run_op(i: int, op: Op, x: Ctx, bucket: TokenBucket, stop: threading.Event) 
             if delay is None:
                 return _outcome(i, op, err, stop, x.unit.no_clobber)
             time.sleep(delay)
+        except RootLost as exc:  # this node may not see it: nothing more is done here
+            stop.set()
+            return OpResult(i, Outcome.RETRY, str(exc))
         except Exception as exc:  # a defect here must not fail the unit's other ops
             return OpResult(i, Outcome.FAILED, f"internal error: {exc!r}"[:1000])
     return OpResult(i, Outcome.RETRY, "attempts exhausted")
@@ -410,7 +840,8 @@ def _results(ops: Sequence[Op], x: Ctx, run: Callable[[int, Op], OpResult]) -> l
                 results[futures.pop(future)] = future.result()
             for future, i in list(futures.items()):
                 me = threads.get(i, 0)
-                if x.due.get(me, math.inf) < time.monotonic() and x.due.pop(me, None) is not None:
+                w = x.due.get(me)
+                if w is not None and w.deadline < time.monotonic() and _take(x, me, w):
                     del futures[future]
                     behind.append(future)
                     results[i] = OpResult(i, Outcome.RETRY, "gave up on a read that had taken "
@@ -461,6 +892,10 @@ def run_unit(unit: Unit) -> UnitResult:
     _peak_memory(reset=True)
     confirm(unit.src, unit.dst)
     src, dst = open_backend(unit.src), open_backend(unit.dst)
+    if any(op.mirror for op in unit.ops):  # else the node is dropped, as a listing's would be
+        from rayferry.sync import still_there
+
+        still_there(src, dst)
     meter, bucket, stop = Meter(), TokenBucket(unit.ops_rate, unit.threads), threading.Event()
     pace = Pace(unit.bytes_rate)
     ctx = Ctx(unit, src, dst, meter, pace)

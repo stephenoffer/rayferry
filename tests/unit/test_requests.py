@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import google_crc32c
 import pytest
 import requests
 from azure.storage.blob import BlobClient, StandardBlobTier
@@ -20,11 +21,12 @@ from requests.adapters import HTTPAdapter
 
 from rayferry.backends import gcs, s3
 from rayferry.backends.azure import Azure
-from rayferry.backends.base import Backend
+from rayferry.backends.base import Backend, b64crc
 from rayferry.backends.gcs import GCS
 from rayferry.backends.posixfs import Posix
 from rayferry.backends.s3 import S3
 from rayferry.meta import FileMeta, Spec
+from rayferry.pipe import Pipe
 
 REGION = ("region", "us-east-1")
 F = FileMeta("f", 5, version='"1"', attrs=(("content_type", "text/csv"), ("meta:k", "v")))
@@ -304,3 +306,94 @@ def test_a_copied_program_does_not_run_as_us(tmp_path: Path) -> None:
     disk: Backend = Posix(Spec(str(tmp_path)))
     disk.write("tool", b"x", {}, FileMeta("tool", 1, mode=0o6755), False, None)
     assert (tmp_path / "tool").stat().st_mode & 0o7777 == 0o755
+
+
+def piped_put(monkeypatch: pytest.MonkeyPatch, data: bytes, crc: int | None,
+              keep: bool) -> tuple[dict[str, str], bytes]:
+    """Send data through a pipe to a bucket, as a worker does: the headers S3 got, and the
+    body. Credentials are set first: a client takes them when it is made."""
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "k")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "s")
+    store, sent = bucket("b"), list[tuple[Any, bytes]]()
+
+    def answer(request: Any, **_: Any) -> AWSResponse:
+        sent.append((request, request.body.read()))
+        raw = SimpleNamespace(stream=lambda *a, **k: iter([b""]))
+        return AWSResponse(request.url, 200, {"ETag": '"e"'}, raw)
+
+    store.client.meta.events.register("before-send.s3.PutObject", answer)
+    pipe = Pipe(len(data), crc=keep)
+    pipe.put(data)
+    pipe.end()
+    store.write_from("f", pipe, {}, F, False, crc)
+    request, body = sent[0]  # awscrt's signer gives names in lower case, and values as bytes
+    return {k.lower(): v.decode() if isinstance(v, bytes) else v
+            for k, v in request.headers.items()}, body
+
+
+def test_a_piped_upload_goes_to_the_buckets_region_whole(monkeypatch: pytest.MonkeyPatch,
+                                                         ) -> None:
+    """A new client's first write to a bucket in another region is sent again, there: the
+    store says so before it takes the body, which may then start over. 8 of 4,209 files of a
+    copy within us-west-2 failed, each the first a worker wrote, as their bodies could not."""
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "k")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "s")
+    store, data, sent = bucket("b"), b"piped" * 1000, list[tuple[str, bytes]]()
+
+    def answer(request: Any, **_: Any) -> AWSResponse:
+        if not sent:  # as after Expect: 100-continue, before the body
+            sent.append((request.url, b""))
+            error = (b"<Error><Code>PermanentRedirect</Code><Message>m</Message>"
+                     b"<Endpoint>b.s3.us-west-2.amazonaws.com</Endpoint></Error>")
+            return AWSResponse(request.url, 301, {"x-amz-bucket-region": "us-west-2"},
+                               SimpleNamespace(stream=lambda *a, **k: iter([error])))
+        sent.append((request.url, request.body.read()))
+        return AWSResponse(request.url, 200, {"ETag": '"e"'},
+                           SimpleNamespace(stream=lambda *a, **k: iter([b""])))
+
+    store.client.meta.events.register("before-send.s3.PutObject", answer)
+    pipe = Pipe(len(data), crc=True)
+    pipe.put(data)
+    pipe.end()
+    store.write_from("f", pipe, {}, F, False, google_crc32c.value(data))
+    assert [("us-west-2" in url, body) for url, body in sent] == [(False, b""), (True, data)]
+
+
+def test_a_piped_upload_is_sent_as_it_is_read_unsigned_and_checked(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A body that arrives as it is sent cannot be read twice, once to sign it; over TLS S3
+    takes it unsigned, and checks the CRC32C sent with it."""
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    data = b"piped" * 1000
+    headers, body = piped_put(monkeypatch, data, google_crc32c.value(data), True)
+    assert body == data and headers["x-amz-content-sha256"] == "UNSIGNED-PAYLOAD"
+    assert headers["x-amz-checksum-crc32c"] == b64crc(google_crc32c.value(data))
+
+
+def test_a_piped_upload_works_out_its_checksum_as_it_goes(monkeypatch: pytest.MonkeyPatch,
+                                                          ) -> None:
+    """Where the CRC32C is known only once the read is over, it comes after the bytes."""
+    pytest.importorskip("awscrt")
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    data = b"piped" * 1000
+    headers, body = piped_put(monkeypatch, data, None, True)
+    assert headers["x-amz-trailer"] == "x-amz-checksum-crc32c"
+    assert data in body and f"x-amz-checksum-crc32c:{b64crc(google_crc32c.value(data))}" in (
+        body.decode("latin-1"))
+
+
+def test_only_a_store_that_can_take_a_body_as_it_is_read_is_piped_to(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Over plain HTTP the payload is signed, and botocore works out a CRC32C as it sends only
+    with awscrt: without it, a store that checks one gets the file whole, as before."""
+    monkeypatch.setenv("AWS_ACCESS_KEY_ID", "k")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "s")
+    monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
+    monkeypatch.setattr(s3, "HAS_CRT", False)
+    assert not bucket("b").caps.pipe_to
+    assert bucket("b", ("checksums", "false")).caps.pipe_to
+    plain = bucket("b", ("checksums", "false"), ("endpoint_url", "http://store.test"))
+    assert plain.caps.pipe_from and not plain.caps.pipe_to
+    monkeypatch.setattr(s3, "HAS_CRT", True)
+    assert bucket("b").caps.pipe_to

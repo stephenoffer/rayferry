@@ -1,27 +1,40 @@
 import math
+from dataclasses import replace
 
+import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from rayferry.backends.base import Caps, GiB, MiB, TiB
 from rayferry.meta import FileMeta, Op, OpKind
 from rayferry.model import Model
-from rayferry.pack import (
+from rayferry.packer import (
     LADDER,
     LIMITS,
     MAX_PART,
+    META,
     MIN_PART,
+    PIPED_FROM,
     RANGE,
     Candidate,
     Large,
     Queues,
     Route,
+    candidate,
+    cost_of,
+    delete_cost,
     files_candidate,
     ladder,
     mem_round,
+    meta_candidate,
+    num_cpus,
+    op_cost,
     queue_of,
+    short_of,
     take_files,
+    take_meta,
 )
+from rayferry.pipe import HELD
 
 S3 = Caps(multipart=True, min_part=5 * MiB, max_part=5 * GiB, max_parts=10_000,
           max_object=5 * TiB, seekable=True, conditional=True, native_crc=True,
@@ -129,3 +142,78 @@ def test_copies_inside_a_store_run_whole_waves_on_many_threads() -> None:
     cand = files_candidate(queues, 3, route, Model(), 5.0, 1 << 30, 5e8)
     assert cand.threads == 128
     assert cand.n % 128 == 0
+
+
+def test_a_piped_file_takes_as_long_as_its_slower_side_and_holds_little() -> None:
+    """Its write starts with the read's first bytes, and then each waits for the slower."""
+    model, size = Model(), 200 * MiB
+    plain = Route("s3://a", "file:///d", True, False, False, False, False, POSIX)
+    piped = replace(plain, piped=True)
+    f = FileMeta("f", size, version="v")
+    big = Op(OpKind.FILE, f)
+    tr, cr = model.predict("s3://a", "r", f.type_key, size)
+    tw, cw = model.predict("file:///d", "w", f.type_key, size)
+    first, _ = model.predict("s3://a", "r", f.type_key, 0)
+    assert op_cost(big, plain, model)[:4] == (tr + tw, cr + cw, size, size)
+    assert op_cost(big, piped, model)[:4] == (max(tr, first + tw), cr + cw, size, HELD)
+    # A small file comes in a read or two; a size without a version is only a guess.
+    for op in (Op(OpKind.FILE, FileMeta("f", PIPED_FROM - 1, version="v")),
+               Op(OpKind.FILE, FileMeta("f", size))):
+        assert op_cost(op, piped, model) == op_cost(op, plain, model)
+    part = Op(OpKind.PART, FileMeta("f", 2 * size), start=size, end=2 * size)
+    assert op_cost(part, piped, model)[0] < op_cost(part, plain, model)[0]
+
+
+def test_a_unit_reserves_the_cpus_it_uses_not_its_share_of_the_network() -> None:
+    """An eighth of a 32-CPU node's card, at a tenth of a core, reserved 4 CPUs: eight such
+    units held every CPU of a node while its card was at 80%."""
+    caps = {"rx": 1.6e9, "disk_w": 1.2e9, "cpu": 28.8}
+    cand = Candidate(queue=3, n=10, threads=2, seconds=5.0, memory=0,
+                     demand={"rx": 0.2e9, "disk_w": 0.2e9, "cpu": 0.1})
+    assert num_cpus(cand, 32, caps) == ladder(32 * 0.1 / 28.8, 32) < 0.2
+    assert short_of(cand, caps, {}) == set()  # a node running nothing takes any unit
+    assert short_of(cand, caps, {"rx": 1.0, "disk_w": 1.1e9, "cpu": 1.0}) == {"disk_w"}
+
+
+def test_each_key_of_a_delete_is_a_request_that_changes_its_store() -> None:
+    """S3 counts every key against its 3,500 writes a second. A batch of 1,000 counted as one
+    request, against the source's reads."""
+    route, model = Route("s3://a", "s3://b", True, True, False, False, False, S3), Model()
+    spent = tuple(FileMeta(f"f{i}", 1, version="v") for i in range(1000))
+    t, _, _, _, reqs = delete_cost(Op(OpKind.DELETE, spent=spent), route, model)
+    assert reqs == (("s3://a|w", 1000),) and t == model.predict("s3://a", "d", "", 1000)[0]
+    _, _, _, _, reqs = delete_cost(Op(OpKind.DELETE, spent=spent, mirror=True), route, model)
+    assert reqs == (("s3://b|w", 1000), ("s3://a|r", 1))  # deleted there, looked for here
+    _, _, _, _, reqs = delete_cost(Op(OpKind.DELETE, spent=spent, check=True), route, model)
+    assert reqs == (("s3://a|w", 1000), ("s3://b|r", 1000))  # each copy looked at first
+    cand = candidate(META, cost_of([Op(OpKind.DELETE, spent=spent)], route, model), 1, route,
+                     model)
+    assert cand.demand["s3://a|w|ops"] == pytest.approx(1000 / cand.seconds)
+
+
+def test_a_unit_of_deletes_asks_its_store_for_a_quarter_of_what_it_takes() -> None:
+    """16 deletes of 1,000 keys on 16 threads asked S3 for 29,000 a second, where it takes
+    3,500, and one alone left the estimate half used; four units now fill it. A batch is split
+    only where one alone would ask for more than that: at S3's 1.5 s a request, a thousand keys
+    ask for 660 a second. Starts, which uploads wait for, go in units of their own."""
+    route, model, q = Route("s3://a", "s3://b", True, True, False, False, False, S3), Model(), \
+        Queues()
+    spent = tuple(FileMeta(f"f{i}", 1, version="v") for i in range(1000))
+    start = Op(OpKind.START, FileMeta("big", 1 << 30, version="v"))
+    q.meta.extend([start, *[Op(OpKind.DELETE, spent=spent)] * 20])
+    cand = meta_candidate(q, route, model, caps={"s3://a|w|ops": 3500.0})
+    assert cand.ops == [start]
+    take_meta(q, cand)
+    cand = meta_candidate(q, route, model, caps={"s3://a|w|ops": 3500.0})
+    assert cand.threads == 1 and [len(op.spent) for op in cand.ops] == [1000]
+    assert 1.0 < cand.seconds < 2.0 and cand.demand["s3://a|w|ops"] <= 3500 / 4
+    cand = meta_candidate(q, route, model, caps={"s3://a|w|ops": 1000.0})  # an estimate cut
+    keys = [len(op.spent) for op in cand.ops]
+    assert cand.threads == 1 and len(keys) == 1 and keys[0] < 1000  # its batch split
+    assert cand.demand["s3://a|w|ops"] <= 1000 / 4
+    assert sum(len(op.spent) for op in q.meta) == 20_000  # nothing lost in the split
+    q.meta.clear()
+    q.meta.extend([Op(OpKind.DELETE, spent=spent)] * 20)
+    cand = meta_candidate(q, route, model, caps={"s3://a|w|ops": 35_000.0})
+    assert cand.threads == 8 and len(cand.ops) == 8  # 8,000 keys of the 8,750 a second room
+    assert 1.0 < cand.seconds < 2.0 and cand.demand["s3://a|w|ops"] <= 35_000 / 4
