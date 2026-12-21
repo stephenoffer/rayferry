@@ -467,9 +467,9 @@ Among the other jobs, s5cmd on every machine put files on their disks faster tha
 4.4 times as fast for 10,000 small files on each, and 1.3 times for 168 GB on each. rclone deleted
 100,000 small objects 1.6 times as fast, one object a request without a condition, where S3
 throttled Rayferry's deletes of the version each had when listed. On large files rclone hashed and
-checked a few percent faster; both were held by the network. And under a tree of folders Rayferry
-lists S3 about one page at a time: 100,000 keys in 100 folders took it 10 to 12 seconds, a large
-part of every job on 100,000 small files above.
+checked a few percent faster; both were held by the network. And Rayferry lists a tree of folders on
+S3 slowly: 100,000 keys in 100 folders took it 10 to 12 seconds, a large part of every job on
+100,000 small files above.
 
 Rayferry is for copies inside a store, on one machine or many, for files over 5 GB, and for sets
 that mix a million small files with huge ones, without working out settings for each. Of the other

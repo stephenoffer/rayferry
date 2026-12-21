@@ -21,8 +21,10 @@ first files are copied.
 
 S3 and Google Cloud Storage are split by key range, so a flat folder with a million files lists in
 parallel. With `--include 'logs/2025-*'` only the keys that begin with `logs/2025-` are listed. A
-tree of folders splits less well: on S3, 100,000 keys in 100 folders took 10 to 12 seconds to list,
-about as long as one page after another. When only the source is split this way, its files are
+tree of folders lists more slowly: on S3, 100,000 keys in 100 folders took 10 to 12 seconds. What
+holds it back is how few listings run at once, two for each node and at least four. On one
+machine, `rayferry scan` of those keys took 10.9 seconds; with eight listings at once it took 9.1,
+and ranges split at folder names saved only 0.3. When only the source is split this way, its files are
 looked up at the destination by name, so a huge folder there isn't listed to find a few of them.
 Other stores are walked directory by directory, and skip the folders an `--include` pattern can't
 reach.
