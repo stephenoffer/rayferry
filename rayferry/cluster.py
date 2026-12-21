@@ -68,8 +68,21 @@ def alive_nodes(only: str = "") -> dict[str, NodeInfo]:
 
 
 def start_probe(node_id: str) -> Any:
+    # Two calls at a time: one node's probe lists the first page while it checks the node.
     return NodeProbe.options(
-        scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False)).remote()
+        scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False),
+        max_concurrency=2).remote()
+
+
+@ray.remote(num_cpus=0)
+def _ready() -> None:
+    """Load what a unit runs with, in a worker process that then waits for the node's first
+    unit. On one machine that unit had waited 0.8 s for a process of its own."""
+    import rayferry.worker  # noqa: F401
+
+
+def warm(node_id: str) -> None:
+    _ready.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False)).remote()
 
 
 def checked(info: NodeInfo, probe: Any, ref: Any) -> Preflight | None:

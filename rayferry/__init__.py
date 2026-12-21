@@ -851,7 +851,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     from rayferry.model import Model
     from rayferry.plan import make_route
     from rayferry.roots import local_root, may_be_one
-    from rayferry.scan import ScanConfig, scan_task, starts
+    from rayferry.scan import ScanConfig, starts
     from rayferry.state import State, default_dir, hold
     from rayferry.worker import patiently
 
@@ -905,6 +905,8 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
             (source, src_opts), (target, dst_opts))]
         mode = cluster.connect()
     started = _start_probes(only)
+    for node_id in started[0]:  # a worker process each, for the node's first unit
+        cluster.warm(node_id)
     if mapping and callable(map_job.fn):  # once, for every unit to fetch
         import ray
 
@@ -968,7 +970,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         src_spec, dst_spec = markers.stamp(src_spec), markers.stamp(dst_spec)
         source, target = open_backend(src_spec), open_backend(dst_spec)
         # Between object stores nothing in the listing waits on preflight: list meanwhile.
-        early: list[Any] = [scan_task.remote(src_spec, dst_spec, w, cfg) for w in work] if (
+        early: list[Any] = [_list_first(started[1], src_spec, dst_spec, work[0], cfg)] if (
             source.caps.seekable and not dst_posix and len(work) == 1 and not (
                 purge or undoing)) else []
         samples = () if dry_run or purge or undoing or reads or not source.network else (
@@ -1104,6 +1106,17 @@ def _samples(source: Any, cfg: Any) -> tuple[Any, ...]:
              and wanted(f.rel, cfg) and fits(f, cfg)]
     apart = {0, len(files) // 2, len(files) - 1}  # one folder may be closed to us, not the rest
     return tuple(files[i] for i in sorted(apart)) if files else ()
+
+
+def _list_first(probes: dict[str, Any], src: Any, dst: Any, work: Any, cfg: Any) -> Any:
+    """The first page of the listing, by a node's probe, whose process runs already; without
+    one, by a task. As a task's would, its result comes back as two references."""
+    from rayferry.scan import scan_task
+
+    probe = next(iter(probes.values()), None)
+    if probe is None:
+        return scan_task.remote(src, dst, work, cfg)
+    return probe.scan.options(num_returns=2).remote(src, dst, work, cfg)
 
 
 def _start_probes(only: str = "") -> tuple[dict[str, Any], dict[str, Any]]:

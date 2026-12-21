@@ -133,10 +133,12 @@ def test_a_node_without_the_mount_gets_no_work(unmounted: tuple[Spec, Spec, Path
 
 def test_a_task_that_loses_the_mount_reports_nothing(unmounted: tuple[Spec, Spec, Path]) -> None:
     """An unmounted source lists as empty, and each file in it as deleted: a scan would say
-    there was nothing to copy, and a unit that its files had vanished."""
+    there was nothing to copy, and a unit that its files had vanished. A probe that lists the
+    first page checks as a task does."""
     src, dst, _ = unmounted
-    with pytest.raises(RootLost):
-        body(scan_task)(src, dst, Work(dirs=("",)), ScanConfig("always", 0))
+    for scan in (body(scan_task), lambda *args: body(NodeProbe).scan(None, *args)):
+        with pytest.raises(RootLost):
+            scan(src, dst, Work(dirs=("",)), ScanConfig("always", 0))
     unit = Unit(1, 0, [Op(OpKind.FILE, FileMeta("a", 1))], 1, src, dst, False, False,
                 float("inf"), 1.0)
     with pytest.raises(RootLost):
