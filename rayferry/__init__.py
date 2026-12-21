@@ -854,6 +854,10 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
            {"max_cpus": max_cpus, "max_connections": max_connections, "max_gbps": max_gbps,
             "max_delete": max_delete, "min_size": min_size, "max_size": max_size,
             "min_age": min_age, "max_age": max_age})
+    if move and str((dst_options or {}).get("fsync", "true")).lower() == "false":
+        raise ValueError("fsync=false leaves what is written in the page cache, and this run "
+                         "deletes each source once it is copied: a crash could lose both. Use "
+                         "fsync=false with a copy or sync, which keep their sources")
     filters = _filters(include, exclude, min_size, max_size, min_age, max_age, files_from)
     folder = dst.endswith("/")
     src, dst = _normalize(src), _normalize(dst)

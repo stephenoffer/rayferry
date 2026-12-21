@@ -91,6 +91,10 @@ copy to a fast disk ends sooner. A file still appears under its name only once e
 written. But after a power loss or a kernel crash, a file can be there at its full size without its
 bytes, and a rerun would take it for copied: after one, run again with `--overwrite always`.
 
+`--verify checksum` then reads each file back from the page cache, so it checks what was written,
+not what is on the disk. A `move`, or `compact --replace`, refuses `fsync=false`: it deletes each
+source once it's copied, and a crash would lose both.
+
 ## fsspec stores
 
 Options are passed to the filesystem as they are. `NAME_env=VAR` passes the value of environment

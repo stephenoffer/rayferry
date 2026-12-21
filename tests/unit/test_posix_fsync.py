@@ -2,10 +2,12 @@
 
 import os
 from pathlib import Path
+from typing import Any
 
 import google_crc32c
 import pytest
 
+import rayferry
 from rayferry.backends.posixfs import Posix
 from rayferry.meta import FileMeta, Spec
 
@@ -38,3 +40,17 @@ def test_without_fsync_nothing_waits_for_the_disk(tmp_path: Path,
 def test_fsync_takes_true_or_false(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="true or false"):
         Posix(Spec(str(tmp_path), (("fsync", "sometimes"),)))
+
+
+@pytest.mark.parametrize("run", [
+    lambda src, dst: rayferry.transfer(src, dst, move=True, dst_options={"fsync": "false"}),
+    lambda src, dst: rayferry.compact(src, dst, replace=True, dst_options={"fsync": "false"}),
+])
+def test_a_run_that_deletes_its_sources_refuses_fsync_false(tmp_path: Path, run: Any) -> None:
+    """A move deletes each source once its unit ends, while the copy may be only in the page
+    cache: a crash then lost both, and no rerun could bring it back."""
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a").write_text("a")
+    with pytest.raises(ValueError, match="a crash could lose both"):
+        run(str(tmp_path / "src"), str(tmp_path / "dst"))
+    assert (tmp_path / "src" / "a").read_text() == "a"
