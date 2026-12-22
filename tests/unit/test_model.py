@@ -46,6 +46,20 @@ def test_equal_sizes_keep_the_prior_slope() -> None:
     assert p.beta == pytest.approx(PRIORS["s3"]["r"].beta, rel=0.05)
 
 
+def test_a_slope_swayed_by_the_load_keeps_the_prior_slope() -> None:
+    """Parts shrank from 33 to 29 MiB as more ran at once, the later ones slower: fitted, their
+    time fell with size, and cut to no slope at all, bytes were free."""
+    m = Model(n0=1.0)
+    st = Stats()
+    for i in range(100):
+        size = (40 - 16 * i / 100) * 2**20  # spread enough to fit a slope to
+        st.add(size, 0.5 + 0.3 * i / 100, 0.001)
+    m.update({KEY: st}, 0.0)
+    p = m.params(*KEY)
+    assert p.beta == pytest.approx(PRIORS["s3"]["r"].beta, rel=0.05)
+    assert p.time(32 * 2**20) == pytest.approx(0.65, rel=0.05)  # what they took, on the mean
+
+
 def test_old_data_fades_with_time() -> None:
     """The model is the last half minute or so: how an endpoint behaves under today's load,
     however many or few ops that took."""
