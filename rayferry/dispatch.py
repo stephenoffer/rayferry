@@ -489,7 +489,9 @@ class Dispatcher:
                      and self._connects(flight.unit.threads)]
             if spare:
                 flight.twinned = True
-                mark(f"twin u{flight.unit.uid} age{now - flight.sent:.1f} slack{slack:.0f}")
+                mark(f"twin u{flight.unit.uid} age{now - flight.sent:.1f} slack{slack:.0f} "
+                     f"pred{flight.unit.predicted:.1f} quiet"
+                     f"{min(n.quiet for n in flight.refs.values()):.1f}")
                 self._launch(flight, min(spare, key=lambda n: n.held / n.limit))
             else:
                 mark(f"no room for a twin of u{flight.unit.uid}")
