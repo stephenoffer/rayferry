@@ -357,7 +357,7 @@ def test_a_move_deletes_its_last_sources_past_a_beaten_unit(tmp_path: Path) -> N
     d.listing, d.nodes = SimpleNamespace(busy=False, running={}), {}
     d.src, d.claimed = SimpleNamespace(caps=SimpleNamespace(delete_batch=1000)), True
     d.route = ROUTE
-    d.cfg, d.stopping = SimpleNamespace(dst_dirs=False), ""
+    d.cfg, d.stopping = SimpleNamespace(dst_dirs=False, purge=False), ""
     late = Flight(cast(Any, None), cast(Any, None), 0.0)
     d.flights = {"ref": late}
     d._fill(0.0)

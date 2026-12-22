@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import re
 import tarfile
 import zipfile
 from collections.abc import Iterable, Sequence
@@ -28,6 +29,8 @@ END = 2 * tarfile.BLOCKSIZE  # a tar ends with two empty blocks
 JOINS = (".parquet", *LINED, ".txt", ".log")  # what compact joins
 ARCHIVES = (".tar", ".tgz", ".zip")  # what unpack reads; .tar also gzipped, zstd'd and so on
 CODEC_OF = {ext: name for name, ext in CODECS.items() if ext}  # .gz -> gzip
+# compact's outputs without --replace: folder/name-NNNNN-<8 hex digits of its files><kind>
+NUMBERED = re.compile(r"(?P<stem>.*)-(?P<n>\d{5})-[0-9a-f]{8}(?P<kind>\.[^/]*)?")
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,6 +39,7 @@ class Group:
     members: tuple[FileMeta, ...]
     offsets: tuple[int, ...] = ()  # pack: where each member's bytes begin in the shard
     size: int = 0  # pack: the shard's size
+    last: bool = False  # compact: the last output of its folder and kind
 
 
 def sample(rel: str) -> str:
@@ -82,10 +86,12 @@ def pack_groups(files: Iterable[FileMeta], target: int, name: str) -> list[Group
 def compact_groups(files: Iterable[FileMeta], target: int, name: str,
                    unique: bool = False) -> list[Group]:
     """For each folder and kind of file, in sorted order: an output ends once it holds target
-    bytes or GROUP_FILES files, as folder/name-NNNNN with the kind's extensions. With unique,
-    as rayferry compact --replace names them, name-<a digest of its files>: then no later run,
-    of other files, writes over an output whose files are gone, and one found under its name
-    holds these files."""
+    bytes or GROUP_FILES files, as folder/name-NNNNN-<8 hex digits of its files> with the
+    kind's extensions. An output found under its name holds these very files, whatever their
+    times; a file added in the middle renames each output after it, which then replaces the
+    one it was (stale). With unique, as rayferry compact --replace names them,
+    name-<16 hex digits of its files>: no later run, of other files, writes over or deletes an
+    output whose files are gone."""
     kinds: dict[tuple[str, str, str], list[FileMeta]] = {}
     for f in files:
         ext, codec = kind_of(f.rel)
@@ -99,20 +105,34 @@ def compact_groups(files: Iterable[FileMeta], target: int, name: str,
                 n, members, at = n + 1, [], 0
             members.append(f)
             at += f.size
-        groups.append(_joined(folder, name, n, ext, codec, members, unique))
+        groups.append(_joined(folder, name, n, ext, codec, members, unique, last=True))
     return groups
 
 
 def _joined(folder: str, name: str, n: int, ext: str, codec: str, members: list[FileMeta],
-            unique: bool) -> Group:
-    tag = f"{n:05d}"
-    if unique:
-        h = hashlib.sha256()
-        for m in members:
-            h.update(f"{m.rel}\0{m.size}\0{m.mtime!r}\0{m.version or ''}\n".encode(
-                "utf-8", "surrogateescape"))
-        tag = h.hexdigest()[:16]
-    return Group(f"{folder}{'/' if folder else ''}{name}-{tag}{ext}{codec}", tuple(members))
+            unique: bool, last: bool = False) -> Group:
+    h = hashlib.sha256()
+    for m in members:
+        h.update(f"{m.rel}\0{m.size}\0{m.mtime!r}\0{m.version or ''}\n".encode(
+            "utf-8", "surrogateescape"))
+    tag = h.hexdigest()[:16] if unique else f"{n:05d}-{h.hexdigest()[:8]}"
+    return Group(f"{folder}{'/' if folder else ''}{name}-{tag}{ext}{codec}", tuple(members),
+                 last=last)
+
+
+def stale(found: Iterable[FileMeta], rel: str, last: bool) -> list[FileMeta]:
+    """What compact's output rel replaces, among found: outputs of its folder, name and kind
+    with its number, made of other files; and from the last of them, those numbered past it."""
+    me = NUMBERED.fullmatch(rel)
+    if me is None:
+        return []
+    out: list[FileMeta] = []
+    for f in found:
+        m = NUMBERED.fullmatch(f.rel)
+        if m and f.rel != rel and (m["stem"], m["kind"]) == (me["stem"], me["kind"]) and (
+                int(m["n"]) == int(me["n"]) or (last and int(m["n"]) > int(me["n"]))):
+            out.append(f)
+    return out
 
 
 def tar(datas: Sequence[bytes], metas: Sequence[FileMeta]) -> bytes:

@@ -92,6 +92,31 @@ rayferry copy sftp://host/data /mnt/data --src-opt username=me --src-opt passwor
 An SFTP server's key has to be in `known_hosts` on every node.
 [Why, and what to do if it isn't](security.md#servers-that-are-who-they-say).
 
+## Headers and metadata on write
+
+On S3, Google Cloud Storage and Azure, these `--dst-opt` options set a header on every object a
+run writes, over whatever the source had:
+
+| Option | Header |
+|---|---|
+| `content_type` | `Content-Type` |
+| `cache_control` | `Cache-Control` |
+| `content_encoding` | `Content-Encoding` |
+| `content_disposition` | `Content-Disposition` |
+| `content_language` | `Content-Language` |
+| `meta.KEY` | user metadata `KEY` |
+
+```bash
+rayferry sync ./site s3://www-example/ --dst-opt cache_control=max-age=300 --dst-opt meta.release=42
+```
+
+A copy inside one store keeps the source's headers, so with any of these set, `--server-side auto`
+streams instead, and `--server-side always` is refused. Filesystems keep no headers and refuse the
+options.
+
+They're set on what a run writes. A rerun with other values leaves files that are already there
+and unchanged as they are; `--overwrite always` writes them again, with the new headers.
+
 ## Deleting
 
 `move` deletes the version of a file that it copied, and `sync` the version that it listed. If the
@@ -132,6 +157,8 @@ reach your machines. That happens when:
 - between filesystems, where Linux copies inside the kernel
 
 A `move` within one filesystem is a rename. Everything else streams through the cluster.
+
+Headers or metadata set with `--dst-opt` [are written only by streaming](#headers-and-metadata-on-write), so they turn these copies off.
 
 Between two AWS regions Rayferry streams, because S3's own copy was slower: one m6i.8xlarge
 streamed 50 GB from us-west-2 to us-east-1 in 79 seconds, where S3 took 138. Where S3 doesn't say

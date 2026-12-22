@@ -283,6 +283,102 @@ class Listed:
         found = [n for n in self.names if n > lo and (hi is None or n <= hi)]
         return [meta(n) for n in found[:limit]], len(found) >= limit
 
+    def folders_after(self, rel_dir: str, after: str) -> list[str]:
+        self.requests += 1
+        base = f"{rel_dir}/" if rel_dir else ""
+        found = {base + n[len(base):].partition("/")[0] + "/" for n in self.names
+                 if n.startswith(base) and "/" in n[len(base):]}
+        return sorted(f for f in found if f > after)  # as S3 and GCS: not the one holding it
+
+
+def rounds(store: Any, first: int, budget: int, cfg: ScanConfig = CFG) -> tuple[list[Page], int]:
+    """Every page a listing finds, and in how many rounds: each round lists, side by side, what
+    the one before handed back."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr("rayferry.scan.FIRST", first)
+        patch.setattr("rayferry.scan.BUDGET", budget)
+        todo, seen, n = starts(store, cfg), list[Page](), 0
+        while todo:
+            n, now, todo = n + 1, todo, []
+            for work in now:
+                seen += pages(store, work, cfg, todo)
+    return seen, n
+
+
+def listed(found: list[Page]) -> list[str]:
+    return sorted(f.rel for page in found for f in page.files)
+
+
+# "-" sorts before "/": "a-1" lies between "a" and "a/x", so a page can end between them.
+folder_trees = st.lists(st.lists(st.text("ab-0", min_size=1, max_size=3), min_size=1,
+                                 max_size=3).map("/".join), unique=True, max_size=80)
+
+
+class Truncated(Listed):
+    """A store's folders come a page at a time, and the listing reads only the first."""
+
+    def folders_after(self, rel_dir: str, after: str) -> list[str]:
+        return super().folders_after(rel_dir, after)[:2]
+
+
+@given(folder_trees, st.integers(1, 6), st.booleans())
+@settings(max_examples=300, deadline=None)
+def test_ranges_split_at_folders_still_list_each_key_once(names: list[str], budget: int,
+                                                          truncated: bool) -> None:
+    found, _ = rounds((Truncated if truncated else Listed)(names), budget, 4 * budget)
+    assert listed(found) == sorted(names)
+
+
+@given(folder_trees, st.integers(1, 6))
+@settings(max_examples=300, deadline=None)
+def test_a_file_named_as_a_folder_is_reported_however_the_listing_splits(
+        names: list[str], budget: int) -> None:
+    """"a" and "a/b", on two pages: the folder was made, then "a" written over it or not, as
+    the two tasks fell. A cut at each folder, "a/" among them, put them on two pages always."""
+    cfg = replace(CFG, dst_dirs=True)
+    whole, split = _Collector(), _Collector()
+    whole.decide([meta(n) for n in names], [], cfg)
+    found, _ = rounds(Listed(names), budget, 4 * budget, cfg)
+    for page in found:
+        split.decide(page.files, [], cfg, tuple(page.dirs))
+    assert sorted(split.info.special) == sorted(whole.info.special)
+
+
+def test_keys_numbered_within_folders_are_listed_side_by_side(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keys such as tiny/0012/0012345.bin: the first page's density said nothing past its own
+    folder, so one task listed what was left page by page while the others found nothing. A
+    copy of 47,342 files with nothing to do spent ten seconds so."""
+    names = [f"{g}/{i // 20:04d}/{i:07d}.bin" for g in ("giant", "large", "small", "tiny")
+             for i in range(600)]
+    found, by_folders = rounds(Listed(names), 10, 160)
+    assert listed(found) == sorted(names) and by_folders <= 4
+    monkeypatch.setattr(Listed, "folders_after", lambda *_: [])  # as before: no folders
+    found, by_density = rounds(Listed(names), 10, 160)
+    assert listed(found) == sorted(names) and by_density >= 10
+
+
+def test_a_folder_of_exactly_one_budget_is_listed_by_one_task() -> None:
+    """Folders of 1,000 files, as the first budget is: each filled its budget, could not tell it
+    had ended, and split the rest into tasks that found nothing, 430 tasks where 62 had done."""
+    names = [f"g{g}/{f:02d}/{i:03d}" for g in range(3) for f in range(4) for i in range(10)]
+    found, _ = rounds(Listed(names), 10, 160)
+    assert listed(found) == names
+    assert len(found) == 1 + 3 + 12  # the root, each group and each folder: one page each
+
+
+def test_ten_thousand_folders_make_a_few_dozen_ranges() -> None:
+    """One task a folder would make ten thousand tasks of a key each, where a range across
+    many folders lists a thousand keys a request."""
+    names = [f"d{i:05d}/x" for i in range(10_000)]
+    store = Listed(names)
+    [work] = starts(cast(Any, store), CFG)
+    left: list[Work] = []
+    list(pages(cast(Any, store), work, CFG, left))
+    assert 32 <= len(left) <= 64
+    found, _ = rounds(store, 1000, 20_000)
+    assert listed(found) == names
+
 
 @pytest.mark.parametrize("ranged", [True, False])
 def test_the_first_listing_is_one_page_and_what_it_hands_back_lists_more(

@@ -67,10 +67,10 @@ class Store:
     write_latency: float = 0.040
     copy_latency: float = 0.100
     meta_latency: float = 0.030
-    # S3's DeleteObjects with each key's ETag, as rayferry deletes, on 19 December: 1.55 s for
-    # 250 keys and for 1,000.
-    delete_latency: float = 1.5
-    delete_key: float = 2e-5  # seconds more a delete takes for each key
+    # A batch's keys deleted a request each, 64 at once, as rayferry deletes on AWS: on 20
+    # December one process deleted 950 keys a second so, each answered in 0.06 s.
+    delete_latency: float = 0.06
+    delete_key: float = 1 / 950  # seconds more a delete takes for each key
     stream: float = 90e6  # bytes/s one connection carries
     copy_stream: float = 50e6
     bandwidth: float = math.inf  # bytes/s in all, each way
@@ -330,7 +330,10 @@ class World:
                 "d": store.delete_latency + req.size * store.delete_key}[req.side]
         rho = min(load / limit, 2.0) if math.isfinite(limit) else 0.0
         # A store slows a little as it nears its limit, and no two requests take the same time.
-        return base * (1 + 0.5 * rho**4) * self.rng.lognormvariate(0.0, 0.4)
+        # A batch's keys, each a request of its own, vary as their mean does: on 20 December
+        # units of single deletes took 3-7% longer than predicted, where one draw for the whole
+        # batch made it 9%.
+        return base * (1 + 0.5 * rho**4) * self.rng.lognormvariate(0.0, 0.4 / math.sqrt(req.keys))
 
     def _issue(self, th: Thread, r: Running, now: float) -> None:
         """Send the thread's next request; a throttled one starts the op again later."""
@@ -580,7 +583,7 @@ def run(sc: Scenario, state_dir: str, dt: float = 0.02, piped: bool = True) -> R
     src, dst = backend(sc.src, sc.stores[sc.src]), backend(sc.dst, sc.stores[sc.dst])
     local = sc.stores[sc.dst].local
     route = Route(sc.src, sc.dst, src.network, dst.network, sc.copy, False, False, dst.caps,
-                  piped and not sc.copy)
+                  piped and not sc.copy, job="delete" if sc.purge else "copy")
     world = World(sc.machines, sc.stores, sc.src, sc.dst, dt=dt, limit=sc.limit,
                   piped=route.piped)
     cfg = ScanConfig(overwrite="if-different", run_start=0.0, dst_dirs=local, purge=sc.purge)
@@ -603,12 +606,7 @@ def run(sc: Scenario, state_dir: str, dt: float = 0.02, piped: bool = True) -> R
                                disk_w_bps=m.probed_disk_w if local else None)
                 found[node] = (info(node, m), probe, pf)
             disp.add_nodes(found)
-            if sc.purge:  # as sync._delete queues them, a batch a request
-                for at in range(0, len(sc.files), 1000):
-                    disp.plan.queues.meta.append(
-                        Op(OpKind.DELETE, spent=tuple(sc.files[at:at + 1000])))
-            else:
-                disp.plan.add(sc.files)
+            disp.plan.add(sc.files)  # a delete's, into batches as the dispatcher fills units
             disp.run([])
             summary = disp.summary()
     finally:

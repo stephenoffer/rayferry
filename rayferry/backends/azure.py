@@ -123,7 +123,7 @@ OPTIONS = frozenset({
 
 class Azure:
     def __init__(self, spec: Spec) -> None:
-        check_options(spec, OPTIONS)
+        check_options(spec, OPTIONS, headers=True)
         scheme, netloc, path = split_uri(spec.uri)
         self.spec = spec
         if redact(spec.uri) != spec.uri:  # it would be in every name, in logs and in the state

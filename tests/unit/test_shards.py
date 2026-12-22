@@ -95,12 +95,36 @@ def test_compact_joins_each_folder_and_kind_apart() -> None:
     found = files(("d/a.parquet", 600_000), ("d/b.parquet", 600_000), ("d/c.parquet", 10),
                   ("d/x.jsonl.gz", 5), ("d/y.jsonl.gz", 5), ("d/z.jsonl", 5), ("e/a.csv", 1),
                   ("top.log", 3))
-    got = {g.rel: [m.rel for m in g.members] for g in compact_groups(found, MiB, "part")}
+    groups = compact_groups(found, MiB, "part")
+    assert all(re.fullmatch(r".*part-\d{5}-[0-9a-f]{8}\..*", g.rel) for g in groups)
+    got = {re.sub(r"-[0-9a-f]{8}\.", ".", g.rel): [m.rel for m in g.members] for g in groups}
+    assert [g.rel for g in groups if g.last] == [  # the last of each folder and kind
+        g.rel for g in groups if not re.search(r"d/part-00000-\w+\.parquet", g.rel)]
     assert got == {"d/part-00000.parquet": ["d/a.parquet", "d/b.parquet"],
                    "d/part-00001.parquet": ["d/c.parquet"],
                    "d/part-00000.jsonl.gz": ["d/x.jsonl.gz", "d/y.jsonl.gz"],
                    "d/part-00000.jsonl": ["d/z.jsonl"], "e/part-00000.csv": ["e/a.csv"],
                    "part-00000.log": ["top.log"]}
+
+
+def test_an_output_is_named_for_its_number_and_its_files() -> None:
+    """Without --replace: the same files, the same name, whatever else changes; other files,
+    another name, which then replaces the output of its number (stale)."""
+    found = files(("d/a.jsonl", 5), ("d/b.jsonl", 5))
+    [g] = compact_groups(found, MiB, "part")
+    assert compact_groups(found, MiB, "part")[0].rel == g.rel
+    for changed in (replace(found[1], size=6), replace(found[1], mtime=1.0),
+                    replace(found[1], version="w"), replace(found[1], rel="d/b2.jsonl")):
+        [other] = compact_groups([found[0], changed], MiB, "part")
+        assert other.rel != g.rel and other.rel[:13] == g.rel[:13] == "d/part-00000-"
+    there = [FileMeta(rel, 1) for rel in (
+        "d/part-00000-00000000.jsonl", "d/part-00001-11111111.jsonl", "d/part-00000-22222222.csv",
+        "d/part-0123456789abcdef.jsonl", "d/x-00000-33333333.jsonl", "e/part-00000-44444444.jsonl",
+        g.rel)]
+    rel = [f.rel for f in there]
+    assert [f.rel for f in shards.stale(there, g.rel, False)] == rel[:1]
+    assert [f.rel for f in shards.stale(there, g.rel, True)] == rel[:2]  # the last: past it too
+    assert shards.stale(there, "d/part-0123456789abcdef.jsonl", True) == []  # --replace's
 
 
 def test_outputs_whose_files_are_deleted_are_named_for_those_files() -> None:
@@ -213,6 +237,17 @@ class Store(SimpleNamespace):
         with self.lock:
             self.data[rel] = data
 
+    def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
+        keys = sorted(k for k in self.data if k > lo and (hi is None or k <= hi))
+        return [FileMeta(k, len(self.data[k]), version="v") for k in keys[:limit]], len(
+            keys) > limit
+
+    def delete(self, old: dict[str, str | None]) -> dict[str, str]:
+        with self.lock:
+            for rel in old:
+                del self.data[rel]
+        return {}
+
 
 def run(job: MapJob, ops: list[Op], src: Store, dst: Store) -> list[OpResult]:
     unit = SimpleNamespace(verify=False, no_clobber=False, threads=2, map=job)
@@ -242,6 +277,33 @@ def test_a_shard_is_written_unless_one_as_new_and_as_big_is_there() -> None:
     assert run(replace(PACK, overwrite="always"), [op], src, dst)[0].outcome is Outcome.DONE
     dst.times[g.rel] = 1.0
     assert run(replace(PACK, overwrite="never"), [op], src, dst)[0].outcome is Outcome.SKIPPED
+
+
+def test_a_compact_output_replaces_the_one_of_its_number_once_it_is_written() -> None:
+    """Found by its name, an output holds its files, whatever its time: nothing is read. The
+    last of a folder also deletes those numbered past it; never another kind's, another
+    name's or --replace's. --overwrite never leaves an output of its number alone."""
+    found = files(("d/a.jsonl", 6), ("d/b.jsonl", 6))
+    src = Store({m.rel: body(m) for m in found})
+    [g] = compact_groups(found, MiB, "part")
+    op = Op(OpKind.MAP, FileMeta(g.rel, 12, mtime=1000.0), members=g.members,
+            attrs=(("last", "1"),))
+    others = {"d/part-00000-22222222.csv": b"c", "d/part-0123456789abcdef.jsonl": b"r",
+              "d/x-00000-33333333.jsonl": b"x"}
+    dst = Store({"d/part-00000-00000000.jsonl": b"o", "d/part-00002-11111111.jsonl": b"p",
+                 **others})
+    assert run(COMPACT, [replace(op, attrs=())], src, dst)[0].outcome is Outcome.DONE
+    assert set(dst.data) == {g.rel, "d/part-00002-11111111.jsonl", *others}  # not the last
+    assert run(COMPACT, [op], src, dst)[0].outcome is Outcome.SKIPPED and src.reads == 2
+    assert set(dst.data) == {g.rel, *others}
+    dst.data["d/part-00000-00000000.jsonl"] = b"o"
+    assert run(replace(COMPACT, overwrite="never"), [op], src, dst)[0].outcome is (
+        Outcome.SKIPPED)
+    del dst.data[g.rel]
+    assert run(replace(COMPACT, overwrite="never"), [op], src, dst)[0].outcome is (
+        Outcome.SKIPPED) and src.reads == 2 and "d/part-00000-00000000.jsonl" in dst.data
+    assert run(replace(COMPACT, overwrite="always"), [op], src, dst)[0].outcome is Outcome.DONE
+    assert set(dst.data) == {g.rel, *others} and src.reads == 4
 
 
 @pytest.mark.parametrize("dirs", [False, True])

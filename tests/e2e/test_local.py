@@ -331,8 +331,10 @@ def test_a_run_told_to_stop_still_writes_its_summary(tmp_path: Path) -> None:
     assert "finished" not in json.loads((tmp_path / "state" / "run.json").read_text())
 
 
-def test_delete_removes_only_what_the_filters_select(tmp_path: Path) -> None:
-    """After a dry run that changes nothing, and a refusal: a limit below what it found."""
+@pytest.mark.parametrize("limit", [2, None])
+def test_delete_removes_only_what_the_filters_select(tmp_path: Path, limit: int | None) -> None:
+    """After a dry run that changes nothing, and a refusal: a limit below what it found. With a
+    limit the whole listing comes first; without, files are deleted as they are listed."""
     root, outside = tmp_path / "data", tmp_path / "outside"
     for rel in ("a", "keep/b", "logs/x.log"):
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -354,8 +356,9 @@ def test_delete_removes_only_what_the_filters_select(tmp_path: Path) -> None:
     assert trial["deleted"] == 2 and left() == ["a", "keep/b", "linked", "logs/x.log"]
     refused = remove(max_delete=1)
     assert refused["status"] == "partial" and refused["deleted"] == 0 and len(left()) == 4
-    done = remove(max_delete=2)
+    done = remove(max_delete=limit)
     assert done["status"] == "complete" and done["deleted"] == 2 and done["special"] == 1
+    assert done["files"] == done["files_planned"] == 2
     assert left() == ["linked", "logs/x.log"] and (outside / "o").exists()
     removed = pq.read_table(os.path.join(done["state_dir"], "removed.parquet"))
     assert sorted(removed["rel"].to_pylist()) == ["a", "keep/b"]
@@ -566,6 +569,47 @@ def test_compact_joins_a_folder_and_replace_deletes_what_it_joined(tmp_path: Pat
                   for r in pq.read_table(p).to_pylist()) == list(range(60))
 
 
+def test_a_compact_rerun_keeps_every_row_once_as_files_come_and_go(tmp_path: Path) -> None:
+    """Without --replace. A file added in the middle moves the files after it into other
+    outputs, whatever its time, and files deleted leave fewer outputs. After each rerun every
+    row is in one output. An earlier --replace run's output, named otherwise, stays."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    (src / "d").mkdir(parents=True)
+
+    def put(name: str, mtime: float) -> None:  # about 300 KB: four of them fill an output
+        p = src / "d" / f"{name}.jsonl"
+        p.write_text("".join(f'{{"f": "{name}", "i": {i}}}\n' for i in range(12_000)))
+        os.utime(p, (mtime, mtime))
+
+    def lines(paths: Any) -> list[str]:
+        return sorted(line for p in paths for line in p.read_text().splitlines())
+
+    def check() -> dict[str, Any]:
+        s = rayferry.compact(str(src), str(dst), target_size=1 << 20)
+        assert s["failed"] == 0
+        assert lines(p for p in (dst / "d").glob("part-*.jsonl") if p != kept) == lines(
+            (src / "d").glob("*.jsonl"))
+        return s
+
+    for i in range(7):
+        put(f"f{i}", 1_000_000 + i)
+    kept = dst / "d" / "part-0123456789abcdef.jsonl"
+    assert check()["outputs"] == 2
+    kept.write_text('{"from": "an earlier compact --replace"}\n')
+    put("f1b", 2_000_000)  # newer than every output: f3 moves to the second
+    check()
+    put("f1c", 500)  # older than every output, as cp -p leaves it
+    check()
+    assert len(list((dst / "d").glob("part-*.jsonl"))) == 4  # three, and the earlier one
+    (src / "d" / "f0.jsonl").unlink()
+    (src / "d" / "f1.jsonl").unlink()  # one output fewer
+    check()
+    assert len(list((dst / "d").glob("part-*.jsonl"))) == 3
+    s = check()
+    assert (s["outputs"], s["same"]) == (0, 7)  # nothing changed, so nothing written
+    assert kept.read_text() == '{"from": "an earlier compact --replace"}\n'
+
+
 def test_map_of_a_function_keeps_what_it_returns(tmp_path: Path) -> None:
     """A function defined anywhere, shipped to the nodes; with no destination, what it
     returns is the result."""
@@ -583,6 +627,6 @@ def test_map_of_a_function_keeps_what_it_returns(tmp_path: Path) -> None:
     rows = pq.read_table(os.path.join(s["state_dir"], "results.parquet")).to_pylist()
     assert sorted((r["rel"], r["result"]) for r in rows) == [
         (f"f{i:02d}", f"{i} bytes") for i in range(50)]
-    with pytest.raises(TransferError, match="cannot load --fn"):
+    with pytest.raises(TransferError, match=r"cannot load tests\.e2e\.no_such_module:f"):
         rayferry.map(str(src), fn="tests.e2e.no_such_module:f")
 

@@ -27,7 +27,7 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
 from rayferry.backends import open_backend
 from rayferry.backends.base import UNVERSIONED, Backend, join, redact, shown, unsafe
-from rayferry.listing import RELIST
+from rayferry.listing import RELIST, WIDE
 from rayferry.meta import FileMeta, Op, OpKind, Spec
 from rayferry.roots import RootLost, confirm, local_root, sample
 from rayferry.scan import (
@@ -38,6 +38,7 @@ from rayferry.scan import (
     from_table,
     pages,
     parent,
+    purged,
     to_table,
     wanted,
 )
@@ -106,9 +107,10 @@ def mirror(disp: Any, max_delete: int | None, check: bool = False) -> None:
 
 
 def purge(disp: Any, max_delete: int | None) -> None:
-    """rayferry delete: list everything under the source that the filters select, then delete
-    it, each file only as it was listed; or count it, in a dry run. Nothing goes until the whole
-    listing is in, so that more than max_delete files means none at all."""
+    """rayferry delete with --max-delete, or a dry run: list everything under the source that
+    the filters select, then delete it, each file only as it was listed; or count it. Nothing
+    goes until the whole listing is in, so that more than max_delete files means none at all.
+    Without either, the dispatcher deletes each file as it is listed."""
     cfg = disp.cfg if disp.cfg.files is None else ray.put(disp.cfg)
     ledger, args = disp.ledger, (disp.src.spec, cfg)
     count = 0
@@ -119,7 +121,7 @@ def purge(disp: Any, max_delete: int | None) -> None:
             todo += found.work
             count += found.count
             for rel, why in found.unsure.items():
-                ledger.record(rel, "special", why)
+                ledger.leave(rel, why)
             if found.count:
                 tables.append(table)
         if max_delete is not None and count > max_delete:
@@ -141,20 +143,17 @@ def purge(disp: Any, max_delete: int | None) -> None:
 
 @ray.remote(num_returns=2)
 def _listed(src: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Table, Found]:
-    """List one piece of what is to be deleted: the files the filters select. An archived object
-    is deleted as any other; a link, what it leads to, and a folder that cannot be read are
-    not, nor the driver's marker. A local folder is listed only where it is the driver's: a
-    node's own disk at that path holds other files."""
+    """List one piece of what is to be deleted (scan.purged), never the driver's marker. A local
+    folder is listed only where it is the driver's: a node's own disk at that path holds other
+    files."""
     confirm(src)
     s = open_backend(src)
     found, files = Found(), list[FileMeta]()
     mark = src.seen.mark if src.seen else ""
     for page in pages(s, work, cfg, found.work, s.caps.seekable or local_root(src) is not None):
-        for f in page.files:
-            if f.special and f.special != "archived":
-                found.unsure[f.rel] = f"{f.special}: not deleted"
-            elif f.rel != mark and wanted(f.rel, cfg) and fits(f, cfg):
-                files.append(f)
+        doomed, left = purged([f for f in page.files if f.rel != mark], cfg)
+        files += doomed
+        found.unsure.update(left)
     confirm(src)  # an unmounted folder lists as empty: what it found then is not evidence
     found.count = len(files)
     return to_table(files), found
@@ -163,7 +162,10 @@ def _listed(src: Spec, cfg: ScanConfig, work: Work) -> tuple[pa.Table, Found]:
 def _everywhere(disp: Any, task: Any, todo: list[Any], args: tuple[Any, ...],
                 ) -> Iterator[tuple[Any, Any]]:
     """Run a task on each item of todo, which may grow meanwhile, on the nodes that passed
-    preflight, and again elsewhere if that fails. Yields its refs and its last result."""
+    preflight, and again elsewhere if that fails. Yields its refs and its last result. WIDE at
+    once on each node, as the run's own listing has while nothing waits to be copied: nothing
+    else runs meanwhile. Two a node listed 100,000 keys to delete in 16 to 18 seconds, and
+    sixteen in 5 to 6."""
     running: dict[Any, tuple[Any, Any, Any]] = {}
     tries: dict[Any, int] = {}
     turn = 0
@@ -172,7 +174,7 @@ def _everywhere(disp: Any, task: Any, todo: list[Any], args: tuple[Any, ...],
             nodes = [n for n in disp.nodes.values() if n.alive]
             if not nodes:
                 raise RootLost("no usable nodes are left")
-            while todo and len(running) + 1 <= min(2 * len(nodes), disp.max_cpus or math.inf):
+            while todo and len(running) + 1 <= min(WIDE * len(nodes), disp.max_cpus or math.inf):
                 item, node, turn = todo.pop(), nodes[turn % len(nodes)], turn + 1
                 refs = task.options(max_retries=0, scheduling_strategy=(
                     NodeAffinitySchedulingStrategy(node.id, soft=False))).remote(*args, item)
@@ -276,6 +278,8 @@ def _delete(disp: Any, tables: list[Any], mirror: bool = True,
                 ledger.record(f.rel, "failed", f"{where}{UNVERSIONED}")
             else:
                 held.append(f)
+                if not mirror and kind is OpKind.DELETE:  # rayferry delete: counted done once gone
+                    ledger.planned(f)
         if len(held) >= HELD or i == len(tables) - 1:
             batch = store.caps.delete_batch
             for n in range(0, len(held), batch):
