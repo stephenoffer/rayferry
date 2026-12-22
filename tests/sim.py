@@ -232,6 +232,7 @@ class Running:
         self.tokens, self.stamp = self.burst, begins  # full, as a worker's bucket starts
         self.result: UnitResult | None = None
         self.cancelled = False
+        self.gil = 0.0  # cores its threads' Python wanted, at the step's start
 
     def take(self, now: float) -> float:
         """Seconds to wait for a token to start an op; 0 if one was taken."""
@@ -286,6 +287,7 @@ class World:
         self.batches: list[tuple[tuple[str, str], float, float, float]] = []
         self.load: dict[tuple[str, str], float] = {}  # requests a second, over about a second
         self.throttles = 0
+        self.level: dict[str, float] = {}  # a thread's share of a node's cores, where they are full
 
     # -- what Ray and the probes see ----------------------------------------------------------
 
@@ -400,10 +402,11 @@ class World:
         gives each thread that wants more than an equal share of its cores that share, and the
         others what they want, as a kernel's scheduler does."""
         wants: dict[str, list[tuple[Thread, float]]] = {}
+        self.level = {}
         for r in live:
             busy = [(th, self._rate(th, sharing) * th.cpu) for th in r.threads
                     if th.state == BYTES and th.cpu]
-            python = sum(u for th, u in busy if th.python)
+            python = r.gil = sum(u for th, u in busy if th.python)
             out = wants.setdefault(r.unit.node, [])
             for th, u in busy:
                 th.factor = 1.0
@@ -420,8 +423,18 @@ class World:
                 if u > share:
                     for other, v in busy[i:]:
                         other.factor *= share / v
+                    self.level[node] = share
                     break
                 left -= u
+
+    def _contended(self, th: Thread, r: Running, sharing: dict[tuple[str, ...], float]) -> float:
+        """The share of its speed a thread that starts to use a core during a step gets: what
+        those that used one at its start were given. Given all of it, ops whose Python took
+        less than a step ran at full speed however many shared the cores, and a node of 32
+        CPUs used 46."""
+        gil = 1 / (1 + r.gil) if th.python else 1.0  # its share of its process's interpreter
+        want = self._rate(th, sharing) * th.cpu * gil
+        return gil * min(1.0, self.level.get(r.unit.node, math.inf) / want) if want else 1.0
 
     def peak(self, unit: Unit) -> int:
         """The most a unit's process held: what each thread holds of the op it runs, at the
@@ -557,13 +570,15 @@ class World:
             r.results.append(answer(th.index, th.op))
             th.state = NEXT
 
-    def _move(self, th: Thread, r: Running, req: Req) -> None:
+    def _move(self, th: Thread, r: Running, req: Req,
+              sharing: dict[tuple[str, ...], float]) -> None:
         """Start moving the request's bytes."""
-        th.state, th.left, th.python, th.factor = BYTES, float(req.size), False, 1.0
+        th.state, th.left, th.python = BYTES, float(req.size), False
         th.dims, th.speed = self._dims(req, r)
         # TCP shares a link unevenly; a group's reads are a connection each.
         th.weight = self.rng.uniform(0.5, 1.5) * max(1, len(req.parts))
         th.cpu = self.cpu_split(req)[1]
+        th.factor = self._contended(th, r, sharing)
 
     def _advance(self, th: Thread, r: Running, now: float, budget: float,
                  sharing: dict[tuple[str, ...], float]) -> None:
@@ -603,10 +618,11 @@ class World:
                 req = th.reqs[th.at]
                 python, _ = self.cpu_split(req)
                 if python:  # its Python first, at one core at most
-                    th.state, th.left, th.dims, th.speed, th.weight, th.cpu, th.python, \
-                        th.factor = BYTES, python, [], 1.0, 1.0, 1.0, True, 1.0
+                    th.state, th.left, th.dims, th.speed, th.weight, th.cpu, th.python = \
+                        BYTES, python, [], 1.0, 1.0, 1.0, True
+                    th.factor = self._contended(th, r, sharing)
                 elif req.size:
-                    self._move(th, r, req)
+                    self._move(th, r, req, sharing)
                 else:
                     self._complete(th, r, now)
             elif s == BYTES:
@@ -624,7 +640,7 @@ class World:
                     return
                 req = th.reqs[th.at]
                 if th.python and req.size and req.side != "f":  # then its bytes
-                    self._move(th, r, req)
+                    self._move(th, r, req, sharing)
                 else:
                     self._complete(th, r, now)
             else:
