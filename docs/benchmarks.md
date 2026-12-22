@@ -270,6 +270,11 @@ Rayferry took 4 seconds every time. s5cmd, rclone, s3sync and JuiceFS took a sec
 AWS CLI one or two. Nearly all of Rayferry's 4 seconds go to starting up: loading, joining the Ray
 cluster and checking the machine.
 
+Since 22 December each machine's check starts as soon as Ray is there, and one of them reads the
+first page of the listing. That day, copying 10,000 small files (0.3 GB) from S3 to the NVMe disk of
+one m6id.8xlarge took 10 seconds (9-10) from start to exit in three rounds, taking turns with the
+commit before, which took 11 (11-12). The listing ended 0.5 to 1 second sooner.
+
 ## A sync with nothing to copy
 
 Each tool first copied the 50 GB sample into a folder of its own, then ran the same command three
@@ -370,6 +375,9 @@ sends each object a request of its own, 64 at once a task. S3 still throttled so
 rounds taking turns, deleting as listed took 46 seconds each time with S3's estimate cut to 0.7 of
 itself on a throttle, as Rayferry does, 45 to 46 cut to 0.85, and 46 to 92 not cut at all. On 19 December rclone took 40 seconds
 (39-40), Rayferry with batches 65 (63-105), and s5cmd's `rm` with 256 workers 108 (56-118).
+On 22 December, with each request to S3 sent once and an object S3 throttled sent once more within
+a second, Rayferry took 45 seconds (44-46) in five rounds, and rclone 40 (39-41) in three rounds
+earlier that day. Sent once and left to the run when throttled, Rayferry took 48 (45-49).
 
 ### Hashing every file
 
