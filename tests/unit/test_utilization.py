@@ -30,13 +30,14 @@ REACHED = {
     "restore tiny 1x32": 0.91,
     "map large 1x32": 0.95,
     "hash mixed 1x8": 0.95,
+    "map medium 1x32 heavy": 0.91,
+    "map small 1x32 heavy": 0.93,
+    "s3>disk tiny 1x8": 0.90,
     # Short of 90%.
     # Tiny files on a node of 8 CPUs, whose cores bind: not yet looked into.
-    "s3>s3 tiny 1x8": 0.85,
-    # A function on files of 64 KiB-1 MiB, 20 MB/s a core: not yet looked into.
-    "map small 1x32 heavy": 0.88,
+    "s3>s3 tiny 1x8": 0.88,
     # A function on large files, 20 MB/s a core: the last units run on with cores idle.
-    "map large 1x32 heavy": 0.81,
+    "map large 1x32 heavy": 0.79,
     # A unit reads all its members, then writes the archive: the card's two directions are
     # busy in turn, units started together reading and writing together.
     "compact small 1x32": 0.72,

@@ -15,6 +15,7 @@ CONGESTED = 1.3
 MIN_OPS = 8.0
 WARMUP = 10  # ticks a signal must be ready before it can report congestion
 KNEE = 0.9  # of where an estimate was last cut: grown back to it quickly, then slowly
+FULL = 0.95  # of a node's CPUs, used over 5 s: they are busy
 COOLDOWN = 5  # ticks between decreases: about one unit's run, so the last cut can show
 # How far past the most it carried in 10 s an estimate with a counter may grow. Without a limit a
 # 1.56 GB/s card's estimate grew to 2.81, and with nothing on the node looking full, the card's
@@ -101,7 +102,7 @@ class Resource:
     def tick(self, admitted: float, sig: Signal, hard: float | None = None,
              remote: bool = False, measured: float | None = None, units: int = 2,
              blocked: bool = False, running: float | None = None, lag: int = 0,
-             smooth: bool = False, owns: bool = False) -> str:
+             smooth: bool = False, owns: float = 0.0) -> str:
         """One control step from this second's admitted demand and its congestion signal.
 
         `admitted` is what the dispatcher let run against this estimate; `measured`, where a
@@ -166,11 +167,16 @@ class Resource:
             if running is not None:
                 expected = min(expected, running)
             delivering = max(measured, sum(recent) / len(recent)) >= BINDING * min(old, expected)
-        # owns: a slowdown is this estimate's only where its counter shows it busy. A node's
-        # CPUs are as many as they were: under, units use less than they said, and a pack's
-        # ops slowed by a full card had its CPUs' estimate cut from 28.8 to the 12 they used.
-        cut = sig.congested and not self.cooldown and units > 1 and (
-            not owns or measured >= BINDING * old)
+        # owns: the most its counter can show, a node's CPUs. A slowdown is this estimate's
+        # only where its counter shows it busy: a pack's ops slowed by a full card had its
+        # CPUs' estimate cut from 28.8 to the 12 they used. Under that, units use less than
+        # they said, waiting on reads and writes, and it may grow past the CPUs there are, for
+        # their shares of it to be smaller: units of a function on 1-16 MB files held all 32
+        # CPUs of a node and used 23 to 29.
+        busy = not owns or sum(recent) / len(recent) >= FULL * min(old, owns)
+        cut = sig.congested and not self.cooldown and units > 1 and busy
+        if owns:
+            delivering = not busy
         why = ""
         if hard is not None:
             base = measured if unknown else old

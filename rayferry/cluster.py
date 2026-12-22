@@ -243,7 +243,7 @@ def new_node(info: NodeInfo, probe: Any, pf: Preflight) -> Node:
         "rx": Resource(nic, floor=1e6), "tx": Resource(nic, floor=1e6),
         "disk_r": Resource(500e6, floor=1e6),
         "disk_w": Resource(pf.disk_w_bps or 500e6, floor=1e6),
-        "cpu": Resource(0.9 * cpu, floor=0.25, ceiling=cpu),
+        "cpu": Resource(0.9 * cpu, floor=0.25, ceiling=2 * cpu),  # past them: Resource.tick
         "mem": Resource(0.6 * pf.mem_limit, floor=min(GiB, 0.2 * pf.mem_limit),
                         ceiling=0.9 * pf.mem_limit),
         "proc": Resource(500e6, floor=50e6),

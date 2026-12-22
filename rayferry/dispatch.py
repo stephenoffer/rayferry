@@ -694,13 +694,22 @@ class Dispatcher:
             if "adapt" in ABLATE:
                 continue
             retrans, measured = 0.85 if node.losing else None, node.measured(dt)
+            full = False  # its card or disks
             for dim in (*cluster.RATES, "cpu"):
                 admitted, r = node.demand.get(dim, 0.0), node.res[dim]
+                old = r.cap
                 step(f"node {node.id[:8]} {dim}", r, admitted, node.sig,
                       hard=retrans if dim == "tx" else None,  # what a node resends, it sent
                       blocked=dim in node.blocked, measured=measured.get(dim, 0.0),
-                      units=node.users.get(dim, 0), lag=1, owns=dim == "cpu",
+                      units=node.users.get(dim, 0), lag=1,
+                      owns=float(node.cpu) if dim == "cpu" else 0.0,
                       running=started.get(node.id, {}).get(dim, 0.0))
+                # Past its CPUs only while nothing else of the node's limits the work: with
+                # its card full, more units on 8 CPUs were of tiny files, in slots that units
+                # of large ones would have filled, and the card fell to two thirds.
+                if dim == "cpu" and full and r.cap > max(old, node.cpu):
+                    r.cap = max(old, float(node.cpu))
+                full |= r.binding
                 binding |= r.binding
             mem = node.res["mem"]
             if not node.oom and ("mem" in node.blocked or node.mem_held >= 0.85 * mem.cap):
