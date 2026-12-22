@@ -2,7 +2,7 @@
 
 import hashlib
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from azure.core.exceptions import HttpResponseError
@@ -173,3 +173,13 @@ def test_azure_blocks_that_have_expired_are_sent_again() -> None:
     exc = HttpResponseError("The specified block list is invalid.")
     exc.status_code, exc.error_code = 400, "InvalidBlockList"  # type: ignore[attr-defined]
     assert object.__new__(Azure).classify(exc).kind is Kind.NOT_FOUND
+
+
+def test_gcs_names_only_the_folders_past_a_key() -> None:
+    """GCS's start_offset includes the folder that holds the key, a/0/ for a/0/x, where S3's
+    StartAfter leaves it out. fake-gcs-server leaves it out too, so only real GCS showed it."""
+    store = GCS(Spec("gs://b/p", (("anonymous", "true"), ("endpoint", "http://gcs"))))
+    page = SimpleNamespace(prefixes={"p/a/0/", "p/a/1/", "p/a/2/"})
+    store.client = cast(Any, SimpleNamespace(list_blobs=lambda *a, **k: SimpleNamespace(
+        pages=iter([page]))))
+    assert store.folders_after("a", "a/0/x") == ["a/1/", "a/2/"]

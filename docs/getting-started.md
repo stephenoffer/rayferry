@@ -1,5 +1,8 @@
 # Getting started
 
+Two commands take you from nothing to a copy you can stop and resume: one to install, one to copy.
+The same command runs on your laptop, or on every node of a Ray cluster.
+
 ## Install
 
 You need Python 3.11 or newer. Ray 2.40 or newer is installed with the package; it's tested with

@@ -21,11 +21,26 @@ first files are copied.
 
 S3 and Google Cloud Storage are split by key range, so a flat folder with a million files lists in
 parallel. With `--include 'logs/2025-*'` only the keys that begin with `logs/2025-` are listed. A
-tree of folders splits less well: on S3, 100,000 keys in 100 folders took 10 to 12 seconds to list,
-about as long as one page after another. When only the source is split this way, its files are
-looked up at the destination by name, so a huge folder there isn't listed to find a few of them.
-Other stores are walked directory by directory, and skip the folders an `--include` pattern can't
-reach.
+range that begins at a folder is first cut at that folder's subfolders, with one request and at most
+64 cuts, before any of its keys are listed. A range that still has keys left after a task is cut
+where the keys of its first page suggest, and also at the folders past its last key, which takes one
+request for each folder above that key. When only the source is split this way, its files are looked
+up at the destination by name, so a huge folder there isn't listed to find a few of them. Other
+stores are walked directory by directory, and skip the folders an `--include` pattern can't reach.
+
+Up to two listings run at once for each node, or four on a cluster of one or two nodes. While no
+file waits to be copied, so that the run waits on listing alone, up to 16 run for each node.
+
+Before the cuts at folders and the wider listing, a tree of folders listed slowly. On S3, 100,000
+keys in 100 folders took 10 to 12 seconds in the races of the other jobs. On one machine, `rayferry
+scan` of those keys took 10.9 seconds; with eight listings a node it took 9.1, and with ranges cut
+only at the folders past each page, 10.6. A copy of those files was no faster with eight listings a
+node: 30.9 seconds against 30.4, the median of three each. Copying starts as soon as the first files
+are listed, and 100,000 copies in 28 seconds is about 3,500 a second, S3's limit for writes to one
+prefix. So while files wait to be copied, listings stay at two a node. A copy of the benchmarks'
+50 GB sample, 47,342 files already all at the destination, took 14.1 to 14.8 seconds from S3 to S3
+at commit `5a9645d` and 7.7 to 7.8 at `7f7f924`, which added both. To a local disk it took 11.5 to
+12.0 seconds, then 8.1 to 8.3.
 
 A directory with more than 100,000 entries on a filesystem is split by name between several tasks. In
 Azure and S3 Express such a folder is listed in parts, one after another. One task still lists the
@@ -106,8 +121,10 @@ estimate of their own, and `sync` deletes through the same batches as copies. Un
 they shared one cost, and a delete of 1,000 names was counted as a single read.
 
 A task of deletes takes the names a quarter of its store's estimate deletes in about a second, and
-splits a batch when that is fewer than it holds. S3 took about 1.5 seconds to answer a delete of
-anything from 250 to 1,000 names, each deleted only as the version listed. Sized by threads alone,
+splits a batch when that is fewer than it holds. On AWS each name is a delete of its own, 64 at
+once, and only of the version listed: S3 throttled batches of 1,000 names from about 2,000 a
+second, with the versions or without, where one process sent it 950 single deletes a second without
+a throttle. Other stores with S3's API, and undeletes, get batches. Sized by threads alone,
 one task took every name waiting and ran for ten seconds while the others found none to take.
 Names the store throttles go back to the dispatcher, to be sent at the rate it allows once it has
 heard. Retried inside the task, they held it for up to 18 seconds while the estimate fell. A move
@@ -146,7 +163,7 @@ from what they report. What changes is the work a file gets, and so what it cost
 
 | Command | What each file gets | What it is costed as |
 |---|---|---|
-| `delete` | A key in a batch delete: a thousand a request on S3 | One request a key, in the store's class of writes. S3 takes about 3,500 a second |
+| `delete` | A delete of its own on AWS, 64 at once; elsewhere a key in a batch, where the store takes them | One request a key, in the store's class of writes. S3 takes about 3,500 a second |
 | `check --checksum`, `hash` | A read, digested as the bytes arrive: of both sides, to check | The reads, and the CPU each digest takes per byte, learned while running |
 | `rewrite` | A copy onto itself that the store makes, only of the version listed | A copy inside the store |
 | `restore`, `undelete` | A request to make it readable, or to bring it back | One request each |
