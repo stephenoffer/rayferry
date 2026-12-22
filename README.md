@@ -14,14 +14,14 @@
 
 **Bulk data jobs in minutes, not overnight.**
 
-Moving a data lake to another cloud. Turning raw JSON into Parquet. Joining the small files that
-slow down every query. Proving a backup is complete before you delete the original. Each of these
-touches every file you have. Copy tools do it from one machine, which can take hours while the rest
-of your cluster sits idle, and the alternative is a batch job you write, size and tune yourself.
+Moving a data lake to another cloud, turning raw JSON into Parquet, joining small files, proving a
+backup is complete: each of these touches every file you have. Copy tools do it from one machine,
+which can take hours while the rest of your cluster sits idle.
 
-Rayferry runs them on every machine in your Ray cluster at once. If you use Ray, you already have
-everything it needs: install it with pip and point it at a bucket. It works out how much each
+Rayferry runs these jobs on every machine in your Ray cluster at once. It works out how much each
 machine and each store can take, so there is nothing to tune.
+
+## Quick start
 
 ```bash
 pip install "rayferry[all] @ git+https://github.com/stephenoffer/rayferry"
@@ -29,70 +29,70 @@ pip install "rayferry[all] @ git+https://github.com/stephenoffer/rayferry"
 rayferry copy s3://old-lake gs://new-lake
 ```
 
-No cluster? It runs on the machine you're on. Stopped halfway? Run the same command again and it
-picks up where it left off.
+From Python:
 
-## What it does for you
+```python
+import rayferry
 
-### Move a data lake in minutes, not a weekend
+summary = rayferry.transfer("s3://my-data/train", "/mnt/nvme/train", max_cpus=64)
+print(summary["files"], "files in", summary["seconds"], "seconds")
+```
 
-A migration to a new account, region or cloud, or a fresh backup, means copying every object you
-have. With its defaults, the AWS CLI had copied 35 of 640 files, 11 TB in all, when we stopped it
-after 30 minutes.
+No cluster? It runs on the machine you're on. It works between S3, Google Cloud Storage, Azure
+Blob Storage, local disks, shared filesystems and anything fsspec can open.
+
+## What it does
+
+### Move a data lake
+
+A migration to a new account, region or cloud means copying every object you have.
 
 ```bash
 rayferry copy s3://old-lake s3://new-lake
 ```
 
-Rayferry copied the same 11 TB in 77 seconds on one machine, and in 51 seconds on eight. From S3 to
-Google Cloud Storage it was 5.4 times as fast as rclone. Copying 1.1 TB took $0.06 of machine time,
-where AWS DataSync charges about $14.
+Rayferry copied 11 TB between S3 buckets in 77 seconds on one machine, and in 51 on eight. The AWS
+CLI, with its defaults, had copied 35 of the 640 files when we stopped it after 30 minutes.
+Copying 1.1 TB took $0.06 of machine time, where AWS DataSync charges about $14.
 
-### Turn raw files into tables and training sets
+### Turn raw files into tables
 
-Events land as JSON Lines and CSV, and images as JPEG. Before anyone can query or train on them,
-they have to be converted, which usually means writing a job for it and sizing a cluster to run it.
+Raw JSON Lines, CSV and JPEG files have to be converted before anyone can query or train on them.
 
 ```bash
 rayferry convert s3://raw/events s3://lake/events --to parquet
 ```
 
 On eight machines, Rayferry turned 172 GB of JSON Lines into Parquet in 48 seconds, and re-encoded
-100,000 JPEGs as WebP in 37 seconds. A large JSON Lines or CSV file is cut into parts converted
-side by side, so one 17 GB file keeps many machines busy. `rayferry pack` writes WebDataset shards for training, and
-`rayferry map` runs your own Python function on every file.
+100,000 JPEGs as WebP in 37 seconds. Large JSON Lines and CSV files are split, so one 17 GB file
+keeps many machines busy.
 
 ### Fix the small-files problem
 
-Streaming jobs and partitioned writes leave folders of thousands of tiny Parquet and log files.
-Every query has to list and open each one, and every request costs.
+Streaming jobs leave folders of thousands of tiny files, and every query has to open each one.
 
 ```bash
 rayferry compact s3://lake/events s3://lake/events-compacted --max-size 64M
 ```
 
 On one machine, Rayferry joined 20,000 Parquet files holding 160 million rows into 10 files in 19
-seconds, and kept each partition's folder apart. With `--replace`,
-the small files are deleted once their rows are safely in the new ones.
+seconds, keeping each partition's folder apart. With `--replace`, it deletes the small files once
+their rows are safely in the new ones.
 
 ### Cut the storage bill
 
-Data nobody reads still sits in the most expensive storage class. Moving millions of objects to a
-cheaper one means setting up an S3 Batch Operations job, or a script that runs for hours.
+Data nobody reads still sits in the most expensive storage class.
 
 ```bash
 rayferry rewrite s3://lake/2024 --set storage_class=STANDARD_IA
 ```
 
 Rayferry moved 100,000 objects to Infrequent Access in 40 seconds. rclone had done a quarter of
-them when we stopped it at 30 minutes. `rayferry delete` with `--min-age 365d` clears out old
-data, and with `--max-delete` it deletes nothing if more would go than you said. `rayferry restore`
-brings archived objects back.
+them when we stopped it at 30 minutes.
 
 ### Prove a copy is complete before you delete the original
 
-A migration sign-off, a backup test and an audit all ask the same question: did every file arrive
-intact? Answering it means reading everything, at both ends.
+A migration sign-off, a backup test and an audit all ask whether every file arrived intact.
 
 ```bash
 rayferry check s3://lake gs://lake-backup --checksum
@@ -100,36 +100,24 @@ rayferry check s3://lake gs://lake-backup --checksum
 
 Rayferry reads both sides, compares a CRC32C of every byte, and lists what is missing, different or
 extra, with an exit code your pipeline can act on. On 100,000 files it was 1.4 times as fast as
-`rclone check`. `rayferry hash` writes a SHA-256 of every file to a Parquet manifest, 1.9 times as
-fast as rclone.
+`rclone check`.
 
-### And more
+### Everything else
 
-- `rayferry stage` puts a model or dataset on every node's own disk, and a rerun copies only what
-  a node lacks.
-- `rayferry map --lambda` runs an AWS Lambda function written for S3 Batch Operations on every
-  object, with no Batch Operations job to set up. Give it the handler instead of the ARN and it
-  runs on your cluster's own machines, with no Lambda bill.
-- `rayferry sync` mirrors a folder, and `--dry-run` shows what it would delete first.
-- `rayferry unpack` turns tar and zip archives back into files, and `undelete` brings back deleted
-  objects where the store keeps them.
+| Command | What it does |
+|---|---|
+| `move`, `sync` | Move files, or mirror a folder. `--dry-run` shows what would be deleted first. |
+| `delete` | Clear out old data with `--min-age 365d`. With `--max-delete`, it deletes nothing if more would go than you said. |
+| `hash` | Write a SHA-256 of every file to a Parquet manifest, 1.9 times as fast as rclone. |
+| `restore`, `undelete` | Bring back archived objects, or deleted ones where the store keeps them. |
+| `map` | Run your own Python function on every file. `--lambda` runs a Lambda function written for S3 Batch Operations with no Batch Operations job; given the handler instead of the ARN, it runs on your cluster with no Lambda bill. |
+| `pack`, `unpack` | Write WebDataset shards for training, or turn tar and zip archives back into files. |
+| `stage` | Put a model or dataset on every node's own disk. A rerun copies only what a node lacks. |
 
 [The command line](docs/cli.md) has every command and option. [The examples](examples/) show most
 of them, and nearly all run on a laptop with no cloud account.
 
-## Why it's this fast
-
-- **Every machine works.** Most tools for these jobs run on one machine. Rayferry spreads one job
-  across your whole Ray cluster: eight machines moved 11 TB at 1.7 Tbit/s.
-- **The bytes stay in the store.** When both ends are in S3, or both in Google Cloud Storage, the
-  store makes each copy itself, so your network carries requests instead of data.
-- **It sizes the work from your files.** From each file's size and type, Rayferry predicts what it
-  will ask of every network card, disk, CPU and store, then packs the work to fit. There's no
-  `--transfers` or `--concurrency` to guess.
-- **It learns as it runs.** It measures what each machine and store really delivers, corrects its
-  predictions with every task that finishes, and backs off as soon as a store says to slow down.
-
-## The numbers
+## Benchmarks
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/bench-faster-dark.svg">
@@ -139,22 +127,21 @@ of them, and nearly all run on a laptop with no cloud account.
 Each bar is one copy on one machine, against the fastest other tool we tried in it: s3p, s5cmd,
 rclone, s3sync, JuiceFS or the AWS CLI. We counted the files after every copy, so no tool could win
 by leaving some behind. [All the results](docs/benchmarks.md), with every tool's settings and the
-other jobs' races, include the races Rayferry lost.
-
-## Rayferry and Ray Data
-
-Rayferry is built on Ray, and it works alongside Ray Data rather than in place of it. Rayferry
-works on whole files: it moves them, converts them one at a time, joins small ones and checks them.
-Ray Data works on the rows inside them: transforms, joins, batch inference on GPUs, and streaming
-data into training. A common pipeline uses both. Rayferry lands the raw files where the cluster is
-and turns them into Parquet, and Ray Data reads that Parquet into training or inference.
+other commands' races, include the races Rayferry lost.
 
 ## How it works
 
 <img src="assets/architecture.gif" width="800" alt="Animation of a copy from Amazon S3 to Google Cloud Storage. Ray tasks compare both listings, the driver batches small files and splits large ones into parts, and three Ray nodes copy them in parallel while reporting back to the driver.">
 
-This is a copy from S3 to Google Cloud Storage. Ray tasks list both sides, the driver batches small
-files and splits large ones into parts, and every node copies at once. [More on how it
+Ray tasks list both sides, the driver batches small files and splits large ones into parts, and
+every node copies at once: eight machines moved 11 TB at 1.7 Tbit/s. When both ends are in S3, or
+both in Google Cloud Storage, the store makes each copy itself and your network carries only
+requests.
+
+There is no `--transfers` or `--concurrency` to guess. From each file's size and type, Rayferry
+predicts what the work will ask of every network card, disk, CPU and store, and packs it to fit. As
+it runs, it measures what each one really delivers, corrects its predictions with every task that
+finishes, and backs off as soon as a store says to slow down. [More on how it
 works](docs/how-it-works.md).
 
 ## Safe to run on data you care about
@@ -168,31 +155,22 @@ works](docs/how-it-works.md).
   `--max-delete` stops `sync` and `delete` from deleting more than you expect, and `--dry-run`
   lists what would go.
 - `--max-cpus` leaves the rest of the cluster for your other jobs.
-- It works between S3, Google Cloud Storage, Azure Blob Storage, local disks, shared filesystems and
-  anything fsspec can open.
 
-## From Python
+## Rayferry and Ray Data
 
-```python
-import rayferry
+Rayferry is built on Ray and works alongside Ray Data. Rayferry works on whole files: moving,
+converting, joining and checking them. Ray Data works on the rows inside them: transforms, joins,
+batch inference on GPUs, and streaming into training. A common pipeline lands and converts the raw
+files with Rayferry, then reads the Parquet with Ray Data.
 
-summary = rayferry.transfer("s3://my-data/train", "/mnt/nvme/train", max_cpus=64)
-print(summary["files"], "files in", summary["seconds"], "seconds")
-
-rayferry.convert("s3://raw/events", "s3://lake/events", to="parquet")
-```
-
-## Learn more
+## Documentation
 
 - [Getting started](docs/getting-started.md): install, first copy, credentials
-- [Command line](docs/cli.md) and [Python API](docs/python-api.md)
-- [Stores and their options](docs/stores.md)
-- [Running on a cluster](docs/clusters.md)
-- [Security and private networks](docs/security.md)
-- [When things fail](docs/reliability.md), edge cases and limits
-- [How it works](docs/how-it-works.md)
-- [Benchmarks](docs/benchmarks.md), with every tool's settings and how to run them yourself
-- [Examples](examples/) you can run without a cloud account
+- [Command line](docs/cli.md), [Python API](docs/python-api.md) and [examples](examples/)
+- [Stores and their options](docs/stores.md), [running on a cluster](docs/clusters.md) and
+  [security and private networks](docs/security.md)
+- [When things fail](docs/reliability.md), [how it works](docs/how-it-works.md) and
+  [benchmarks](docs/benchmarks.md), with how to run them yourself
 - [Development](docs/development.md)
 
 Rayferry is at version 0.1 and runs on Linux and macOS. Azure support has only been tested against
