@@ -6,8 +6,10 @@ import base64
 import functools
 import hashlib
 import os
+import random
 import re
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -688,22 +690,28 @@ class S3:
         listed (If-Match). On 20 December S3 throttled DeleteObjects of 1,000 keys, with each
         key's ETag or without, from about 2,000 keys a second, and answered 20,000 single
         deletes from one process at 950 a second without a throttle, with If-Match or without.
-        Every key refused (AccessDenied, say) is the request refused, as DeleteObjects's would
-        be: it is raised."""
+        A key throttled is sent once more, after up to a second: S3 did nothing with it, and sent
+        back to the run it goes into a smaller unit. 100,000 deletes on 22 December: 44.7 s,
+        and 47.6 s without (median of five). Every key refused (AccessDenied, say) is the
+        request refused, as DeleteObjects's would be: it is raised."""
         kept: dict[str, str] = {}
         again: dict[str, str | None] = {}
         first: BaseException | None = None
         refused: list[BaseException] = []
 
         def one(rel: str) -> BaseException | None:
-            try:
-                with _DELETING:
-                    self.client.delete_object(Bucket=self.bucket, Key=self.key(rel),
-                                              **self.read_kw,
-                                              **({"IfMatch": v} if (v := old[rel]) else {}))
-            except Exception as exc:
-                return exc
-            return None
+            for again in (False, True):
+                try:
+                    with _DELETING:
+                        self.client.delete_object(Bucket=self.bucket, Key=self.key(rel),
+                                                  **self.read_kw,
+                                                  **({"IfMatch": v} if (v := old[rel]) else {}))
+                    return None
+                except Exception as exc:
+                    if again or self.classify(exc).kind is not Kind.THROTTLED:
+                        return exc
+                time.sleep(random.random())  # SlowDown: S3 did nothing, so once more, later
+            raise AssertionError("unreachable")
 
         with ThreadPoolExecutor(max(1, min(SINGLE_DELETES, len(old)))) as pool:
             for rel, exc in zip(old, pool.map(one, old), strict=True):

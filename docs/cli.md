@@ -538,7 +538,8 @@ since stays, and is named in `failures.parquet`. It takes these options:
 
 Deletes are sent as copies are: a few tasks at a time, at the rate the store is estimated to take,
 and slower when it says so. On AWS each object is a request of its own, 64 at once a task, since S3
-throttled batches of 1,000 far sooner; other stores with S3's API get batches. S3 allows a prefix
+throttled batches of 1,000 far sooner; other stores with S3's API get batches. An object S3
+throttles is tried once more, within a second, before the run takes it back. S3 allows a prefix
 about 3,500 changes a second, and counts each object deleted as one. Archived objects are deleted
 like any other. Links, whatever they lead to, and folders that can't be read stay, and are counted
 as `special`. Empty folders on a local disk stay too. URI must be a folder or a prefix, not a

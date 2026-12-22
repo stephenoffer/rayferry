@@ -227,8 +227,9 @@ class Deletes:
     """S3's DeleteObject, as far as a delete goes: what each key was sent with, and S3's answer
     by key. Its requests come from many threads at once."""
 
-    def __init__(self, answers: dict[str, str], wait: float = 0.0) -> None:
+    def __init__(self, answers: dict[str, str | list[str]], wait: float = 0.0) -> None:
         self.answers, self.sent, self.lock = answers, dict[str, dict[str, Any]](), threading.Lock()
+        self.calls: dict[str, int] = {}
         self.status = {"PreconditionFailed": 412, "SlowDown": 503, "AccessDenied": 403,
                        "NoSuchKey": 404}
         self.wait, self.out, self.most = wait, 0, 0  # seconds each takes; how many at once
@@ -236,18 +237,22 @@ class Deletes:
     def delete_object(self, Bucket: str, Key: str, **kw: Any) -> dict[str, Any]:
         with self.lock:
             self.sent[Key] = kw
+            self.calls[Key] = self.calls.get(Key, 0) + 1
             self.out += 1
             self.most = max(self.most, self.out)
         time.sleep(self.wait)
         with self.lock:
             self.out -= 1
-        if code := self.answers.get(Key):
+        code = self.answers.get(Key)
+        if isinstance(code, list):  # an answer for each time it is sent, then success
+            code = code.pop(0) if code else None
+        if code:
             raise ClientError({"Error": {"Code": code, "Message": "no"}, "ResponseMetadata": {
                 "HTTPStatusCode": self.status[code]}}, "DeleteObject")
         return {}
 
 
-def aws_deletes(answers: dict[str, str]) -> tuple[S3, Deletes]:
+def aws_deletes(answers: dict[str, str | list[str]]) -> tuple[S3, Deletes]:
     store, fake = s3(), Deletes(answers)
     store.client = cast(Any, fake)
     return store, fake
@@ -273,6 +278,21 @@ def test_s3_keys_throttled_alone_are_all_that_is_left_to_delete() -> None:
         store.delete({"a": '"1"', "b": '"2"', "c": '"3"'})
     assert (getattr(err.value, "left"), getattr(err.value, "kept")) == (  # noqa: B009
         {"b": '"2"'}, {"c": CHANGED})
+
+
+def test_s3_tries_a_key_it_throttled_once_more_itself(monkeypatch: pytest.MonkeyPatch) -> None:
+    """botocore sent every request twice, unseen, until each was sent once (rayferry owns
+    retries). Then each SlowDown reached the run, and deletes slowed: a key S3 refused so, S3 did
+    nothing with, so the thread tries it once more after up to a second. Throttled again, it is
+    left, and the run hears of it."""
+    monkeypatch.setattr("rayferry.backends.s3.time.sleep", lambda s: None)
+    store, fake = aws_deletes({"p/a": ["SlowDown"], "p/b": ["SlowDown", "SlowDown"],
+                               "p/c": ["AccessDenied"]})
+    with pytest.raises(ClientError) as err:
+        store.delete({"a": '"1"', "b": '"2"', "c": '"3"'})
+    assert (getattr(err.value, "left"), fake.calls) == (  # noqa: B009
+        {"b": '"2"'}, {"p/a": 2, "p/b": 2, "p/c": 1})
+    assert "AccessDenied" in getattr(err.value, "kept")["c"]  # noqa: B009
 
 
 def test_s3_deletes_no_more_keys_at_once_than_a_process_sends_fast() -> None:
