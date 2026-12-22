@@ -554,6 +554,31 @@ links to folders or to nothing, FIFOs, sockets and devices don't count. Links to
 followed, so what is behind one isn't copied. Everything left out is in `failures.parquet`. `scan`
 copies nothing, so it exits 0 once the listing is done: check `status` in its summary instead.
 
+## Named stores
+
+Name a store once in `~/.config/rayferry/config.toml`, then use the name in place of its URI and
+options. The file can also be at `$XDG_CONFIG_HOME/rayferry/config.toml`, or wherever
+`RAYFERRY_CONFIG` points.
+
+```toml
+[stores.lake]
+uri = "s3://data-lake/events"
+region = "us-west-2"
+profile = "prod"
+
+[stores.scratch]
+uri = "/mnt/scratch"
+```
+
+```bash
+rayferry copy lake:2025/01 scratch:events/2025/01
+```
+
+`NAME:PATH` is the store's URI with PATH after it, and every key but `uri` is one of the store's
+options, as with `--src-opt` or `--dst-opt`. An option given on the command line wins over the
+file's. Only names in the file are expanded, so `s3://...` and local paths mean what they always
+did. A store without a `uri`, or a file that isn't TOML, stops the command with exit code 2.
+
 ## Shell completion
 
 `rayferry completion SHELL` prints a completion script for bash, zsh or fish, built from the

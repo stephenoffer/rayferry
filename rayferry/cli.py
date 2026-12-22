@@ -19,6 +19,7 @@ from rayferry import (
     __version__,
     check,
     compact,
+    config,
     convert,
     delete,
     hashes,
@@ -325,6 +326,17 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
         logging.getLogger().addHandler(to_file)
     if args.verbose > 1:
         os.environ[WORKER_LOGS] = "1"
+    try:  # NAME:PATH, a store named in the config file: before any option is read
+        named = config.stores()
+    except ValueError as exc:
+        print(f"rayferry: {exc}", file=sys.stderr)
+        return 2
+    for side in ("src", "dst"):
+        if (where := getattr(args, side, None)) is not None:
+            uri, options = config.resolve(where, named)
+            setattr(args, side, uri)
+            if hasattr(args, f"{side}_opt"):  # those given here win
+                setattr(args, f"{side}_opt", [*options.items(), *getattr(args, f"{side}_opt")])
     files = None
     if args.files_from:
         with args.files_from as f:
