@@ -554,6 +554,21 @@ links to folders or to nothing, FIFOs, sockets and devices don't count. Links to
 followed, so what is behind one isn't copied. Everything left out is in `failures.parquet`. `scan`
 copies nothing, so it exits 0 once the listing is done: check `status` in its summary instead.
 
+## Shell completion
+
+`rayferry completion SHELL` prints a completion script for bash, zsh or fish, built from the
+command's own options, so it lists whatever this version has. Load it in your shell's startup
+file:
+
+```bash
+eval "$(rayferry completion bash)"     # ~/.bashrc
+eval "$(rayferry completion zsh)"      # ~/.zshrc
+rayferry completion fish | source      # ~/.config/fish/config.fish
+```
+
+It completes the commands, each command's options, the values of options that take a fixed set,
+such as `--overwrite`, and local paths.
+
 ## State directory
 
 Each pair of source and destination gets its own folder, so running the same command finds it
