@@ -243,6 +243,12 @@ def rewrite(
     """
     if not options:
         raise ValueError("rewrite needs something to change: a storage class, encryption or ACL")
+    from rayferry.backends.base import HEADERS
+
+    if headers := sorted(k for k in options if k in HEADERS or k.startswith("meta.")):
+        # They would turn the store's own copy off, and stream each object onto its own key.
+        raise ValueError(f"rewrite copies inside the store, which keeps each object's headers: "
+                         f"{', '.join(headers)} can't be changed so")
     if not uri.startswith(("s3://", "gs://")):
         raise ValueError(STORES_THAT_COPY)
     return _run(uri, uri, command="rewrite", overwrite="always", server_side="auto",

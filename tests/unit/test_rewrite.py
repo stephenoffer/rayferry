@@ -29,6 +29,15 @@ def test_rewrite_refuses_nothing_to_change_and_a_local_disk(tmp_path: Path) -> N
     assert (tmp_path / "f").read_text() == "x"
 
 
+@pytest.mark.parametrize("options", [{"cache_control": "max-age=60"},
+                                     {"storage_class": "STANDARD_IA", "meta.owner": "team"}])
+def test_rewrite_refuses_headers_it_cannot_set(options: dict[str, str]) -> None:
+    """They would have turned the store's own copy off, and streamed each object onto its own
+    key, a route rewrite never takes."""
+    with pytest.raises(ValueError, match="can't be changed so"):
+        rayferry.rewrite("s3://bucket/prefix", options=options)
+
+
 def test_the_rewrite_command_and_its_summary() -> None:
     args = cli._parser().parse_args(["rewrite", "s3://b/p", "--set", "storage_class=GLACIER_IR",
                                      "--set", "acl=private", "--dry-run"])

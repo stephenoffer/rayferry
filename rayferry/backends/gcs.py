@@ -76,7 +76,7 @@ OPTIONS = frozenset({
 
 class GCS:
     def __init__(self, spec: Spec) -> None:
-        check_options(spec, OPTIONS)
+        check_options(spec, OPTIONS, headers=True)
         _, self.bucket_name, self.prefix = split_uri(spec.uri)
         self.spec = spec
         emulator, project = os.environ.get("STORAGE_EMULATOR_HOST"), "rayferry"

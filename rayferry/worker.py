@@ -21,7 +21,15 @@ import ray
 
 from rayferry import maps, shards
 from rayferry.backends import open_backend
-from rayferry.backends.base import MISREAD, Backend, Pipes, SourceChanged, named_type, typed
+from rayferry.backends.base import (
+    MISREAD,
+    Backend,
+    Pipes,
+    SourceChanged,
+    named_type,
+    put_on_write,
+    typed,
+)
 from rayferry.meta import (
     AGAIN,
     BATCHED,
@@ -211,6 +219,7 @@ class Ctx:
     meter: Meter
     pace: Pace
     due: dict[int, Watch] = field(default_factory=dict)  # by op thread, its read under way
+    put: dict[str, str] = field(default_factory=dict)  # set on every write: put_on_write
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -344,8 +353,8 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     rel, out = maps.out_name(f.rel, suffix, job.swap), bytes(got)
     crc = _crc(out, x.unit.verify)
     made = replace(f, rel=rel, size=len(out), crc32c=crc, sparse=False)
-    x.meter.timed(x.dst, "w", f.type_key, len(out), x.dst.write, rel, out, named_type(rel), made,
-                  x.unit.no_clobber, crc)
+    x.meter.timed(x.dst, "w", f.type_key, len(out), x.dst.write, rel, out,
+                  {**named_type(rel), **x.put}, made, x.unit.no_clobber, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", rel),))
 
 
@@ -382,7 +391,7 @@ def _gather(i: int, op: Op, out: FileMeta, x: Ctx, job: MapJob) -> OpResult:
     _folders(x, [out.rel])
     made = replace(out, size=len(body), crc32c=crc, version=None, sparse=False)
     x.meter.timed(x.dst, "w", out.type_key, len(body), x.dst.write, out.rel, body,
-                  named_type(out.rel), made, False, crc)
+                  {**named_type(out.rel), **x.put}, made, False, crc)
     if numbered is not None:
         return _replaced(i, Outcome.DONE, out, x, found, last, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", out.rel),))
@@ -451,7 +460,7 @@ def _scatter(i: int, f: FileMeta, got: Any, x: Ctx) -> OpResult:
         crc = _crc(body, x.unit.verify)
         made = replace(f, rel=rel, size=len(body), crc32c=crc, version=None, sparse=False)
         x.meter.timed(x.dst, "w", made.type_key, len(body), x.dst.write, rel, body,
-                      named_type(rel), made, x.unit.no_clobber, crc)
+                      {**named_type(rel), **x.put}, made, x.unit.no_clobber, crc)
 
     if files:
         with ThreadPoolExecutor(min(READERS, len(files))) as pool:
@@ -603,7 +612,7 @@ def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
         known = f.crc32c if x.unit.verify and f.version else None  # for the store to check
         _, crc = _piped(x, f, 0, None, lambda body, attrs: x.meter.timed(
             x.dst, "w", tkey, f.size, cast(Pipes, x.dst).write_from, f.rel, body,
-            typed(f.rel, f.attrs, attrs, named=x.src.caps.dirs), f,
+            typed(f.rel, f.attrs, attrs, x.put, named=x.src.caps.dirs), f,
             x.unit.no_clobber, known))
         return OpResult(i, Outcome.DONE, crc32c=crc)
     # Nothing to read in an empty file, unless its attributes are still to come, as from S3.
@@ -613,7 +622,7 @@ def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     _compare(f, crc, x)
     _unchanged(f, x)
     x.meter.timed(x.dst, "w", tkey, len(data), x.dst.write, f.rel, data,
-                  typed(f.rel, f.attrs, attrs, named=x.src.caps.dirs), f,
+                  typed(f.rel, f.attrs, attrs, x.put, named=x.src.caps.dirs), f,
                   x.unit.no_clobber, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc)
 
@@ -670,7 +679,8 @@ def _start(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     if fresh.size < LIMITS[-1]:  # it shrank, and is copied whole
         return OpResult(i, Outcome.DONE, meta=fresh)
     # Kept for the end too: Azure sets them as it commits the blocks.
-    attrs = tuple(sorted(typed(f.rel, fresh.attrs or f.attrs, named=x.src.caps.dirs).items()))
+    attrs = tuple(sorted(typed(f.rel, fresh.attrs or f.attrs, x.put,
+                               named=x.src.caps.dirs).items()))
     upload = x.meter.timed(x.dst, "u", "start", 0, x.dst.mpu_start, f.rel, dict(attrs), fresh,
                            x.unit.verify)
     return OpResult(i, Outcome.DONE, etag=upload, meta=fresh, attrs=attrs)
@@ -768,7 +778,7 @@ def _stream(f: FileMeta, x: Ctx) -> int | None:
     """Sequential ranges into a destination that has no multipart upload."""
     dst, meter = x.dst, x.meter
     writer = meter.timed(dst, "u", "open", 0, dst.open_write, f.rel,
-                         typed(f.rel, f.attrs, named=x.src.caps.dirs), f)
+                         typed(f.rel, f.attrs, x.put, named=x.src.caps.dirs), f)
     crc: int | None = 0 if x.unit.verify else None
     try:
         for off in range(0, f.size, STREAM_CHUNK):
@@ -908,7 +918,7 @@ def run_unit(unit: Unit) -> UnitResult:
         still_there(src, dst)
     meter, bucket, stop = Meter(), TokenBucket(unit.ops_rate, unit.threads), threading.Event()
     pace = Pace(unit.bytes_rate)
-    ctx = Ctx(unit, src, dst, meter, pace)
+    ctx = Ctx(unit, src, dst, meter, pace, put=put_on_write(unit.dst))
 
     results = _results(unit.ops, ctx, lambda i, op: _run_op(i, op, ctx, bucket, stop))
     paced = pace.waited / unit.threads  # on average, as they waited side by side
