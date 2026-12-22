@@ -625,7 +625,10 @@ class Dispatcher:
                 f"u{f.unit.uid}:{len(f.unit.ops)}ops/"
                 f"{sum((op.file.size if op.file else 0) for op in f.unit.ops) / 1e6:.0f}MB/"
                 f"{f.unit.threads}t/q{f.unit.queue}/pred{f.unit.predicted:.1f}/"
-                f"age{now - f.sent:.1f}/{'twin' if f.twinned else ''}{'done' if f.done else ''}"
+                f"age{now - f.sent:.1f}/{'twin' if f.twinned else ''}{'done' if f.done else ''}/"
+                f"q{min(n.quiet for n in f.refs.values()):.0f}/" + "+".join(
+                    f"{sum(n.rates.get(d, 0.0) for d in cluster.RATES) / 1e6:.0f}of"
+                    f"{n.peak / 1e6:.0f}MBps" for n in f.refs.values())
                 for f in seen))
         dt, self.ticked = now - self.ticked, now
         binding = self._step_nodes(now, dt)
