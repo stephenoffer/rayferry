@@ -555,6 +555,28 @@ def test_the_first_page_is_listed_by_a_probe(monkeypatch: pytest.MonkeyPatch) ->
     assert asked == [("probe/2", "s", "d", "w", "c"), ("task", "s", "d", "w", "c")]
 
 
+def test_a_run_that_stops_while_a_probe_lists_the_first_page_ends(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ray cannot force an actor's call to stop, and said so in place of the run's own reason
+    for stopping: that source and destination were one place under two names."""
+    d = cast(Any, object.__new__(Dispatcher))
+    probe = SimpleNamespace()
+    d.flights, d.joining, d.nodes = {}, {}, {"a": SimpleNamespace(probe=probe)}
+    d.listing = SimpleNamespace(running={"first page": None, "task": None})
+    cancelled: list[Any] = []
+    killed: list[Any] = []
+
+    def cancel(ref: Any, force: bool = False) -> None:
+        if ref == "first page" and force:
+            raise ValueError("force=True is not supported for actor tasks.")
+        cancelled.append(ref)
+
+    monkeypatch.setattr(dispatch.ray, "cancel", cancel)
+    monkeypatch.setattr(dispatch.ray, "kill", killed.append)
+    d.close()
+    assert cancelled == ["task"] and killed == [probe] and not d.listing.running
+
+
 def test_a_node_that_joins_and_never_answers_is_given_up(monkeypatch: pytest.MonkeyPatch) -> None:
     """It stayed "joining" for ever; one whose check failed was checked again every 5 s."""
     nodes = Nodes(monkeypatch, {"good": OK, "dead": NodeDiedError("gone"), "hung": None})
