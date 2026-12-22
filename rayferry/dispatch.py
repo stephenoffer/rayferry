@@ -454,8 +454,9 @@ class Dispatcher:
 
         A unit sent while the cards were full is predicted to take long, and one that stalls
         then never looks late. Between two network stores the node's own counters say so: once
-        everything has been sent, a unit on nodes that have moved next to nothing for QUIET s
-        has stalled. One such ran alone for 8 s at the end of a 110 s run."""
+        everything has been sent, a unit on nodes that have moved next to nothing for QUIET s,
+        under a fiftieth of what they once moved, has stalled. Such units ran alone for 8 s at
+        the end of 110 s runs, trickling rather than stopped."""
         stores = self.route.copy and not self.cfg.dst_dirs
         alone = len(self.nodes) < 2  # a twin there has its own process, so its own connections
         if self.listing.busy or (alone and not stores) or self.route.rename:
