@@ -13,6 +13,7 @@ import os
 import re
 import time
 from collections.abc import Callable, Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -63,6 +64,13 @@ def _roots(src: str, dst: str, src_kind: str, folder: bool = False) -> Roots:
         if dst.rpartition("/")[2] == single and not folder and not dst.endswith(f"://{single}"):
             dst = dst.rpartition("/")[0] or "/"
     return Roots(src, dst, single)
+
+
+def _with_region(store: Any, opts: tuple[tuple[str, Any], ...]) -> tuple[tuple[str, Any], ...]:
+    """opts, with the S3 bucket's region where none was given: the workers' clients are made
+    from them, and the region in the driver's environment is not in theirs."""
+    region = getattr(store, "region_to_tell", lambda: None)()
+    return tuple(sorted({**dict(opts), "region": region}.items())) if region else opts
 
 
 def _overlaps(source: Any, target: Any, own: dict[str, Any], mirror: bool, itself: bool = False,
@@ -163,8 +171,9 @@ def delete(
 ) -> dict[str, Any]:
     """Delete every file under uri that the filters select, and return the run summary.
 
-    The whole listing comes first: with more than max_delete files, nothing is deleted. Each
-    file is deleted only as it was listed: one changed or written since stays, and says so.
+    Files are deleted as they are listed. With max_delete the whole listing comes first, and
+    with more than max_delete files nothing is deleted. Each file is deleted only as it was
+    listed: one changed or written since stays, and says so.
     Links are not followed, nor deleted. Empty directories of a local disk stay. Deletes are
     sent at the rate the store takes, as copies are. dry_run lists and counts, and deletes
     nothing. What went, or would go, is listed in removed.parquet in the state directory.
@@ -243,6 +252,12 @@ def rewrite(
     """
     if not options:
         raise ValueError("rewrite needs something to change: a storage class, encryption or ACL")
+    from rayferry.backends.base import HEADERS
+
+    if headers := sorted(k for k in options if k in HEADERS or k.startswith("meta.")):
+        # They would turn the store's own copy off, and stream each object onto its own key.
+        raise ValueError(f"rewrite copies inside the store, which keeps each object's headers: "
+                         f"{', '.join(headers)} can't be changed so")
     if not uri.startswith(("s3://", "gs://")):
         raise ValueError(STORES_THAT_COPY)
     return _run(uri, uri, command="rewrite", overwrite="always", server_side="auto",
@@ -376,7 +391,7 @@ def map(
     dst: str | None = None,
     *,
     fn: Callable[..., Any] | str | None = None,
-    lambda_function: str | None = None,
+    lambda_function: Callable[..., Any] | str | None = None,
     args: dict[str, str] | None = None,
     suffix: str = "",
     replace_extension: bool = False,
@@ -410,12 +425,18 @@ def map(
     Files are read whole: one over 1 GiB fails. Units are sized by what the function costs, as
     learned: its time and CPU, the bytes it returns, and the memory it holds, per byte. A rerun
     leaves files whose output is newer than they are; overwrite="always" does them all again.
+    With no dst, or a Lambda function, a run that stopped, run again, leaves the files it had
+    finished, unless they have changed; once a run has finished, the next does them all again.
 
     lambda_function: the ARN of a Lambda function, invoked once for each object of an S3 src
     with the event S3 Batch Operations sends (schema 2.0, one task, args as userArguments), so
     that a function written for it works unchanged. Its resultString goes in results.parquet; a
     TemporaryFailure is tried again later, and a PermanentFailure fails the object. Invocations
-    go at the rate the function takes, slowing down for TooManyRequestsException.
+    go at the rate the function takes, slowing down for TooManyRequestsException. Or the
+    function's handler, handler(event, context), as a function or "module:function": it is run
+    on the cluster's own nodes with that event, many at once in each process, and with each
+    node's credentials. A throttle it meets (HTTP 429 or 503) is waited out, and TryAgain has
+    the object tried again.
     """
     from rayferry.maps import endpoint
     from rayferry.meta import MapJob
@@ -423,14 +444,22 @@ def map(
     if (fn is None) == (lambda_function is None):
         raise ValueError("map needs a function: fn, or lambda_function, not both")
     if lambda_function is not None:
-        if not LAMBDA_ARN.fullmatch(lambda_function):
-            raise ValueError(f"not the ARN of a Lambda function: {lambda_function!r}")
+        kw = tuple(sorted((args or {}).items()))
+        if isinstance(lambda_function, str) and lambda_function.startswith("arn:"):
+            if not LAMBDA_ARN.fullmatch(lambda_function):
+                raise ValueError(f"not the ARN of a Lambda function: {lambda_function!r}")
+            job = MapJob(lambda_function, f"lambda://{lambda_function.split(':')[6]}", kw)
+        elif isinstance(lambda_function, str) and ":" not in lambda_function:
+            raise ValueError(f"lambda_function {lambda_function!r} must be an ARN, or "
+                             "module:function for its handler")
+        elif not (isinstance(lambda_function, str) or callable(lambda_function)):
+            raise ValueError("lambda_function must be an ARN, or a handler")
+        else:
+            job = MapJob(lambda_function, endpoint(lambda_function), kw, handler=True)
         if dst is not None or suffix or replace_extension:
             raise ValueError("a Lambda function writes where it likes: give it no destination")
         if not src.startswith("s3://"):
             raise ValueError("a Lambda function is given S3 objects: the source must be S3")
-        name = lambda_function.split(":")[6]
-        job = MapJob(lambda_function, f"lambda://{name}", tuple(sorted((args or {}).items())))
     else:
         if isinstance(fn, str) and ":" not in fn:
             raise ValueError(f"fn {fn!r} must be module:function")
@@ -523,7 +552,7 @@ def convert(
                 max_connections=max_connections)
 
 
-GROUP = 1 << 30  # pack's and compact's outputs, and the most unpack reads whole
+GROUP = 1 << 30  # pack's and compact's outputs, at most
 
 
 def pack(
@@ -598,9 +627,11 @@ def compact(
     10,000 files, in the same folder of dst, and return the run summary. Parquet files become
     Parquet, compressed as compression says (snappy if not); their columns must match. Line
     files (CSV, TSV, JSON Lines, text and logs) of one kind and compression become one of
-    them, a CSV's first line once. Outputs are named name-00000 with their files' extensions.
-    Other files are left out: max_size picks the small ones. replace deletes each file from src
-    once its output is written, as a move does; outputs are then named name-<16 hexadecimal
+    them, a CSV's first line once. Outputs are named name-00000-<8 hexadecimal digits of their
+    files> with their files' extensions: a rerun writes only those whose files changed, then
+    deletes the outputs they replace, so every row is in one output. Other files are left
+    out: max_size picks the small ones. replace deletes each file from src once its output is
+    written, as a move does; outputs are then named name-<16 hexadecimal
     digits of their files' names, sizes and times>, so a later run never writes over them.
     """
     from rayferry.formats import check
@@ -643,8 +674,11 @@ def unpack(
 ) -> dict[str, Any]:
     """Write every file of every tar archive (compressed or not) and zip archive under src to
     dst, under the archive's folder: a/b.tar's c/d.jpg to dst/a/c/d.jpg. Returns the run
-    summary. Each archive is read whole: one over 1 GiB fails. A rerun unpacks every archive
-    again.
+    summary. An archive of any size streams through, its files written as they come; one of
+    them over 1 GiB fails the archive, and what came before it is written. Run again, it leaves
+    an archive it unpacked before, unchanged since, while the last file that archive wrote is
+    still in dst: results.parquet, in the state directory, says which. Point state_dir at a new
+    folder to unpack every archive again.
     """
     from rayferry.meta import MapJob
     from rayferry.shards import ARCHIVES
@@ -823,7 +857,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     from rayferry.model import Model
     from rayferry.plan import make_route
     from rayferry.roots import local_root, may_be_one
-    from rayferry.scan import ScanConfig, scan_task, starts
+    from rayferry.scan import ScanConfig, starts
     from rayferry.state import State, default_dir, hold
     from rayferry.worker import patiently
 
@@ -843,6 +877,10 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     if mapping and overwrite == "if-size-differs":  # an output's size says nothing of its source
         raise ValueError(f"{command} redoes an output by its source's time: overwrite must be "
                          "if-different, never or always, not 'if-size-differs'")
+    if move and str((dst_options or {}).get("fsync", "true")).lower() == "false":
+        raise ValueError("fsync=false leaves what is written in the page cache, and this run "
+                         "deletes each source once it is copied: a crash could lose both. Use "
+                         "fsync=false with a copy or sync, which keep their sources")
     filters = _filters(include, exclude, min_size, max_size, min_age, max_age, files_from)
     folder = dst.endswith("/")
     src, dst = _normalize(src), _normalize(dst)
@@ -869,13 +907,23 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
                          "nothing archived out of reach")
     if command == "rewrite" and not (target.network and target.can_copy_from(source)):
         raise ValueError(STORES_THAT_COPY)
-    mode = cluster.connect()
+    # S3 says where each bucket is while Ray connects. From a driver in another region the
+    # question is redirected, which took a quarter of a second each.
+    with ThreadPoolExecutor(2) as pool:
+        told = [pool.submit(_with_region, *each) for each in (
+            (source, src_opts), (target, dst_opts))]
+        mode = cluster.connect()
+    started = _start_probes(only)
+    for node_id in started[0]:  # a worker process each, for the node's first unit
+        cluster.warm(node_id)
     if mapping and callable(map_job.fn):  # once, for every unit to fetch
         import ray
 
         map_job = replace(map_job, fn=ray.put(map_job.fn), run=os.urandom(8).hex())
     elif mapping:
         map_job = replace(map_job, run=os.urandom(8).hex())
+    given = dst_opts  # what shapes an upload: a region found here does not, so none is redone
+    src_opts, dst_opts = (found.result() for found in told)
     src_spec, dst_spec = Spec(roots.src, src_opts), Spec(roots.dst, dst_opts)
     source, target = open_backend(src_spec), open_backend(dst_spec)
     where = Spec(_normalize(state_dir) if state_dir else default_dir(src_spec, dst_spec) + (
@@ -893,9 +941,15 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         write=not (dry_run or reads))
     leaving: SystemExit | None = None
     try:
+        # A map's run is resumed only by the same job: another would take what it did for done.
+        job = {"job": repr((command, map_job.fn if isinstance(map_job.fn, str) else (
+            map_job.endpoint), map_job.args, map_job.suffix, map_job.swap, map_job.split,
+            map_job.gather, map_job.target, map_job.name, map_job.handler))} if mapping else {}
         state = State(where, redact(roots.src), redact(roots.dst),
-                      {"overwrite": overwrite, "verify": verify, "move": move}, dry_run,
-                      (source.endpoint, target.endpoint), dst_spec.options)
+                      {"overwrite": overwrite, "verify": verify, "move": move, **job}, dry_run,
+                      (source.endpoint, target.endpoint), given)
+        if mapping and not (state.resumed or (state.again and map_job.unpacks) or dry_run):
+            state.write_parquet("results.parquet", b"")  # an earlier run's: not what this did
         model = Model()
         if learned := state.read_json("profile.json", vital=False):
             model.load_json(learned)
@@ -905,10 +959,12 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         route = make_route(source, target, move, server_side)
         if reads and not mapping:
             route = replace(route, job=command, algos=algos, restore=restore_as)
+        if purge:
+            route = replace(route, job="delete")
         if mapping:
-            route = replace(route, job="lambda" if map_job.remote else (
+            route = replace(route, job="lambda" if map_job.invoked else (
                 "map" if map_job.writes else "apply"), map=map_job)
-            if map_job.remote:  # its invocations are the requests to pace
+            if map_job.invoked:  # its invocations are the requests to pace
                 route = replace(route, dst_ep=map_job.endpoint, dst_net=True)
         dst_posix = local_root(dst_spec) is not None
         key_prefix = roots.dst if dst_posix else target.prefix
@@ -929,7 +985,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         src_spec, dst_spec = markers.stamp(src_spec), markers.stamp(dst_spec)
         source, target = open_backend(src_spec), open_backend(dst_spec)
         # Between object stores nothing in the listing waits on preflight: list meanwhile.
-        early: list[Any] = [scan_task.remote(src_spec, dst_spec, w, cfg) for w in work] if (
+        early: list[Any] = [_list_first(started[1], src_spec, dst_spec, work[0], cfg)] if (
             source.caps.seekable and not dst_posix and len(work) == 1 and not (
                 purge or undoing)) else []
         samples = () if dry_run or purge or undoing or reads or not source.network else (
@@ -937,7 +993,8 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         imports = map_job.fn if mapping and isinstance(map_job.fn, str) and (
             not map_job.remote) else ""
         found = _preflight(src_spec, dst_spec, not (dry_run or purge or undoing or reads),
-                           samples, move or mirror, gone=undoing, imports=imports, only=only)
+                           samples, move or mirror, gone=undoing, imports=imports, only=only,
+                           started=started)
         if dst_posix:
             cfg = replace(cfg, case_insensitive=any(
                 pf.case_insensitive for _, _, pf in found.values()))
@@ -960,7 +1017,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
             if not disp.nodes:
                 raise TransferError("no node passed preflight: " + "; ".join(
                     problems or ["none answered"]))
-            if purge:
+            if purge and (max_delete is not None or dry_run):  # the whole listing first
                 sync.purge(disp, max_delete)
             elif undoing:
                 sync.undelete(disp)
@@ -980,7 +1037,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         if hashing:
             state.write_parquet("hashes.parquet", disp.plan.hashes.parquet())
         if mapping and not dry_run:
-            state.write_parquet("results.parquet", disp.plan.results.parquet())
+            state.write_parquet("results.parquet", disp.plan.report(bool(disp.stopping)))
         if command == "pack" and not dry_run and (index := disp.plan.index.parquet()):
             patiently(target, target.write, "index.parquet", index, {},
                       FileMeta("index.parquet", len(index)), False, None)
@@ -1067,16 +1124,37 @@ def _samples(source: Any, cfg: Any) -> tuple[Any, ...]:
     return tuple(files[i] for i in sorted(apart)) if files else ()
 
 
+def _list_first(probes: dict[str, Any], src: Any, dst: Any, work: Any, cfg: Any) -> Any:
+    """The first page of the listing, by a node's probe, whose process runs already; without
+    one, by a task. As a task's would, its result comes back as two references."""
+    from rayferry.scan import scan_task
+
+    probe = next(iter(probes.values()), None)
+    if probe is None:
+        return scan_task.remote(src, dst, work, cfg)
+    return probe.scan.options(num_returns=2).remote(src, dst, work, cfg)
+
+
+def _start_probes(only: str = "") -> tuple[dict[str, Any], dict[str, Any]]:
+    """The nodes, and a probe started on each. A probe's process takes about a second to
+    start: a run starts them once Ray is there, and they start while it gets ready."""
+    from rayferry import cluster
+
+    nodes = cluster.alive_nodes(only)
+    return nodes, {i: cluster.start_probe(i) for i in nodes}
+
+
 def _preflight(src: Any, dst: Any, write: bool, samples: tuple[Any, ...] = (),
                deletes: bool = False, gone: bool = False, imports: str = "",
-               only: str = "") -> dict[str, Any]:
-    """Check every node in parallel; nodes that do not answer in time are left out."""
+               only: str = "", started: tuple[dict[str, Any], dict[str, Any]] | None = None,
+               ) -> dict[str, Any]:
+    """Check every node in parallel; nodes that do not answer in time are left out. started:
+    the nodes and their probes, from _start_probes."""
     import ray
 
     from rayferry import cluster
 
-    nodes = cluster.alive_nodes(only)
-    probes = {i: cluster.start_probe(i) for i in nodes}
+    nodes, probes = started or _start_probes(only)
     refs = {i: p.preflight.remote(src, dst, write, samples, deletes, gone, imports)
             for i, p in probes.items()}
     ready = set(ray.wait(list(refs.values()), num_returns=len(refs),

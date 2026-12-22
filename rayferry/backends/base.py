@@ -6,11 +6,12 @@ import base64
 import contextlib
 import errno
 import hashlib
+import mimetypes
 import os
 import re
 import socket
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
 from typing import Protocol
@@ -220,10 +221,24 @@ def option(spec: Spec, name: str, default: str | None = None) -> str | None:
     return dict(spec.options).get(name, default)
 
 
-def check_options(spec: Spec, known: frozenset[str]) -> None:
+HEADERS = ("content_type", "content_encoding", "cache_control", "content_disposition",
+           "content_language")  # a store's attributes, and options that set them on every write
+
+
+def put_on_write(spec: Spec) -> dict[str, str]:
+    """What --dst-opt sets on every object written, as attributes: cache_control=..., and
+    meta.KEY=VALUE as user metadata (meta:KEY)."""
+    return {k if k in HEADERS else f"meta:{k[5:]}": v for k, v in spec.options
+            if k in HEADERS or k.startswith("meta.")}
+
+
+def check_options(spec: Spec, known: frozenset[str], headers: bool = False) -> None:
     """Refuse options the store does not have: `ssse=aws:kms` must not copy unencrypted.
-    (`symlinks` is the scan's, and set on every source.)"""
-    if unknown := sorted(dict(spec.options).keys() - known - {"symlinks"}):
+    (`symlinks` is the scan's, and set on every source.) headers: a store that keeps headers and
+    metadata also takes HEADERS and meta.KEY, to set them on every write."""
+    given = {k for k in dict(spec.options) if not (headers and (
+        k in HEADERS or (k.startswith("meta.") and len(k) > 5)))}
+    if unknown := sorted(given - known - {"symlinks"}):
         raise ValueError(f"{redact(spec.uri)} has no option {', '.join(unknown)}; it has "
                          f"{', '.join(sorted(known)) or 'none'}")
 
@@ -282,6 +297,28 @@ def join(prefix: str, rel: str) -> str:
 
 _OURS = re.compile(  # 0.1 put the file's own name in front
     r"\.(?:.+\.)?rayferry-(?:(?:old-)?[0-9a-f]{12,16}\.tmp|(?:mark|probe)-[0-9a-f]{12})", re.DOTALL)
+
+
+_TYPES = mimetypes.MimeTypes()  # Python's own table, not the machine's: the same on every node
+_TYPES.add_type("image/webp", ".webp")  # rayferry convert writes it; Python 3.12 has none
+
+
+def named_type(rel: str) -> dict[str, str]:
+    """The Content-Type a file's name implies. Object stores serve a file as its type: uploaded
+    from a disk, which keeps none, every file was binary/octet-stream. None for a compressed
+    name (a.csv.gz): its bytes are gzip's, not a table's."""
+    kind, encoding = _TYPES.guess_type(rel)
+    return {"content_type": kind} if kind and not encoding else {}
+
+
+def typed(rel: str, *attrs: Attrs | Iterable[tuple[str, str]], named: bool) -> dict[str, str]:
+    """The attributes to write a file with: the source's, over the type its name implies if
+    named. Named from a filesystem, which keeps no type; an object store's object keeps its own,
+    or none, as when the store copies it."""
+    out = named_type(rel) if named else {}
+    for layer in attrs:
+        out.update(dict(layer))
+    return out
 
 
 def ours(name: str) -> bool:

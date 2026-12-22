@@ -7,6 +7,7 @@ and the endpoints have left.
 
 from __future__ import annotations
 
+import contextlib
 import heapq
 import logging
 import math
@@ -271,7 +272,8 @@ class Dispatcher:
         cpus = self._left()
         if self.max_cpus and self.plan.waits():
             cpus = min(cpus, self._for_listing() - len(self.listing.running))
-        self.listing.step([n for n in self.nodes.values() if n.alive], cpus)
+        self.listing.step([n for n in self.nodes.values() if n.alive], cpus,
+                          wide=not self.plan.waits())
 
     def _num_cpus(self, cand: Candidate, node: cluster.Node) -> float:
         """The unit's share of the node, but no more than we may ever hold there."""
@@ -399,7 +401,9 @@ class Dispatcher:
         self.plan.look_up_again(now)
         self.plan.open_uploads(files, max(
             (n.ray_mem for n in self.nodes.values() if n.alive), default=math.inf))
-        idle = not self.listing.busy and not self._waiting()
+        # The last few of a move's sources wait for the units still copying, which may add to
+        # them; a delete's are all in once listed.
+        idle = not self.listing.busy and (self.cfg.purge or not self._waiting())
         self.plan.flush_deletes(self.src.caps.delete_batch, idle)
         if not self.listing.busy and not self.claimed:
             self.claimed = True
@@ -828,7 +832,10 @@ class Dispatcher:
         """Stop whatever still runs on the cluster, however the run ended."""
         self.cancel()
         for ref in self.listing.running:
-            ray.cancel(ref, force=True)
+            # Ray forces no actor's call to stop: the first page, on a probe that is killed
+            # below, which ends the call with it.
+            with contextlib.suppress(ValueError):
+                ray.cancel(ref, force=True)
         self.listing.running.clear()
         for probe in [*(n.probe for n in self.nodes.values()),
                       *(probe for _, probe, _ in self.joining.values())]:

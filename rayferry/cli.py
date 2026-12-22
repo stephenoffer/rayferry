@@ -19,6 +19,7 @@ from rayferry import (
     __version__,
     check,
     compact,
+    config,
     convert,
     delete,
     hashes,
@@ -31,6 +32,7 @@ from rayferry import (
     unpack,
 )
 from rayferry import map as map_files
+from rayferry.completion import SHELLS, script
 from rayferry.formats import TARGETS
 from rayferry.meta import WORKER_LOGS
 
@@ -134,14 +136,15 @@ def _parser() -> argparse.ArgumentParser:
     u.add_argument("uri")
     u.add_argument("--dry-run", action="store_true", help="list and count, bring back nothing")
     m = sub.add_parser("map", help="give every file under SRC to a Python function, or every "
-                       "S3 object to an AWS Lambda function")
+                       "S3 object to an AWS Lambda function, on Lambda or here")
     m.add_argument("src")
     m.add_argument("dst", nargs="?", help="where the bytes the function returns are written")
     how = m.add_mutually_exclusive_group(required=True)
     how.add_argument("--fn", metavar="MODULE:FUNCTION",
                      help="a function every node can import, called fn(data, meta, **args)")
-    how.add_argument("--lambda", dest="lambda_function", metavar="ARN",
-                     help="a Lambda function, invoked with the event S3 Batch Operations sends")
+    how.add_argument("--lambda", dest="lambda_function", metavar="ARN|MODULE:FUNCTION",
+                     help="a Lambda function, invoked with the event S3 Batch Operations sends; "
+                          "or its handler, which every node can import, run here with it")
     m.add_argument("--arg", type=pair, action="append", default=[], metavar="KEY=VALUE",
                    help="a keyword argument for the function; a Lambda's userArguments")
     m.add_argument("--suffix", default="", help="added to each output's name")
@@ -187,7 +190,7 @@ def _parser() -> argparse.ArgumentParser:
         c.add_argument("--overwrite", choices=("never", "if-different", "always"),
                        default="if-different",
                        help="if-different: write only outputs that are missing or older than "
-                            "one of their files")
+                            "one of their files (compact: whose files changed)")
         c.add_argument("--dst-opt", type=pair, action="append", default=[], metavar="KEY=VALUE",
                        help="an option for the destination store")
         c.add_argument("--dry-run", action="store_true", help="list and count, write nothing")
@@ -222,7 +225,8 @@ def _parser() -> argparse.ArgumentParser:
     d = sub.add_parser("delete", help="delete everything under URI that the filters select")
     d.add_argument("uri")
     d.add_argument("--max-delete", type=int, metavar="N",
-                   help="delete nothing if there are more than N files")
+                   help="list everything first, and delete nothing if there are more than "
+                   "N files")
     d.add_argument("--dry-run", action="store_true", help="list and count, delete nothing")
     for c in (k, h, w, r, u, m, v, pk, cp, un, d):
         c.add_argument("--state-dir", help="where run state goes (a path or URI)")
@@ -255,6 +259,9 @@ def _parser() -> argparse.ArgumentParser:
                        help="log what the controller does every 30 seconds and each estimate it "
                        "lowers; -vv also shows what the Ray workers print and log")
         c.add_argument("--log-file", metavar="PATH", help="also append the log to PATH")
+    done = sub.add_parser("completion", help="print shell completion: eval \"$(rayferry "
+                          "completion bash)\", or zsh, or rayferry completion fish | source")
+    done.add_argument("shell", choices=SHELLS)
     return p
 
 
@@ -311,6 +318,9 @@ def main(argv: list[str] | None = None) -> int:
 
 def _main(argv: list[str] | None, out: IO[str]) -> int:
     args = _parser().parse_args(argv)
+    if args.command == "completion":  # none of the options below are its
+        out.write(script(_parser(), args.shell))
+        return 0
     shape = "%(asctime)s %(levelname)s %(message)s"
     logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format=shape)
     if args.log_file:  # not through basicConfig: it does nothing once the log has a handler
@@ -319,6 +329,17 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
         logging.getLogger().addHandler(to_file)
     if args.verbose > 1:
         os.environ[WORKER_LOGS] = "1"
+    try:  # NAME:PATH, a store named in the config file: before any option is read
+        named = config.stores()
+    except ValueError as exc:
+        print(f"rayferry: {exc}", file=sys.stderr)
+        return 2
+    for side in ("src", "dst"):
+        if (where := getattr(args, side, None)) is not None:
+            uri, options = config.resolve(where, named)
+            setattr(args, side, uri)
+            if hasattr(args, f"{side}_opt"):  # those given here win
+                setattr(args, f"{side}_opt", [*options.items(), *getattr(args, f"{side}_opt")])
     files = None
     if args.files_from:
         with args.files_from as f:
@@ -527,7 +548,8 @@ def _grouped(s: dict[str, Any], command: str) -> str:
     line = (f"rayferry: {command}ed {s['mapped']:,} {what} ({s['bytes'] / GB:,.1f} GB) into "
             f"{s['outputs']:,} {made} in {s['seconds']:,.0f} s")
     if s.get("same"):
-        line += f"; {s['same']:,} were in {made} already"
+        line += f"; {s['same']:,} " + (
+            "were unpacked already" if command == "unpack" else f"were in {made} already")
     if s.get("failed"):
         line += f"; {s['failed']:,} failed: see {s['state_dir']}/failures.parquet"
     return line

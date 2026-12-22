@@ -14,7 +14,7 @@ from typing import Any, cast
 
 import pyarrow as pa
 
-from rayferry.backends.base import CHANGED, MISREAD, UNVERSIONED, Backend, GiB
+from rayferry.backends.base import CHANGED, MISREAD, UNVERSIONED, Backend, GiB, put_on_write
 from rayferry.crc import crc32c_combine
 from rayferry.ledger import Ledger, Rows
 from rayferry.maps import parts
@@ -73,6 +73,13 @@ class Plan:
         # rayferry map: a row a file done, with its output's name or what the function returned
         self.results = Rows("rel", "size", "mtime", "version", "output", "result",
                             types={"size": pa.int64(), "mtime": pa.float64()})
+        # Of the files of a map that writes nothing, those an earlier attempt of this run
+        # finished; of unpack's archives, those any earlier run of this job unpacked, each
+        # looked for again by its last file: no listing would find what they left.
+        self.done = {row["rel"]: row for row in state.read_table("results.parquet")} if (
+            (state.resumed or state.again) and (job := route.map) is not None and not job.gather
+            and (job.unpacks or (state.resumed and not job.writes))) else {}
+        self.looking: dict[str, dict[str, Any]] = {}  # those rows, while their file is looked for
         # rayferry pack and compact: the files, until all are listed and can be grouped; then
         # each shard's files and where they begin, for index.parquet
         self.gathered: list[FileMeta] = []
@@ -100,6 +107,11 @@ class Plan:
     def empty(self) -> bool:
         return not self.waits() and not self.deletes and not self.gathered
 
+    def to_delete(self) -> int:
+        """Files waiting to be deleted, batched or not."""
+        return len(self.deletes) + sum(len(op.spent) for op in self.queues.meta
+                                       if op.kind is OpKind.DELETE)
+
     # -- adding work -------------------------------------------------------------------------
 
     def whole_kind(self) -> OpKind:
@@ -113,6 +125,12 @@ class Plan:
                 self.ledger.planned(f)
             if r.job == "restore":
                 self.queues.push(Op(OpKind.RESTORE, f))
+                continue
+            if r.job == "delete":  # as it is listed, in batches as a move's sources are
+                if f.version is None:
+                    self.ledger.settled(f, "failed", UNVERSIONED)
+                else:
+                    self.deletes.append(f)
                 continue
             if r.job in MAPS:
                 self._add_map(f)
@@ -150,9 +168,21 @@ class Plan:
 
     def _add_map(self, f: FileMeta) -> None:
         """A file to give to a map's function: whole, or a line file in parts that run side by
-        side. A Lambda function is given an object of any size."""
+        side. A Lambda function is given an object of any size, and so is unpack an archive,
+        which it streams."""
         job = self.route.map
         assert job is not None
+        row = self.done.pop(f.rel, None)
+        if row and (row["size"], row["mtime"], row["version"]) == (f.size, f.mtime, f.version):
+            if job.unpacks:  # left only while the last file it wrote is there
+                if row["output"]:  # else an empty archive, or a row of an older Rayferry
+                    self.looking[f.rel] = row
+                    self.queues.push(Op(OpKind.MAP, f, attrs=(("there", row["output"]),),
+                                        check=True))
+                    return
+            else:
+                self._same(f, row)
+                return
         if job.gather:  # its group is made in memory, as a map's file is read
             owed = self.owed.pop(f.rel, None)
             if owed is not None and list(owed) == [f.version, f.size]:
@@ -171,10 +201,23 @@ class Plan:
             for i in range(n):
                 self.queues.push(Op(OpKind.MAP, f, i * job.split, min((i + 1) * job.split, f.size),
                                     part=i))
-        elif self.route.job != "lambda" and f.size > MAP_MOST:
+        elif self.route.job != "lambda" and not job.unpacks and f.size > MAP_MOST:
             self.ledger.settled(f, "failed", TOO_BIG)
         else:
             self.queues.push(Op(OpKind.MAP, f))
+
+    def report(self, stopped: bool) -> bytes:
+        """results.parquet. A run that stopped keeps the rows it had yet to come to, or to look
+        for: done before, they stay done for its next attempt."""
+        if stopped:
+            self.results.add(*self.done.values(), *self.looking.values())
+        return self.results.parquet()
+
+    def _same(self, f: FileMeta, row: dict[str, Any]) -> None:
+        """Done by an earlier attempt or run: its row stays in results.parquet."""
+        self.results.add(row)
+        self.ledger.planned(f, -1)
+        self.ledger.counts["same"] += 1
 
     def all_listed(self) -> None:
         """Every file is listed: rayferry pack and compact group them, an op a group."""
@@ -187,7 +230,8 @@ class Plan:
                            mtime=max(m.mtime for m in g.members))  # what it reads, and when
             if g.offsets:
                 self.layout[g.rel] = g
-            self.queues.push(Op(OpKind.MAP, out, members=g.members))
+            self.queues.push(Op(OpKind.MAP, out, members=g.members,
+                                attrs=(("last", "1"),) if g.last else ()))
         self.gathered = []
 
     def _add_large(self, f: FileMeta) -> None:
@@ -370,6 +414,12 @@ class Plan:
         assert f is not None
         if op.members:
             self._gathered(op, f, r)
+        elif op.check and o in (Outcome.SKIPPED, Outcome.CHANGED):  # an archive looked for
+            row = self.looking.pop(f.rel)
+            if o is Outcome.SKIPPED:  # the last file it wrote is there
+                self._same(f, row)
+            else:
+                self.queues.push(Op(OpKind.MAP, f))  # unpacked again
         elif o is Outcome.DONE:
             got = dict(r.attrs)
             self.results.add({"rel": f.rel, "size": f.size, "mtime": f.mtime,
@@ -629,8 +679,14 @@ class Plan:
         elif r.outcome is Outcome.DONE:
             self.ledger.counts["deleted"] += len(op.spent) - len(r.kept)
             kept = dict(r.kept)
-            if self.listed:
+            if self.listed:  # rayferry delete: what went is done, and what stayed is not to do
                 self.ledger.removed.add(*({"rel": f.rel} for f in op.spent if f.rel not in kept))
+                for f in op.spent:
+                    if f.rel in kept:
+                        self.ledger.planned(f, -1)
+                    else:
+                        self.ledger.moved(f.size)
+                        self.ledger.finished(f)
             for rel, why in kept.items():
                 if why != NO_COPY:
                     self.ledger.record(rel, "delete-failed", why)
@@ -644,6 +700,8 @@ class Plan:
         else:
             for f in op.spent:
                 self.ledger.record(f.rel, "delete-failed", r.detail)
+                if self.listed:
+                    self.ledger.planned(f, -1)
 
     def _undeleted(self, op: Op, r: OpResult) -> None:
         """Brought back, or not, and why."""
@@ -689,6 +747,11 @@ def make_route(src: Backend, dst: Backend, move: bool, server_side: str) -> Rout
             d_root = os.path.dirname(d_root)
         rename = os.stat(s_root).st_dev == os.stat(d_root).st_dev
     copy = server_side != "never" and not rename and dst.can_copy_from(src)
+    if copy and put_on_write(dst.spec):  # a copy in the store keeps the source's headers
+        if server_side == "always":
+            raise ValueError("headers or metadata set with --dst-opt are written only by a copy "
+                             "that streams: use --server-side auto or never")
+        copy = False
     if copy and server_side == "auto":
         copy = not getattr(dst, "streams_faster_from", lambda _: False)(src)
     return Route(src.endpoint, dst.endpoint, src.network, dst.network, copy,

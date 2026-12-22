@@ -6,10 +6,14 @@ import base64
 import functools
 import hashlib
 import os
+import random
 import re
+import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import datetime
 from typing import Any
 from urllib.parse import urlencode, urlparse
 
@@ -34,6 +38,7 @@ from botocore.exceptions import (
     UnseekableStreamError,
 )
 from botocore.exceptions import ConnectionError as BotoConnectionError
+from botocore.utils import parse_timestamp
 
 from rayferry.backends.base import (
     CHANGED,
@@ -72,6 +77,10 @@ from rayferry.meta import (
     type_key,
 )
 
+SINGLE_DELETES = 64  # keys of a batch deleted at once on AWS, each a request of its own
+# ...and in a whole process, whatever its threads: one deleted no faster with 128 at once than
+# with 64, and a unit's threads at 64 each would overflow the client's connections.
+_DELETING = threading.BoundedSemaphore(SINGLE_DELETES)
 _THROTTLE = {
     "SlowDown", "Throttling", "ThrottlingException", "RequestLimitExceeded", "TooManyRequests",
     "TooManyRequestsException", "RequestThrottled", "ServiceUnavailable", "503",
@@ -128,15 +137,29 @@ def _headers(attrs: Attrs) -> dict[str, Any]:
     return out
 
 
+def _timestamp(value: Any) -> datetime:
+    """A time in a response, as botocore reads it. A listing gives each key's in ISO 8601, which
+    botocore reads with dateutil: 0.16 ms a key, half of the CPU a listing took. Other forms,
+    such as a header's date, are botocore's to read."""
+    if isinstance(value, str) and value[4:5] == "-" and value[:4].isdigit():
+        try:
+            return datetime.fromisoformat(value)
+        except ValueError:
+            pass
+    return parse_timestamp(value)
+
+
 def _patient_session() -> botocore.session.Session:
     """A botocore session that asks EC2's metadata service for credentials five times, 5 s
     each, not once for 1 s: many worker processes starting together make it slow. The AWS_*
-    environment variables for these settings still win."""
+    environment variables for these settings still win. Its clients read times faster."""
     session = botocore.session.Session()
     for name, env in (("metadata_service_num_attempts", "AWS_METADATA_SERVICE_NUM_ATTEMPTS"),
                       ("metadata_service_timeout", "AWS_METADATA_SERVICE_TIMEOUT")):
         if env not in os.environ:
             session.set_config_variable(name, 5)
+    session.get_component("response_parser_factory").set_parser_defaults(
+        timestamp_parser=_timestamp)
     return session
 
 
@@ -182,7 +205,7 @@ OPTIONS = frozenset({
 
 class S3:
     def __init__(self, spec: Spec) -> None:
-        check_options(spec, OPTIONS)
+        check_options(spec, OPTIONS, headers=True)
         _, netloc, self.prefix = split_uri(spec.uri)
         user, _, self.bucket = netloc.rpartition("@")  # s3://anonymous@bucket, as in pyarrow
         if self.bucket.startswith("arn:"):
@@ -204,7 +227,9 @@ class S3:
         pool = int(option(spec, "max_pool") or POOL)
         config = Config(
             max_pool_connections=pool,
-            retries={"max_attempts": 1, "mode": "standard"},  # rayferry owns retries
+            # Rayferry owns retries. botocore's max_attempts counts retries, so 1 gave a second
+            # try that hid throttles, and that failed on a piped body, which cannot be rewound.
+            retries={"total_max_attempts": 1, "mode": "standard"},
             connect_timeout=10,
             read_timeout=float(option(spec, "read_timeout", "120") or 120),
             tcp_keepalive=True,
@@ -329,6 +354,13 @@ class S3:
             if listed >= limit:
                 break
         return files, dirs, [(token,)] if token else []
+
+    def folders_after(self, rel_dir: str, after: str) -> list[str]:
+        root = self._base()
+        page = self.client.list_objects_v2(Bucket=self.bucket, Prefix=self._base(rel_dir),
+                                           Delimiter="/", StartAfter=root + after, MaxKeys=1000,
+                                           **self.list_kw)
+        return [p["Prefix"][len(root):] for p in page.get("CommonPrefixes", [])]
 
     def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
         root = self._base()
@@ -554,6 +586,16 @@ class S3:
         return (isinstance(src, S3) and bool(src.bucket_region and self.bucket_region)
                 and src.bucket_region != self.bucket_region)
 
+    def region_to_tell(self) -> str | None:
+        """The bucket's region, for clients elsewhere to be made with, where none was given and
+        the bucket is on AWS. A client that does not know it sends its first request to the
+        default region, and S3 answers with the bucket's; botocore sends the request there
+        again, which a piped upload cannot be. On eight nodes 783 uploads a run failed so: each
+        was read again, and the failures paused nodes."""
+        if option(self.spec, "region") or not self.aws or self.bucket.startswith("arn:"):
+            return None  # an access point's ARN names its region
+        return self.bucket_region
+
     @functools.cached_property
     def bucket_region(self) -> str | None:
         """Where the bucket is, as S3 says in its answer to a HEAD of it, a refusal included.
@@ -607,14 +649,15 @@ class S3:
         raise NotImplementedError("S3 has no rename")
 
     def delete(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        if self.aws and self.caps.conditional:
+            return self._delete_each(old)
+        # Compatible stores may take an ETag here and ignore it, so look first as well.
         kept: dict[str, str] = {}
-        if not self.aws or not self.caps.conditional:
-            # Compatible stores may take an ETag here and ignore it, so look first as well.
-            asked = [rel for rel, version in old.items() if version]
-            with ThreadPoolExecutor(16) as pool:
-                for rel, now in zip(asked, pool.map(self.head, asked), strict=True):
-                    if now is not None and now.version != old[rel]:
-                        kept[rel] = CHANGED
+        asked = [rel for rel, version in old.items() if version]
+        with ThreadPoolExecutor(16) as pool:
+            for rel, now in zip(asked, pool.map(self.head, asked), strict=True):
+                if now is not None and now.version != old[rel]:
+                    kept[rel] = CHANGED
         rels = [rel for rel in old if rel not in kept]
         return self._delete_objects(rels, old, kept, lambda rel: (
             {"ETag": old[rel]} if old[rel] and self.caps.conditional else {}))
@@ -641,6 +684,54 @@ class S3:
         """Delete each delete marker: the version before it is the object again. One written
         since has a newer version, which stays the object."""
         return self._delete_objects(list(old), old, {}, lambda rel: {"VersionId": old[rel]})
+
+    def _delete_each(self, old: Mapping[str, str | None]) -> dict[str, str]:
+        """Each key with a request of its own, SINGLE_DELETES at once, and only as the version
+        listed (If-Match). On 20 December S3 throttled DeleteObjects of 1,000 keys, with each
+        key's ETag or without, from about 2,000 keys a second, and answered 20,000 single
+        deletes from one process at 950 a second without a throttle, with If-Match or without.
+        A key throttled is sent once more, after up to a second: S3 did nothing with it, and sent
+        back to the run it goes into a smaller unit. 100,000 deletes on 22 December: 44.7 s,
+        and 47.6 s without (median of five). Every key refused (AccessDenied, say) is the
+        request refused, as DeleteObjects's would be: it is raised."""
+        kept: dict[str, str] = {}
+        again: dict[str, str | None] = {}
+        first: BaseException | None = None
+        refused: list[BaseException] = []
+
+        def one(rel: str) -> BaseException | None:
+            for again in (False, True):
+                try:
+                    with _DELETING:
+                        self.client.delete_object(Bucket=self.bucket, Key=self.key(rel),
+                                                  **self.read_kw,
+                                                  **({"IfMatch": v} if (v := old[rel]) else {}))
+                    return None
+                except Exception as exc:
+                    if again or self.classify(exc).kind is not Kind.THROTTLED:
+                        return exc
+                time.sleep(random.random())  # SlowDown: S3 did nothing, so once more, later
+            raise AssertionError("unreachable")
+
+        with ThreadPoolExecutor(max(1, min(SINGLE_DELETES, len(old)))) as pool:
+            for rel, exc in zip(old, pool.map(one, old), strict=True):
+                if exc is None:
+                    continue
+                c = self.classify(exc)
+                if c.scope is Scope.RUN:
+                    raise exc
+                if c.retryable:
+                    again[rel], first = old[rel], first or exc
+                elif c.kind is Kind.PRECONDITION:
+                    kept[rel] = CHANGED
+                elif c.kind is not Kind.NOT_FOUND:
+                    kept[rel] = f"{type(exc).__name__}: {exc}"[:300]
+                    refused.append(exc)
+        if first is not None:
+            raise partly(first, again, kept)
+        if refused and len(refused) == len(old):
+            raise refused[0]
+        return kept
 
     def _delete_objects(self, rels: list[str], old: Mapping[str, str | None],
                         kept: dict[str, str], extra: Callable[[str], dict[str, Any]],

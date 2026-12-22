@@ -13,7 +13,7 @@ import gzip
 import io
 import json
 import lzma
-from typing import Any
+from typing import IO, Any, cast
 
 import pyarrow as pa
 
@@ -173,6 +173,21 @@ def _unpack(data: bytes, ext: str) -> bytes:
         return _STDLIB[ext].decompress(data)
     if ext in _ARROW:
         return pa.CompressedInputStream(pa.BufferReader(data), _ARROW[ext]).read()
+    raise ValueError(f"cannot read {ext} compression")  # .snappy: Hadoop's framing
+
+
+def _unpacking(raw: IO[bytes], ext: str) -> IO[bytes]:
+    """A file's bytes without the compression its extension names, as they are read."""
+    if not ext:
+        return raw
+    if ext == ".gz":
+        return cast(IO[bytes], gzip.GzipFile(fileobj=raw))
+    if ext == ".bz2":
+        return cast(IO[bytes], bz2.BZ2File(raw))
+    if ext == ".xz":
+        return cast(IO[bytes], lzma.LZMAFile(raw))
+    if ext in _ARROW:
+        return cast(IO[bytes], pa.CompressedInputStream(pa.PythonFile(raw, mode="r"), _ARROW[ext]))
     raise ValueError(f"cannot read {ext} compression")  # .snappy: Hadoop's framing
 
 

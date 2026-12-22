@@ -6,39 +6,38 @@ import rayferry
 summary = rayferry.transfer("s3://source/data", "/mnt/nvme/data", verify="checksum")
 ```
 
-`transfer(src, dst, **options)` does what the command line does and returns the summary as a dict.
-`check(src, dst, checksum=False, **options)` does what `rayferry check` does, takes the filters,
-`symlinks`, `src_options`, `dst_options`, `state_dir`, `max_cpus`, `max_connections` and
-`progress`, and counts `missing`, `different`, `extra` and `same` in the summary.
-`hashes(uri, algos=("crc32c",), **options)` does what `rayferry hash` does, takes the same
-options as `check` without `dst_options`, and counts the rows of `hashes.parquet` as `hashed`.
-`rewrite(uri, options={...}, **options)` does what `rayferry rewrite --set` does, and takes
-the filters, `dry_run`, `src_options`, `state_dir`, `max_cpus`, `max_connections` and `progress`.
-`restore(uri, days=7, tier="bulk", **options)` does what `rayferry restore` does, takes the
-filters, `dry_run`, `src_options`, `state_dir`, `max_cpus`, `max_connections` and `progress`, and
-counts `restoring`, `already_restoring` and `same` in the summary.
-`undelete(uri, **options)` does what `rayferry undelete` does, takes the same options as
-`restore` but `days` and `tier`, and counts what came back as `undeleted`.
-`map(src, dst=None, fn=..., args=None, suffix="", replace_extension=False, **options)` does what
-`rayferry map --fn` does. `fn` is a function, which is shipped to every node, or
-`"module:function"`. `map(src, lambda_function=ARN, args=None, **options)` does what
-`rayferry map --lambda` does. Both take `overwrite`, the filters, `symlinks`, `dry_run`,
-`src_options`, `dst_options`, `state_dir`, `max_cpus`, `max_connections` and `progress`, and count
-the files done as `mapped`. A function raises `rayferry.TryAgain` to have a file tried again.
-`convert(src, dst, to=..., compression="", level=None, row_group_size=None, max_side=None,
-split_size=256 MiB, **options)` does what `rayferry convert` does, and takes the same options as
-`map` with a destination.
-`stage(src, dst, overwrite="if-different", verify="size", **options)` copies src to the
-directory dst on every node's own disk, as `rayferry stage` does, and returns each node's run
-summary under `nodes`, by IP address, with their totals.
-`pack(src, dst, target_size=1 GiB, name="shard", overwrite="if-different", **options)`,
-`compact(src, dst, target_size=1 GiB, name="part", compression="", level=None, replace=False,
-overwrite="if-different", **options)` and `unpack(src, dst, **options)` do what `rayferry
-pack`, `compact` and `unpack` do, take the same options as `map` with a destination, and count
-files as `mapped` and what they wrote as `outputs`.
-`delete(uri, **options)` does what `rayferry delete` does: it takes `max_delete`, `dry_run`, the
-filters, `src_options`, `state_dir`, `max_cpus`, `max_connections` and `progress`, as below, and
-the summary counts what it deleted as `deleted`.
+`transfer(src, dst, **options)` does what `rayferry copy` does, what `move` does with
+`move=True`, and what `sync` does with `mirror=True`. It returns [the summary](#the-summary) as a
+dict. Every other command has a function of its own, which returns its summary too:
+
+| Function | Does what this does | Counts in the summary |
+|---|---|---|
+| `check(src, dst, checksum=False)` | `rayferry check` | `missing`, `different`, `extra` and `same` |
+| `hashes(uri, algos=("crc32c",))` | `rayferry hash` | the rows of `hashes.parquet`, as `hashed` |
+| `rewrite(uri, options={...})` | `rayferry rewrite --set` | `files` rewritten, and `same` for those already as asked |
+| `restore(uri, days=7, tier="bulk")` | `rayferry restore` | `restoring`, `already_restoring` and `same` |
+| `undelete(uri)` | `rayferry undelete` | `undeleted` |
+| `delete(uri, max_delete=None)` | `rayferry delete` | `deleted` |
+| `map(src, dst=None, fn=..., args=None, suffix="", replace_extension=False)` | `rayferry map --fn`. `fn` is a function, which is shipped to every node, or `"module:function"`. | `mapped` |
+| `map(src, lambda_function=ARN, args=None)` | `rayferry map --lambda`. `lambda_function` is an ARN, or the function's handler, `handler(event, context)`, as a function or `"module:handler"`, to run it on the cluster. | `mapped` |
+| `convert(src, dst, to=..., compression="", level=None, row_group_size=None, max_side=None, split_size=256 MiB)` | `rayferry convert` | `mapped` |
+| `pack(src, dst, target_size=1 GiB, name="shard")` | `rayferry pack` | `mapped`, and what it wrote as `outputs` |
+| `compact(src, dst, target_size=1 GiB, name="part", compression="", level=None, replace=False)` | `rayferry compact` | `mapped` and `outputs` |
+| `unpack(src, dst)` | `rayferry unpack` | `mapped` and `outputs` |
+| `stage(src, dst, overwrite="if-different", verify="size")` | `rayferry stage`: `dst` is a directory on every node's own disk | each node's summary under `nodes`, by IP address, and their totals |
+
+Besides their own, they all take the filters (`include`, `exclude`, `min_size`, `max_size`,
+`min_age`, `max_age` and `files_from`), `src_options`, `state_dir`, `max_cpus` and
+`max_connections`, and all but `stage` take `progress`. Some take more, all described under
+[Options](#options):
+
+- `dry_run`: all but `check` and `hashes`.
+- `symlinks`: all but `rewrite`, `restore`, `undelete` and `delete`.
+- `dst_options`: those with a destination, except `stage`.
+- `overwrite`: `map`, `convert`, `pack`, `compact` and `stage`.
+
+A function given to `map` raises `rayferry.TryAgain` to have a file tried again.
+
 If Ray is already initialized it uses that session. Otherwise it joins a running cluster, or starts
 Ray on this machine.
 
@@ -50,7 +49,7 @@ All are keyword-only. Those with a command-line twin behave [the same way](cli.m
 |---|---|---|
 | `move` | `False` | Delete each source file once its copy is safe. |
 | `mirror` | `False` | What `sync` does. Can't be combined with `move`. |
-| `max_delete` | `None` | With `mirror`, delete nothing if more files than this would go. |
+| `max_delete` | `None` | With `mirror`, and for `delete`, delete nothing if more files than this would go. |
 | `overwrite` | `"if-different"` | Or `"if-size-differs"`, `"never"`, `"always"`, as `--overwrite`. |
 | `verify` | `"size"` | Or `"checksum"`. |
 | `server_side` | `"auto"` | Or `"never"` or `"always"`, as `--server-side`. |

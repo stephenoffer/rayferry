@@ -131,6 +131,14 @@ def test_if_size_differs_leaves_a_file_of_the_same_size(tmp_path: Path) -> None:
     assert (dst / "same").read_text() == "new!"
 
 
+def test_a_copy_without_fsync_is_the_same_copy(source: Path, tmp_path: Path) -> None:
+    dst = tmp_path / "fast"
+    s = transfer(str(source), str(dst), dst_options={"fsync": "false"}, verify="checksum")
+    assert s["failed"] == 0 and s["files"] > 1500
+    for rel in ("big.bin", "mid.bin", "uni/héllo wörld ✓ 文件.bin"):  # in parts, and whole
+        assert (dst / rel).read_bytes() == (source / rel).read_bytes()
+
+
 def test_move_deletes_only_what_was_copied(tmp_path: Path) -> None:
     src, dst = tmp_path / "msrc", tmp_path / "mdst"
     src.mkdir()
@@ -371,8 +379,10 @@ def test_a_run_told_to_stop_still_writes_its_summary(tmp_path: Path) -> None:
     assert "finished" not in json.loads((tmp_path / "state" / "run.json").read_text())
 
 
-def test_delete_removes_only_what_the_filters_select(tmp_path: Path) -> None:
-    """After a dry run that changes nothing, and a refusal: a limit below what it found."""
+@pytest.mark.parametrize("limit", [2, None])
+def test_delete_removes_only_what_the_filters_select(tmp_path: Path, limit: int | None) -> None:
+    """After a dry run that changes nothing, and a refusal: a limit below what it found. With a
+    limit the whole listing comes first; without, files are deleted as they are listed."""
     root, outside = tmp_path / "data", tmp_path / "outside"
     for rel in ("a", "keep/b", "logs/x.log"):
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -394,8 +404,9 @@ def test_delete_removes_only_what_the_filters_select(tmp_path: Path) -> None:
     assert trial["deleted"] == 2 and left() == ["a", "keep/b", "linked", "logs/x.log"]
     refused = remove(max_delete=1)
     assert refused["status"] == "partial" and refused["deleted"] == 0 and len(left()) == 4
-    done = remove(max_delete=2)
+    done = remove(max_delete=limit)
     assert done["status"] == "complete" and done["deleted"] == 2 and done["special"] == 1
+    assert done["files"] == done["files_planned"] == 2
     assert left() == ["linked", "logs/x.log"] and (outside / "o").exists()
     removed = pq.read_table(os.path.join(done["state_dir"], "removed.parquet"))
     assert sorted(removed["rel"].to_pylist()) == ["a", "keep/b"]
@@ -577,6 +588,53 @@ def test_pack_then_unpack_gives_back_every_file(tmp_path: Path) -> None:
     assert digest(back) == {rel: hashlib.sha256(data).hexdigest() for rel, data in made.items()}
 
 
+def test_unpack_again_unpacks_only_what_is_new_changed_or_gone(tmp_path: Path) -> None:
+    """Run again, unpack leaves each archive it unpacked before, unchanged, whose last file is
+    still there, and writes none of its files. It unpacks a new archive, a changed one, and one
+    whose last file was deleted. A new state directory unpacks them all."""
+    import io
+    import tarfile
+    import zipfile
+
+    src, dst, state = tmp_path / "src", tmp_path / "dst", tmp_path / "state"
+    (src / "sub").mkdir(parents=True)
+
+    def archive(rel: str, names: list[str]) -> None:
+        if rel.endswith(".zip"):
+            with zipfile.ZipFile(src / rel, "w") as z:
+                for name in names:
+                    z.writestr(name, name.encode())
+            return
+        with tarfile.open(src / rel, "w:gz" if rel.endswith(".gz") else "w") as t:
+            for name in names:
+                info = tarfile.TarInfo(name)
+                info.size = len(name)
+                t.addfile(info, io.BytesIO(name.encode()))
+
+    def run(where: Path = state) -> dict[str, Any]:
+        s = rayferry.unpack(str(src), str(dst), state_dir=str(where))
+        assert (s["status"], s["failed"]) == ("complete", 0), s["first_problems"]
+        return s
+
+    archive("a.tar", ["x0", "x1", "x2"])
+    archive("sub/b.tar.gz", ["y0", "y1", "y2"])
+    archive("c.zip", ["z0", "z1", "z2"])
+    s = run()
+    assert (s["mapped"], s["same"], s["outputs"]) == (3, 0, 9)
+    stamps = {p: p.stat().st_mtime_ns for p in dst.rglob("*") if p.is_file()}
+    s = run()
+    assert (s["mapped"], s["same"], s["outputs"]) == (0, 3, 0)
+    assert {p: p.stat().st_mtime_ns for p in dst.rglob("*") if p.is_file()} == stamps
+    (dst / "sub" / "y2").unlink()  # b's last file
+    archive("c.zip", ["z0", "z1", "z2", "z3"])
+    archive("d.tar", ["w0"])
+    s = run()
+    assert (s["mapped"], s["same"], s["outputs"]) == (3, 1, 8)
+    assert (dst / "sub" / "y2").read_bytes() == b"y2" and (dst / "z3").read_bytes() == b"z3"
+    assert (dst / "x0").stat().st_mtime_ns == stamps[dst / "x0"]
+    assert run(tmp_path / "fresh")["mapped"] == 4
+
+
 def test_compact_joins_a_folder_and_replace_deletes_what_it_joined(tmp_path: Path) -> None:
     src, dst = tmp_path / "src", tmp_path / "dst"
     (src / "d").mkdir(parents=True)
@@ -606,6 +664,141 @@ def test_compact_joins_a_folder_and_replace_deletes_what_it_joined(tmp_path: Pat
                   for r in pq.read_table(p).to_pylist()) == list(range(60))
 
 
+def test_a_compact_rerun_keeps_every_row_once_as_files_come_and_go(tmp_path: Path) -> None:
+    """Without --replace. A file added in the middle moves the files after it into other
+    outputs, whatever its time, and files deleted leave fewer outputs. After each rerun every
+    row is in one output. An earlier --replace run's output, named otherwise, stays."""
+    src, dst = tmp_path / "src", tmp_path / "dst"
+    (src / "d").mkdir(parents=True)
+
+    def put(name: str, mtime: float) -> None:  # about 300 KB: four of them fill an output
+        p = src / "d" / f"{name}.jsonl"
+        p.write_text("".join(f'{{"f": "{name}", "i": {i}}}\n' for i in range(12_000)))
+        os.utime(p, (mtime, mtime))
+
+    def lines(paths: Any) -> list[str]:
+        return sorted(line for p in paths for line in p.read_text().splitlines())
+
+    def check() -> dict[str, Any]:
+        s = rayferry.compact(str(src), str(dst), target_size=1 << 20)
+        assert s["failed"] == 0
+        assert lines(p for p in (dst / "d").glob("part-*.jsonl") if p != kept) == lines(
+            (src / "d").glob("*.jsonl"))
+        return s
+
+    for i in range(7):
+        put(f"f{i}", 1_000_000 + i)
+    kept = dst / "d" / "part-0123456789abcdef.jsonl"
+    assert check()["outputs"] == 2
+    kept.write_text('{"from": "an earlier compact --replace"}\n')
+    put("f1b", 2_000_000)  # newer than every output: f3 moves to the second
+    check()
+    put("f1c", 500)  # older than every output, as cp -p leaves it
+    check()
+    assert len(list((dst / "d").glob("part-*.jsonl"))) == 4  # three, and the earlier one
+    (src / "d" / "f0.jsonl").unlink()
+    (src / "d" / "f1.jsonl").unlink()  # one output fewer
+    check()
+    assert len(list((dst / "d").glob("part-*.jsonl"))) == 3
+    s = check()
+    assert (s["outputs"], s["same"]) == (0, 7)  # nothing changed, so nothing written
+    assert kept.read_text() == '{"from": "an earlier compact --replace"}\n'
+
+
+def noted(data: bytes, meta: Any, log: str) -> str:
+    """Writes down each file it is given."""
+    with open(log, "a") as f:
+        f.write(meta.rel + "\n")
+    return "seen"
+
+
+def also_noted(data: bytes, meta: Any, log: str) -> str:
+    return noted(data, meta, log)
+
+
+def test_a_stopped_map_resumes_and_another_function_starts_afresh(tmp_path: Path) -> None:
+    """With no destination only results.parquet says what a run did: run again after it
+    stopped, it did every file again, as a Lambda function would invoke every object again. Only
+    the same job is resumed, and only from what this run did."""
+    src, log, state = tmp_path / "src", tmp_path / "log", tmp_path / "state"
+    src.mkdir()
+    for i in range(40):
+        (src / f"f{i:02d}").write_bytes(b"x")
+    every = {f"f{i:02d}" for i in range(40)}
+
+    def run(fn: str, crash: bool = False) -> set[str]:
+        before = len(log.read_text().split()) if log.exists() else 0
+
+        def halt(p: dict[str, Any]) -> None:
+            if crash:
+                raise RuntimeError("stop")
+
+        try:
+            rayferry.map(str(src), fn=f"tests.e2e.test_local:{fn}", args={"log": str(log)},
+                         state_dir=str(state), progress=halt)
+            assert not crash
+        except RuntimeError:
+            assert crash
+        return set(log.read_text().split()[before:])
+
+    def stopped(keep: int) -> set[str]:
+        """The last run, as a run stopped after keep files leaves it."""
+        last = json.loads((state / "run.json").read_text())
+        del last["finished"]
+        (state / "run.json").write_text(json.dumps(last))
+        rows = pq.read_table(state / "results.parquet").slice(0, keep)
+        pq.write_table(rows, state / "results.parquet")
+        return set(rows.column("rel").to_pylist())
+
+    assert run("noted") == every
+    done = stopped(15)
+    assert run("noted") == every - done
+    assert {r["rel"] for r in pq.read_table(state / "results.parquet").to_pylist()} == every
+    stopped(15)
+    assert run("also_noted") == every  # another function: not that run resumed
+    assert run("noted") == every  # a new run, once the last finished
+    run("noted", crash=True)  # stopped before it wrote results of its own
+    assert run("noted") == every  # resumed: the run before's results are not what it did
+
+
+def gated(data: bytes, meta: Any, log: str, gate: str) -> str:
+    """Writes down each file it is given. The last two then wait for the gate to open."""
+    noted(data, meta, log)
+    if meta.rel >= "f10":
+        until = time.monotonic() + 60
+        while not os.path.exists(gate) and time.monotonic() < until:
+            time.sleep(0.05)
+    return "seen"
+
+
+def test_a_map_stopped_by_an_interrupt_resumes_with_what_it_had_not_done(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stopped partway as Ctrl-C stops it, a run's results.parquet holds what it did, and run
+    again, it does only the rest. Each file is a unit of its own here, so that the stop falls
+    between units: a unit reports its files when it ends."""
+    monkeypatch.setattr("rayferry.packer.MAX_FILES", 1)
+    src, log, state, gate = tmp_path / "src", tmp_path / "log", tmp_path / "state", tmp_path / "go"
+    src.mkdir()
+    for i in range(12):
+        (src / f"f{i:02d}").write_bytes(b"x")
+
+    def interrupt(p: dict[str, Any]) -> None:
+        if p["files"] >= 10:  # the last two wait at the gate
+            raise KeyboardInterrupt
+
+    run = {"fn": "tests.e2e.test_local:gated", "args": {"log": str(log), "gate": str(gate)},
+           "state_dir": str(state)}
+    with pytest.raises(TransferError, match="stopped: interrupted"):
+        rayferry.map(str(src), progress=interrupt, **run)
+    done = {r["rel"] for r in pq.read_table(state / "results.parquet").to_pylist()}
+    assert done == {f"f{i:02d}" for i in range(10)}
+    before = len(log.read_text().split())
+    gate.touch()
+    s = rayferry.map(str(src), **run)
+    assert sorted(log.read_text().split()[before:]) == ["f10", "f11"]
+    assert (s["status"], s["same"], s["mapped"]) == ("complete", 10, 2)
+
+
 def test_map_of_a_function_keeps_what_it_returns(tmp_path: Path) -> None:
     """A function defined anywhere, shipped to the nodes; with no destination, what it
     returns is the result."""
@@ -623,6 +816,6 @@ def test_map_of_a_function_keeps_what_it_returns(tmp_path: Path) -> None:
     rows = pq.read_table(os.path.join(s["state_dir"], "results.parquet")).to_pylist()
     assert sorted((r["rel"], r["result"]) for r in rows) == [
         (f"f{i:02d}", f"{i} bytes") for i in range(50)]
-    with pytest.raises(TransferError, match="cannot load --fn"):
+    with pytest.raises(TransferError, match=r"cannot load tests\.e2e\.no_such_module:f"):
         rayferry.map(str(src), fn="tests.e2e.no_such_module:f")
 

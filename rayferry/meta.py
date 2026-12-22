@@ -111,6 +111,15 @@ class FileMeta:
     special: str = ""  # non-empty: not copied, and why (fifo, archived, name-too-long, ...)
 
 
+def past(prefix: str) -> str | None:
+    """A key after every key that begins with prefix, and before every other key after them."""
+    head = prefix.rstrip(chr(0x10FFFF))
+    if not head:
+        return None
+    nxt = ord(head[-1]) + 1
+    return head[:-1] + chr(0xE000 if 0xD800 <= nxt <= 0xDFFF else nxt)  # no surrogate halves
+
+
 _TEXT = ("json", "xml", "csv", "yaml", "javascript", "x-sh", "toml", "sql")
 _ARCHIVE = ("zip", "gzip", "x-tar", "x-bzip2", "x-7z-compressed", "zstd", "x-xz", "x-rar")
 _COLUMNAR = (".parquet", ".orc", ".arrow", ".feather", ".avro", ".npy", ".npz", ".safetensors")
@@ -154,7 +163,8 @@ class Op:
     crc32c: int | None = None  # whole-object CRC32C for FINALIZE
     attrs: tuple[tuple[str, str], ...] = ()
     spent: tuple[FileMeta, ...] = ()  # DELETE: the files, as they were listed
-    check: bool = False  # DELETE: by an earlier attempt, so look at the copies first
+    check: bool = False  # DELETE: by an earlier attempt, so look at the copies first. MAP: an
+    # archive an earlier run unpacked, so look for the last file it wrote, attrs' "there", first
     mirror: bool = False  # DELETE: at the destination, what the source lacks: look there first
     algos: tuple[str, ...] = ()  # HASH: the digests to make, crc32c or hashlib's names
     members: tuple[FileMeta, ...] = ()  # MAP of a group: the files of the output file names
@@ -205,10 +215,17 @@ class MapJob:
     name: str = ""  # its name, before -NNNNN
     unpacks: bool = False  # rayferry unpack: the function returns (name, bytes) for each file
     overwrite: str = "if-different"  # of a group's output: newer than its files is done
+    handler: bool = False  # fn is a Lambda function's handler, run here with Lambda's event
 
     @property
     def remote(self) -> bool:
         return isinstance(self.fn, str) and self.fn.startswith("arn:") and ":lambda:" in self.fn
+
+    @property
+    def invoked(self) -> bool:
+        """Each S3 object is given as S3 Batch Operations gives it: to a Lambda function, or to
+        its handler run here."""
+        return self.remote or self.handler
 
 
 @dataclass(slots=True)

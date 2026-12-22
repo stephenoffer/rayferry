@@ -1,11 +1,14 @@
 # Benchmarks
 
-Rayferry copied 11 TB from one S3 bucket to another in 51 seconds on eight machines. On one machine
-it copied the same 11 TB in 77 seconds, where the fastest other tool we tried, s3p, took 468.
+Rayferry copied 11 TB from one S3 bucket to another in 51 seconds on eight machines, 1.7 Tbit/s.
+On one machine it copied the same 11 TB in 77 seconds. The fastest other tool we tried, s3p, took
+468, rclone took 1,201, and s5cmd can't copy files that large inside S3. Copying 1.1 TB this way
+cost [$0.06 of machine time](#what-it-costs), where AWS DataSync charges about $14.
 
-Its other commands raced the tool you would usually reach for. On eight machines it turned 100,000
-JPEGs into WebP 8.2 times as fast as Ray Data, and 172 GB of JSON Lines into Parquet in 48 seconds,
-where Ray Data hadn't finished in 40 minutes. [Other bulk jobs](#other-bulk-jobs) has those races.
+Its other commands run jobs on whole files that teams otherwise script: converting, compacting,
+hashing, checking and changing storage classes. On eight machines it turned 172 GB of JSON Lines
+into Parquet in 48 seconds, and 100,000 JPEGs into WebP in 37. [Other bulk jobs](#other-bulk-jobs)
+has every race, and the tools we compared it with.
 
 Each time is the median of several runs, with the range after it. Within each set of files the tools
 took turns on the same machines, and we compared every copy with its source afterward, so a tool
@@ -267,6 +270,11 @@ Rayferry took 4 seconds every time. s5cmd, rclone, s3sync and JuiceFS took a sec
 AWS CLI one or two. Nearly all of Rayferry's 4 seconds go to starting up: loading, joining the Ray
 cluster and checking the machine.
 
+Since 22 December each machine's check starts as soon as Ray is there, and one of them reads the
+first page of the listing. That day, copying 10,000 small files (0.3 GB) from S3 to the NVMe disk of
+one m6id.8xlarge took 10 seconds (9-10) from start to exit in three rounds, taking turns with the
+commit before, which took 11 (11-12). The listing ended 0.5 to 1 second sooner.
+
 ## A sync with nothing to copy
 
 Each tool first copied the 50 GB sample into a folder of its own, then ran the same command three
@@ -284,18 +292,21 @@ more times. By then nothing was left to copy, so these times are for comparing t
 s5cmd left one file out in all four of its runs. Rayferry sent no copies in these runs: its 18
 seconds went to starting up and comparing the two listings.
 
+Rayferry starts and lists faster now. On 21 December, on one m6id.8xlarge with its driver on that
+machine, the same sync took it 8 seconds (7-8) in three runs: about 4 to start, and 3 to 4 to list
+and compare. Taking turns with those runs, the commit before `e0fdfad`, which reads the times in a
+listing faster, took 9 (8-9).
+
 ## Other bulk jobs
 
-Rayferry's other commands raced the tool you would usually reach for, inside S3 in us-west-2. The
+Rayferry's other commands raced another way of doing the same job, inside S3 in us-west-2: rclone
+where it has the command, and otherwise a Ray Data pipeline that reads each file whole and writes
+it back. That is not the work Ray Data is built for. It is made for the rows inside files:
+transforms, joins, batch inference and feeding training, none of which Rayferry does. These races
+measure whole-file jobs written as pipelines, not Ray Data at its own work. The
 tools took turns on the same machines, and after each run we counted what it had done: the objects
 left, the outputs written, or the rows in them. The times are the median of two runs, or of three
 for deleting and hashing, with the range after it.
-
-<!-- chart jobs: Other bulk jobs: times faster than the usual tool | On one machine or eight, two or three runs each. Longer is better. -->
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-jobs-dark.svg">
-  <img src="../assets/bench-jobs-light.svg" width="800" alt="How many times as fast Rayferry was as the usual tool at other bulk jobs. JPEG to WebP, 100,000 images: 8.2 times Ray Data. Gzip 100,000 small files: 7.5 times Ray Data. Compact 20,000 Parquet files: 5.3 times Ray Data. Gzip 1,000 files of 168 MB: 4.1 times Ray Data. SHA-256 of 100,000 small files: 1.9 times rclone. Check 100,000 small files: 1.4 times rclone. Pack 100,000 images into shards: 1.2 times Ray Data.">
-</picture>
 
 | Job | Rayferry | Fastest other tool | Their time | Times faster |
 |---|---|---|---|---|
@@ -340,19 +351,33 @@ is all the machine's network takes.
 
 ### Deleting
 
-100,000 small objects, 3.3 GB, copied fresh before each run, on one m6id.8xlarge. Three runs each,
-and every tool deleted every object.
+100,000 small objects, 3.3 GB, copied fresh before each run, on one m6id.8xlarge. On 21 December,
+three rounds of each in turn, and every run deleted every object.
 
 | Tool | How | Seconds | Rayferry is |
 |---|---|---|---|
-| rclone 1.76.1 | `delete --fast-list`, 64 checkers | 40 (39-40) | 1.6x slower |
-| **Rayferry** | `delete` | 65 (63-105) | |
-| s5cmd 2.3.0 | `rm`, 256 workers | 108 (56-118) | 1.7x faster |
+| rclone 1.76.1 | `delete --fast-list`, 64 checkers | 38 (38-39) | 1.3x slower |
+| **Rayferry** | `delete` | 48 (47-51) | |
+| Rayferry | `delete --max-delete 10000000` | 68 (68-76) | 1.4x faster |
 
-rclone deleted one object a request, 64 at once, and S3 didn't throttle it at 2,500 a second.
-Rayferry and s5cmd send up to 1,000 a request. Rayferry deletes each object only as the version it
-listed, so one written again since then stays, and S3 answered some of those deletes with SlowDown
-from about 2,000 a second. Rayferry's first run, with nothing learned yet, took 105 seconds.
+Rayferry deletes as it lists, unless `--max-delete` has it count everything first, so that it can
+refuse the whole job. Its listing took about 10 seconds here, and 17 to 20 the way `--max-delete`
+listed then, two listings a machine. Since then that runs sixteen a machine, as the run's own
+listing does while nothing else runs: in three more rounds that day, taking turns, `--max-delete`
+took 52 seconds (48-53) where two a machine took 65 (61-72), and listed in 5 to 6 seconds instead of
+16 to 18. Each object is deleted only as the version listed, so one written again since then stays.
+Until 20 December Rayferry sent up to 1,000 a request, as s5cmd does, and S3 answered those batches
+with SlowDown from about 2,000 a second, with the versions or without: that day, listing first,
+batches took 164 seconds (72-166) and single deletes 79 (59-79). One object a request, as rclone
+sends them, S3 took 950 a second from a single process without a throttle, so on AWS Rayferry now
+sends each object a request of its own, 64 at once a task. S3 still throttled some of them near
+3,000 a second, after which Rayferry sent fewer for a while. That pause pays for itself: in three
+rounds taking turns, deleting as listed took 46 seconds each time with S3's estimate cut to 0.7 of
+itself on a throttle, as Rayferry does, 45 to 46 cut to 0.85, and 46 to 92 not cut at all. On 19 December rclone took 40 seconds
+(39-40), Rayferry with batches 65 (63-105), and s5cmd's `rm` with 256 workers 108 (56-118).
+On 22 December, with each request to S3 sent once and an object S3 throttled sent once more within
+a second, Rayferry took 45 seconds (44-46) in five rounds, and rclone 40 (39-41) in three rounds
+earlier that day. Sent once and left to the run when throttled, Rayferry took 48 (45-49).
 
 ### Hashing every file
 
@@ -464,16 +489,18 @@ copy s3sync, JuiceFS and s5cmd were, with s3sync among the quickest in both.
 
 Among the other jobs, s5cmd on every machine put files on their disks faster than `rayferry stage`:
 4.4 times as fast for 10,000 small files on each, and 1.3 times for 168 GB on each. rclone deleted
-100,000 small objects 1.6 times as fast, one object a request without a condition, where S3
-throttled Rayferry's deletes of the version each had when listed. On large files rclone hashed and
-checked a few percent faster; both were held by the network. And under a tree of folders Rayferry
-lists S3 about one page at a time: 100,000 keys in 100 folders took it 10 to 12 seconds, a large
-part of every job on 100,000 small files above.
+100,000 small objects 1.3 times as fast, one object a request without a condition, where S3
+throttled some of Rayferry's deletes, each of the version listed, near 3,000 a second. On large
+files rclone hashed and checked a few percent faster; both were held by the network. And at the commits these races ran,
+Rayferry listed a tree of folders on S3 slowly: 100,000 keys in 100 folders took it 10 to 12
+seconds, though work starts on the first files while the rest are listed.
 
 Rayferry is for copies inside a store, on one machine or many, for files over 5 GB, and for sets
 that mix a million small files with huge ones, without working out settings for each. Of the other
-jobs, it is for those that work on what is in the files, such as converting, compacting, running a
-function and hashing, and for checks and changes of storage class over many objects.
+jobs, it is for those done a whole file at a time, such as converting, compacting, running a
+function and hashing, and for checks and changes of storage class over many objects. For work on
+the rows inside files, such as transforms across files, joins, batch inference and feeding
+training, use Ray Data, which can read what Rayferry wrote.
 
 ## How we measured
 

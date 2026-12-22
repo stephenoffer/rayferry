@@ -92,7 +92,9 @@ class State:
         run = self.read_json("run.json") or {}
         ours = (run.get("src"), run.get("dst"), run.get("stores", [*stores])) == (
             src, dst, [*stores])
-        self.resumed = ours and not run.get("finished") and run.get("options") == options
+        same = ours and run.get("options") == options
+        self.resumed = same and not run.get("finished")
+        self.again = same and bool(run.get("finished"))  # this run, done before: unpack's archives
         if self.resumed:
             self.run = run
             self.run["attempt"] += 1
@@ -136,6 +138,17 @@ class State:
                 f"{name} in the state directory {redact(self.store.spec.uri)} is damaged ({exc}). "
                 "Restore it, or delete the directory to start afresh: finished files are still "
                 "skipped, but uploads left open there are no longer known") from exc
+
+    def read_table(self, name: str) -> list[dict[str, Any]]:
+        """Its rows; none if it is missing, or cannot be read: what they would spare is done
+        again."""
+        try:
+            data = patiently(self.store, self.store.read, name, 0, None, None)[0]
+            return pq.read_table(io.BytesIO(data)).to_pylist() if data else []
+        except Exception as exc:
+            if self.store.classify(exc).kind is not Kind.NOT_FOUND:
+                log.warning("ignoring %s in the state directory: %s", name, exc)
+            return []
 
     def _write(self, name: str, data: bytes, dry: bool = False) -> None:
         if self.readonly and not dry:
