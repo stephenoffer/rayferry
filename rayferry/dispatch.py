@@ -73,6 +73,7 @@ from rayferry.worker import run_unit
 log = logging.getLogger("rayferry")
 TARGET = 5.0  # seconds per unit; shrinks to 0.5 s over the last 10% of the work
 STALLED = 10.0  # seconds past twice its prediction: a unit through the nodes has stalled
+QUIET = 3.0  # seconds a node has moved next to nothing while it runs units: they have stalled
 # Requests a second to start from, (reads, writes). S3's are what it documents one key prefix to
 # serve at least; it is asked for less when it answers SlowDown, and for more while it does not.
 # A Lambda function runs 1,000 at once by default: a thousand a second of runs near a second.
@@ -452,7 +453,12 @@ class Dispatcher:
         Through the nodes a twin takes the network from first tries, so one merely late waits
         for the last 5%; one stalled STALLED s more sends nothing, and has its twin as soon as
         everything has been sent. On eight machines units stalled for 50 to 95 s were sent again
-        only at 5%, and the copy ended 5 to 20 s after the rest."""
+        only at 5%, and the copy ended 5 to 20 s after the rest.
+
+        A unit sent while the cards were full is predicted to take long, and one that stalls
+        then never looks late. Between two network stores the node's own counters say so: once
+        everything has been sent, a unit on nodes that have moved next to nothing for QUIET s
+        has stalled. One such ran alone for 8 s at the end of a 110 s run."""
         stores = self.route.copy and not self.cfg.dst_dirs
         alone = len(self.nodes) < 2  # a twin there has its own process, so its own connections
         if self.listing.busy or (alone and not stores) or self.route.rename:
@@ -463,7 +469,9 @@ class Dispatcher:
         slack = 1.0 if late else STALLED
         # One that is done is here still because its original hangs, and has been beaten.
         hung = [f for f in {id(f): f for f in self.flights.values()}.values()
-                if f.done or now - f.sent > 2 * f.unit.predicted + slack]
+                if f.done or now - f.sent > 2 * f.unit.predicted + slack or (
+                    all(n.quiet >= QUIET for n in f.refs.values()) and self.route.src_net
+                    and self.route.dst_net and not self.route.copy and self._all_sent())]
         for flight in hung:
             parts = flight.unit.queue == RANGE and stores
             files = flight.unit.queue < RANGE and not flight.unit.no_clobber
