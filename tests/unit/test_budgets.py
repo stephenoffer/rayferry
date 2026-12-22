@@ -15,11 +15,11 @@ from ray.exceptions import OutOfMemoryError
 from rayferry import cluster, listing, transfer
 from rayferry.backends.base import Caps, GiB, MiB, TiB
 from rayferry.cluster import Node, NodeInfo, new_node
-from rayferry.dispatch import Dispatcher, Flight
+from rayferry.dispatch import QUIET, Dispatcher, Flight
 from rayferry.meta import FileMeta, OpResult, Outcome, Spec, Stats, UnitResult
 from rayferry.model import Model
 from rayferry.packer import RANGE, STREAM_CHUNK, Route, memory_for, threads_in
-from rayferry.probe import Preflight
+from rayferry.probe import Counters, Preflight
 from rayferry.scan import ScanConfig, Work
 from rayferry.state import State
 
@@ -337,6 +337,42 @@ def test_one_machine_sends_stuck_copies_again_itself(sim: Sim, copy: bool) -> No
         d._speculate(1e6)
     assert sent == ([late, late] if copy else [late])
     assert d.nodes["0"].running == len(sent)
+
+
+def test_a_node_counts_how_long_it_has_moved_next_to_nothing() -> None:
+    node = new_node(NodeInfo("n", 32, GiB, ""), None, Preflight(ok=True, mem_limit=GiB))
+
+    def read(t: float, moved: int) -> None:
+        node.absorb(Counters(t, moved, moved, 0, 0, 0.0, 0, 0, GiB, 0, 0))
+
+    read(0, 0)
+    read(1, 10**9)
+    assert node.quiet == 0
+    read(2, 10**9)
+    read(3.5, 10**9 + 1000)
+    assert node.quiet == 2.5
+    read(4, 2 * 10**9)
+    assert node.quiet == 0
+
+
+def test_a_unit_on_a_node_that_moves_nothing_has_a_twin_once_all_is_sent(sim: Sim) -> None:
+    """The last unit of a 110 s run, sent while the cards were full, was predicted to take 21 s
+    and stalled: it ran alone for 8 s and never looked late. Its node moved nothing."""
+    d, sent = sim(nodes=2)
+    d.plan.add(small(10, MiB))
+    d._share()
+    d._fill(1.0)
+    for q, n in enumerate(d.plan.queues.count):
+        d.plan.queues.take(q, n)
+    first = len(sent)
+    assert first and d._all_sent() and d.ledger.remaining_fraction() == 1.0
+    soon = max(f.sent for f in sent) + 1.0  # late by no prediction
+    d._speculate(soon)
+    assert len(sent) == first
+    d.nodes["0"].quiet = QUIET
+    d._speculate(soon)
+    on_0 = [f for f in sent[:first] if d.nodes["0"] in f.refs.values()]
+    assert on_0 and sent[first:] == on_0
 
 
 def test_a_twin_waits_while_the_store_is_at_its_limit(sim: Sim) -> None:
