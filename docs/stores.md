@@ -80,6 +80,21 @@ rayferry copy /mnt/data az://container/data \
 
 Azure support is tested against the Azurite emulator, not yet against Azure itself.
 
+## Local and network disks
+
+| Option | Default | Meaning |
+|---|---|---|
+| `fsync` | `true` | Wait for the disk before a file counts as copied, and for each folder's entries after a unit. |
+
+With `--dst-opt fsync=false`, Rayferry leaves both to the page cache, as `cp` and JuiceFS do, and a
+copy to a fast disk ends sooner. A file still appears under its name only once every byte is
+written. But after a power loss or a kernel crash, a file can be there at its full size without its
+bytes, and a rerun would take it for copied: after one, run again with `--overwrite always`.
+
+`--verify checksum` then reads each file back from the page cache, so it checks what was written,
+not what is on the disk. A `move`, or `compact --replace`, refuses `fsync=false`: it deletes each
+source once it's copied, and a crash would lose both.
+
 ## fsspec stores
 
 Options are passed to the filesystem as they are. `NAME_env=VAR` passes the value of environment

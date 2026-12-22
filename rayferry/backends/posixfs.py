@@ -29,6 +29,7 @@ from rayferry.backends.base import (
     classify_os,
     delete_aside,
     delete_each,
+    flag,
     hidden,
     join,
     option,
@@ -218,9 +219,13 @@ def _ranges(names: list[str], limit: int) -> list[tuple[str, ...]]:
 
 class Posix:
     def __init__(self, spec: Spec) -> None:
-        check_options(spec, frozenset())
+        check_options(spec, frozenset({"fsync"}))
         scheme, netloc, path = split_uri(spec.uri)
         self.spec = spec
+        # fsync=false: no waiting for the disk, as JuiceFS and the page cache do. A power loss or
+        # a kernel crash can then leave a file of the right size without its bytes, which a
+        # rerun takes for done: after one, run again with --overwrite always.
+        self.durable = flag(spec, "fsync", default=True)
         self.root = os.path.abspath(path if scheme == "" else "/" + join(netloc, path))
         self.endpoint, self.prefix = f"file://{self.root}", self.root
         self.symlinks = option(spec, "symlinks", "follow")
@@ -416,7 +421,7 @@ class Posix:
             for piece in pieces:
                 (_write_holes if meta.sparse else _write_all)(fd, piece, at)
                 at += len(piece)
-            os.fsync(fd)
+            self._sync(fd)
             want = crc()
             if want is not None and _crc_of(fd, 0, at) != want:
                 raise ChecksumMismatch(rel)
@@ -433,7 +438,14 @@ class Posix:
     def mkdir(self, rel_dir: str) -> None:
         os.makedirs(self.path(rel_dir), exist_ok=True)
 
+    def _sync(self, fd: int) -> None:
+        if self.durable:
+            os.fsync(fd)
+
     def flush(self) -> None:
+        if not self.durable:  # the directories' entries are left to the page cache too
+            self._dirs.clear()
+            return
         for d in list(self._dirs):
             with contextlib.suppress(FileNotFoundError):  # deleted since, with what was in it
                 fd = os.open(d, os.O_RDONLY)
@@ -452,7 +464,7 @@ class Posix:
                      0o600)
         try:
             os.ftruncate(fd, meta.size)
-            os.fsync(fd)  # the size, once: each part then writes only its own bytes to disk
+            self._sync(fd)  # the size, once: each part then writes only its own bytes to disk
         finally:
             os.close(fd)
         return upload_id
@@ -476,7 +488,8 @@ class Posix:
             for piece in pieces:
                 _write_holes(fd, piece, at)
                 at += len(piece)
-            _sync_part(fd, offset, size, self.network)
+            if self.durable:
+                _sync_part(fd, offset, size, self.network)
         finally:
             os.close(fd)
         return str(number)
@@ -489,7 +502,7 @@ class Posix:
         tmp = self._tmp(final, upload_id)
         fd = os.open(tmp, os.O_RDONLY)
         try:
-            os.fsync(fd)  # quick: the parts are on disk already, and this empties the drive's cache
+            self._sync(fd)  # quick: the parts are on disk already; this empties the drive's cache
             if crc is not None and _crc_of(fd, 0, meta.size) != crc:
                 raise ChecksumMismatch(rel)
         finally:
@@ -524,7 +537,7 @@ class Posix:
             try:
                 os.ftruncate(dfd, meta.size)
                 _kernel_copy(sfd, dfd, 0, meta.size, 0)
-                os.fsync(dfd)
+                self._sync(dfd)
             except BaseException:
                 os.unlink(tmp)
                 raise
@@ -549,7 +562,8 @@ class Posix:
             dfd = os.open(self._tmp(self.path(rel), upload_id), os.O_WRONLY)
             try:
                 _kernel_copy(sfd, dfd, start, end, start)
-                _sync_part(dfd, start, end - start, self.network)
+                if self.durable:
+                    _sync_part(dfd, start, end - start, self.network)
             finally:
                 os.close(dfd)
             if version and _version(os.fstat(sfd)) != version:
