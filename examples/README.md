@@ -16,7 +16,7 @@ a laptop with no cloud account.
 | [`stage_everywhere.py`](stage_everywhere.py) | Copying a model or dataset onto every node's own disk, and how each node did |
 | [`compact_small_files.py`](compact_small_files.py) | Joining each folder's small Parquet files into fewer, bigger ones, and counting the rows on both sides |
 | [`pack_for_training.py`](pack_for_training.py) | Packing training files into WebDataset shards, then reading one file back with a single ranged read |
-| [`invoke_lambda.py`](invoke_lambda.py) | An AWS Lambda function written for S3 Batch Operations, on every object under a prefix (needs a bucket and a function) |
+| [`invoke_lambda.py`](invoke_lambda.py) | An AWS Lambda function written for S3 Batch Operations, on every object under a prefix: on Lambda, or with [`batch_handler.py`](batch_handler.py) on the cluster itself (needs a bucket) |
 | [`restore_then_copy.py`](restore_then_copy.py) | Asking for archived objects back, then copying each out once it is readable (needs a bucket) |
 | [`delete_old_files.py`](delete_old_files.py) | Deleting files older than an age, after counting them and asking |
 | [`ray_job.sh`](ray_job.sh) | Submitting a copy to a Ray cluster from outside it |

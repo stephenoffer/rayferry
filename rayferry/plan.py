@@ -100,6 +100,11 @@ class Plan:
     def empty(self) -> bool:
         return not self.waits() and not self.deletes and not self.gathered
 
+    def to_delete(self) -> int:
+        """Files waiting to be deleted, batched or not."""
+        return len(self.deletes) + sum(len(op.spent) for op in self.queues.meta
+                                       if op.kind is OpKind.DELETE)
+
     # -- adding work -------------------------------------------------------------------------
 
     def whole_kind(self) -> OpKind:
@@ -113,6 +118,12 @@ class Plan:
                 self.ledger.planned(f)
             if r.job == "restore":
                 self.queues.push(Op(OpKind.RESTORE, f))
+                continue
+            if r.job == "delete":  # as it is listed, in batches as a move's sources are
+                if f.version is None:
+                    self.ledger.settled(f, "failed", UNVERSIONED)
+                else:
+                    self.deletes.append(f)
                 continue
             if r.job in MAPS:
                 self._add_map(f)
@@ -630,8 +641,14 @@ class Plan:
         elif r.outcome is Outcome.DONE:
             self.ledger.counts["deleted"] += len(op.spent) - len(r.kept)
             kept = dict(r.kept)
-            if self.listed:
+            if self.listed:  # rayferry delete: what went is done, and what stayed is not to do
                 self.ledger.removed.add(*({"rel": f.rel} for f in op.spent if f.rel not in kept))
+                for f in op.spent:
+                    if f.rel in kept:
+                        self.ledger.planned(f, -1)
+                    else:
+                        self.ledger.moved(f.size)
+                        self.ledger.finished(f)
             for rel, why in kept.items():
                 if why != NO_COPY:
                     self.ledger.record(rel, "delete-failed", why)
@@ -645,6 +662,8 @@ class Plan:
         else:
             for f in op.spent:
                 self.ledger.record(f.rel, "delete-failed", r.detail)
+                if self.listed:
+                    self.ledger.planned(f, -1)
 
     def _undeleted(self, op: Op, r: OpResult) -> None:
         """Brought back, or not, and why."""

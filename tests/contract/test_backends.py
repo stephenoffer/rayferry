@@ -18,6 +18,7 @@ import uuid
 from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
+from typing import Any, cast
 
 import google_crc32c
 import pytest
@@ -378,6 +379,20 @@ def test_ranged_listing(store: Backend) -> None:
     assert [f.rel for f in store.list_range("k3", "k6", 100)[0]] == ["k4", "k5", "k6"]
     page, more = store.list_range("", None, 4)
     assert len(page) == 4 and more
+
+
+@every("seekable")
+def test_the_folders_past_a_key_are_named(store: Backend) -> None:
+    """Where a listing splits the rest of a range: the folders whose names sort after a key.
+    Not the folder that holds the key, though a/0/y in it sorts after a/0/x: S3 and both local
+    servers leave it out, and GCS, whose start_offset takes it in, has it dropped."""
+    for key in ("a/0/x", "a/0/y", "a/1/x", "a/2/x", "b/0/x", "c"):
+        put(store, key, b"x")
+    folders = cast(Any, store).folders_after  # only stores listed by range have it
+    assert folders("a", "a/0/x") == ["a/1/", "a/2/"]
+    assert folders("a", "a/1/x") == ["a/2/"]
+    assert folders("", "a/1/x") == ["b/"]
+    assert folders("b", "b/0/x") == []
 
 
 @every()

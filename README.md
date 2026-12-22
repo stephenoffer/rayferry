@@ -108,7 +108,8 @@ fast as rclone.
 - `rayferry stage` puts a model or dataset on every node's own disk, and a rerun copies only what
   a node lacks.
 - `rayferry map --lambda` runs an AWS Lambda function written for S3 Batch Operations on every
-  object, with no Batch Operations job to set up.
+  object, with no Batch Operations job to set up. Give it the handler instead of the ARN and it
+  runs on your cluster's own machines, with no Lambda bill.
 - `rayferry sync` mirrors a folder, and `--dry-run` shows what it would delete first.
 - `rayferry unpack` turns tar and zip archives back into files, and `undelete` brings back deleted
   objects where the store keeps them.

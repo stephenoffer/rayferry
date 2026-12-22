@@ -32,6 +32,7 @@ from rayferry.worker import patiently
 BUDGET = 20_000  # keys one task lists before handing the rest back
 FIRST = 1_000  # what the first task lists: one page, so that copying begins at once
 GROW = 4  # what is handed back is listed with this many times the budget, up to BUDGET
+FOLDERS = 64  # most folder names one split of a range uses, spread over those found
 LEAP = 999  # keys listed at a time beside a source page: one request, on S3 and on GCS
 CLOCK_SLACK = 5.0  # seconds that the clocks of two stores, and of the driver, may differ
 WALK_CHUNK = 16  # directories handed to one follow-up task
@@ -144,6 +145,62 @@ def pieces(first: str, last: str, hi: str | None, n: int = 16) -> list[tuple[str
             edges.append(s)
     bounds: list[str | None] = [*edges[1:], hi]
     return list(zip(edges, bounds, strict=True))
+
+
+def beyond(b: Backend, last: str) -> set[str]:
+    """The folders past last under each folder that holds it, one request a level, where the
+    store can name them. folders_after(rel_dir, after): the folders directly under rel_dir whose
+    names, ending in "/", sort after `after`, as many as one request returns. S3 and GCS have it."""
+    found, rel_dir, ask = set[str](), parent(last), getattr(b, "folders_after", None)
+    while ask is not None:
+        found.update(patiently(b, ask, rel_dir, last))
+        if not rel_dir:
+            break
+        rel_dir = parent(rel_dir)
+    return found
+
+
+def by_folder(first: str, last: str, hi: str | None,
+              found: set[str]) -> list[tuple[str, str | None]]:
+    """(last, hi] split as pieces() splits it, and also at the folders found past last. With keys
+    numbered within folders, as in tiny/0012/0012345.bin, a page shows no density past its own
+    folder, so the last piece held the rest, and one task listed it page by page while the
+    others found nothing. The names only divide the range, so whatever they are, every key is
+    still listed once."""
+    edges = sorted({lo for lo, _ in pieces(first, last, hi)}
+                   | set(few(sorted(f for f in found if f > last and (hi is None or f < hi)))))
+    return list(zip(edges, [*edges[1:], hi], strict=True))
+
+
+def cut_off(b: Backend, files: list[FileMeta], end: str | None,
+            found: set[str] | None) -> list[str]:
+    """Files of a page with a folder of the same name past where the page ends: "a", where "a/b"
+    is listed by another page. A file and its folder on one page are told apart there, and these
+    must be too. Only a name the end begins with can be one, and few pages hold one. found: the
+    folders past the end, if they were asked for; if not, they are asked for under each name."""
+    ask = getattr(b, "folders_after", None)
+    if end is None or ask is None:
+        return []
+    near = sorted({f.rel for f in files if end.startswith(f.rel) and not f.rel.endswith("/")
+                   and end[len(f.rel):len(f.rel) + 1] <= "/"})
+    return [rel for rel in near
+            if f"{rel}/" in (found if found is not None else patiently(b, ask, parent(rel), rel))]
+
+
+def few(folders: list[str]) -> list[str]:
+    """At most FOLDERS of these, evenly spread: ten thousand small folders made as many tasks,
+    where a range across a hundred of them lists in a few requests."""
+    return folders[::-(-len(folders) // FOLDERS)] if folders else []
+
+
+def folder_first(b: Backend, work: Work, hi: str | None) -> list[str]:
+    """The folders of a range that begins at a folder (or at the root), at most FOLDERS of them,
+    to hand out before listing a key: a range across a whole folder tree, such as tiny/ with its
+    45 folders, listed 4,000 keys before it split. Empty if the store cannot say."""
+    ask = getattr(b, "folders_after", None)
+    if ask is None or not (work.lo == "" or work.lo.endswith("/")):
+        return []
+    return few([f for f in patiently(b, ask, work.lo[:-1], work.lo) if hi is None or f < hi])
 
 
 def to_table(files: list[FileMeta]) -> pa.Table:
@@ -261,6 +318,23 @@ def reaches(rel_dir: str, cfg: ScanConfig) -> bool:
                             for b in begin)
 
 
+def purged(files: list[FileMeta], cfg: ScanConfig) -> tuple[list[FileMeta], list[tuple[str, str]]]:
+    """rayferry delete: of a page, the files to delete, which the filters select, and those it
+    leaves, with why. An archived object is deleted as any other; a link (never what it leads
+    to), a FIFO and the like stay, and a folder that cannot be read is all left."""
+    doomed, left = list[FileMeta](), list[tuple[str, str]]()
+    for f in files:
+        if f.special and f.rel.endswith("/"):  # a folder whose files are not listed
+            if reaches(f.rel.rstrip("/"), cfg):
+                left.append((f.rel, f.special))
+        elif wanted(f.rel, cfg) and fits(f, cfg):
+            if f.special and f.special != "archived":
+                left.append((f.rel, f.special))
+            else:
+                doomed.append(f)
+    return doomed, left
+
+
 def refused(f: FileMeta, cfg: ScanConfig) -> str:
     """Why a file that has changed since it was listed is not to be copied any more, or ""."""
     return _problem(f, cfg, set()) or ("" if fits(f, cfg) else FILTERED)
@@ -316,6 +390,12 @@ class _Collector:
         self.info.listed += sum(not _ours(f.rel) for f in src)
         if cfg.files is not None:
             self.info.found += [f.rel for f in src if f.rel in cfg.files]
+        if cfg.purge:
+            doomed, left = purged(src, cfg)
+            self.info.special += left
+            for f in doomed:
+                (self.info.large if f.size >= LIMITS[-1] else self.small).append(f)
+            return
         for f in sorted(src, key=lambda m: m.rel):
             if f.special and f.rel.endswith("/"):  # a folder whose files are not listed
                 if reaches(f.rel.rstrip("/"), cfg):
@@ -396,7 +476,7 @@ class _Collector:
 
 class Page(NamedTuple):
     files: list[FileMeta]
-    dirs: list[str]  # walking: the subdirectories
+    dirs: list[str]  # walking: the subdirectories; by range: files named as folders past it
     at: str = ""  # walking: the directory
     part: bool = False  # walking: only some of its files, perhaps of very many
 
@@ -453,11 +533,20 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
         yield Page([found] if found else [], [], part=True)
         return
     if work.ranged:
-        files, more = patiently(b, b.list_range, work.lo, work.hi, work.budget)
-        if more:
+        if folders := ([] if cfg.single else folder_first(b, work, work.hi)):
+            # Handed back, so with more budget: a folder of exactly one budget of keys filled it,
+            # could not tell it had ended, and split what was left into tasks that found nothing.
             left += [Work(lo=lo, hi=hi, ranged=True, budget=more_budget)
-                     for lo, hi in pieces(files[0].rel, files[-1].rel, work.hi)]
-        yield Page(files, [])
+                     for lo, hi in zip(folders, [*folders[1:], work.hi], strict=True)]
+            work = replace(work, hi=folders[0])  # what lies before the first of them
+        files, more = patiently(b, b.list_range, work.lo, work.hi, work.budget)
+        found = beyond(b, files[-1].rel) if more else None
+        if found is not None:
+            left += [Work(lo=lo, hi=hi, ranged=True, budget=more_budget)
+                     for lo, hi in by_folder(files[0].rel, files[-1].rel, work.hi, found)]
+        named = cfg.dst_dirs and not cfg.single  # only where a folder and a file share a name
+        yield Page(files, cut_off(b, files, files[-1].rel if more else work.hi, found) if named
+                   else [])
         return
     stack, listed, deadline = list(work.dirs), 0, time.monotonic() + 10.0
     rest = work.rest
@@ -483,6 +572,8 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
 def _beside(dst: Backend, page: Page, work: Work, cfg: ScanConfig) -> list[FileMeta]:
     """The destination's side of a source page, by the cheapest means the store offers. Files
     that cannot be written there are only reported: looking for some of their names fails."""
+    if cfg.purge:  # a delete writes nothing
+        return []
     if cfg.alone:  # each output is of many files, or many of one: its run looks for it
         return []
     files = {f.rel: f for f in page.files if wanted(f.rel, cfg) and not _problem(f, cfg, set())}

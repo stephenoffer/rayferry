@@ -161,7 +161,8 @@ def test_tags_are_read_with_a_file_and_written_with_it() -> None:
 def test_a_delete_of_many_has_the_checksum_its_store_knows(
         aws: bool, monkeypatch: pytest.MonkeyPatch) -> None:
     """Stores made before S3 took CRCs refuse a list without Content-MD5, so no move or sync to
-    one could start. AWS gets what botocore sends."""
+    one could start. AWS gets what botocore sends, in the batch only undelete sends it: a
+    delete there is a request a key."""
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "k")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "s")
     monkeypatch.delenv("AWS_ENDPOINT_URL", raising=False)
@@ -174,7 +175,8 @@ def test_a_delete_of_many_has_the_checksum_its_store_knows(
         return AWSResponse(request.url, 200, {}, raw)
 
     store.client.meta.events.register("before-send.s3.DeleteObjects", answer)
-    assert store.delete({"a": None, "b": None}) == {}
+    asked = store.undelete({"a": "1", "b": "2"}) if aws else store.delete({"a": None, "b": None})
+    assert asked == {}
     md5 = base64.b64encode(hashlib.md5(sent[0].body).digest())
     found = sent[0].headers.get("Content-MD5")
     assert found is None if aws else (found.encode() if isinstance(found, str) else found) == md5

@@ -318,7 +318,7 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     """Give a file to the map's function. Bytes it returns are written as the file's output;
     anything else but None is kept, as text, for results.parquet."""
     job = cast(MapJob, x.unit.map)
-    if job.remote:
+    if job.invoked:
         return _invoke(i, f, job, x)
     if op.members:
         return _gather(i, op, f, x, job)
@@ -506,12 +506,18 @@ def _lines(x: Ctx, f: FileMeta, start: int, end: int, most: int) -> bytes | None
 
 
 def _invoke(i: int, f: FileMeta, job: MapJob, x: Ctx) -> OpResult:
-    """Give an object to a Lambda function, as S3 Batch Operations would. A TemporaryFailure
-    is tried again later; a PermanentFailure, or the function raising, fails the object."""
-    fn = maps.lambda_for(cast(str, job.fn))
+    """Give an object to a Lambda function, or to its handler here, as S3 Batch Operations
+    would. A TemporaryFailure is tried again later; a PermanentFailure, or the function raising,
+    fails the object."""
+    fn = maps.lambda_for(cast(str, job.fn)) if job.remote else maps.Handler(job)
     src = cast(Any, x.src)  # S3: other stores are refused before the run
-    code, text = x.meter.timed(fn, "w", f.type_key, f.size, fn.invoke, src.bucket,
-                               src.key(f.rel), dict(job.args), job.run)
+    try:
+        code, text = x.meter.timed(fn, "w", f.type_key, f.size, fn.invoke, src.bucket,
+                                   src.key(f.rel), dict(job.args), job.run)
+    except PhaseError as err:  # a handler run here may ask, as a map's function may
+        if isinstance(err.__cause__, maps.TryAgain):
+            return OpResult(i, Outcome.RETRY, f"the function asked to try again: {err.__cause__}")
+        raise
     if code == "Succeeded":
         return OpResult(i, Outcome.DONE, attrs=(("result", text[:RESULT_MOST]),))
     if code == "TemporaryFailure":

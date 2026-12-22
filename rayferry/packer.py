@@ -117,7 +117,8 @@ class Route:
     rename: bool  # same-filesystem rename (moves only)
     caps: Caps  # destination limits
     piped: bool = False  # reads go to their writes as they arrive (rayferry.pipe)
-    job: str = "copy"  # or "check" (both ends are read) or "hash" (the source is): no writes
+    job: str = "copy"  # or "check" (both ends are read), "hash" (the source is) or "delete": no
+    # writes
     algos: tuple[str, ...] = ()  # hash: the digests to make
     restore: tuple[int, str] = (0, "")  # restore: days readable, and the tier
     map: MapJob | None = None  # map, apply and lambda: what each file is given to
@@ -272,10 +273,11 @@ UNPACKED = 256 << 10  # the size an archive's files are guessed at, to count the
 def map_cost(size: int, tkey: str, route: Route, model: Model, n: int = 1) -> OpCost:
     """A file given to a map's function: read whole, the function run on it in the thread, and
     what it returns written. A group's n files are read READERS at a time, and an archive's
-    files written so. A Lambda function is one request, and moves nothing here."""
+    files written so. A Lambda function, or its handler here, is one request, and moves nothing
+    itself: what a handler reads and writes, it times."""
     job = route.map
     assert job is not None
-    if job.remote:
+    if job.invoked:
         t, c = model.predict(job.endpoint, "w", tkey, size)
         return t, c, 0, 0, ((f"{job.endpoint}|w", 1),)
     out, held = model.map_ratios(job.endpoint, min(queue_of(size), len(LIMITS) - 1))
@@ -296,7 +298,8 @@ def hash_key(tkey: str, algos: tuple[str, ...]) -> str:
     return f"{tkey}#{'+'.join(algos)}"
 
 
-ONE_SIDED = ("hash", "restore", "apply", "lambda")  # jobs that write nothing at the destination
+ONE_SIDED = ("hash", "restore", "apply", "lambda", "delete")  # jobs that write nothing at the
+# destination
 MAPS = ("map", "apply", "lambda")  # rayferry map: to a destination, or results alone, or Lambda
 MAP_MOST = GiB  # a larger file is more than a unit's memory budget holds, read whole
 

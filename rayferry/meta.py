@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
 
+WORKER_LOGS = "RAYFERRY_WORKER_LOGS"  # "1": what Ray's workers print reaches the driver's stderr
+
 
 class Kind(StrEnum):
     """What went wrong, which decides whether retrying can help."""
@@ -212,10 +214,17 @@ class MapJob:
     name: str = ""  # its name, before -NNNNN
     unpacks: bool = False  # rayferry unpack: the function returns (name, bytes) for each file
     overwrite: str = "if-different"  # of a group's output: newer than its files is done
+    handler: bool = False  # fn is a Lambda function's handler, run here with Lambda's event
 
     @property
     def remote(self) -> bool:
         return isinstance(self.fn, str) and self.fn.startswith("arn:") and ":lambda:" in self.fn
+
+    @property
+    def invoked(self) -> bool:
+        """Each S3 object is given as S3 Batch Operations gives it: to a Lambda function, or to
+        its handler run here."""
+        return self.remote or self.handler
 
 
 @dataclass(slots=True)

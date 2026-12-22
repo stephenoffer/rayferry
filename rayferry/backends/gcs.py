@@ -163,6 +163,15 @@ class GCS:
                 self.bucket, prefix=f"{base}/", page_size=1000, retry=NO_RETRY)]
         return files, [p[len(root):].rstrip("/") for p in sorted(prefixes)], []
 
+    def folders_after(self, rel_dir: str, after: str) -> list[str]:
+        root = self._base()
+        found = self.client.list_blobs(self.bucket, prefix=self._base(rel_dir) or None,
+                                       delimiter="/", start_offset=root + after, page_size=1000,
+                                       retry=NO_RETRY)
+        page = next(found.pages, None)  # one request; the page's prefixes come with it
+        # start_offset includes the folder that holds `after`; S3's StartAfter leaves it out.
+        return sorted(q for p in (page.prefixes if page else ()) if (q := p[len(root):]) > after)
+
     def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
         root = self._base()
         # end_offset is exclusive, so ask for everything below hi's successor and stop past hi.
