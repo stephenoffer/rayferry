@@ -12,6 +12,7 @@ test_declared_capabilities checks the table against the backends themselves.
 
 from __future__ import annotations
 
+import gzip
 import os
 import uuid
 from collections.abc import Iterator
@@ -22,10 +23,11 @@ from typing import Any, cast
 import google_crc32c
 import pytest
 
-from rayferry import TransferError, transfer, undelete
+from rayferry import TransferError, pack, transfer, undelete, unpack
 from rayferry.backends import open_backend
 from rayferry.backends.base import CHANGED, Backend, MiB
 from rayferry.meta import FileMeta, Kind, Spec
+from rayferry.packer import LIMITS
 from rayferry.roots import RootLost
 from rayferry.state import State
 from rayferry.sync import lacking, still_there
@@ -184,6 +186,65 @@ def test_write_head_read_list(store: Backend) -> None:
     assert store.head("dir/missing") is None
 
 
+@every("multipart")  # a copy's preflight tries a multipart upload
+def test_a_file_from_a_disk_is_stored_as_the_type_its_name_says(store: Backend,
+                                                                 tmp_path: Path) -> None:
+    """Uploads from a disk carried no type, so S3 served every one as binary/octet-stream, and so
+    were the files that pack, unpack, convert and map write. Whole, empty and in parts alike."""
+    site, big = tmp_path / "site", tmp_path / "big"
+    site.mkdir()
+    big.mkdir()
+    (site / "index.html").write_text("<p>hello</p>")
+    (site / "empty.html").write_bytes(b"")
+    (site / "rows.csv.gz").write_bytes(gzip.compress(b"a,b\n1,2\n"))  # gzip's bytes, not a table
+    with open(big / "big.html", "wb") as f:  # copied in parts
+        f.truncate(LIMITS[-1])
+    there = dict(store.spec.options)
+    for folder in (site, big):
+        transfer(str(folder), store.spec.uri, dst_options=there,
+                 state_dir=str(tmp_path / f"state-{folder.name}"))
+
+    def kind(rel: str, end: int | None = None) -> str | None:
+        return store.read(rel, 0, end, None)[1].get("content_type")
+
+    kept = not store.caps.dirs  # a filesystem keeps no type: there the files come back bare
+    html, tar = ("text/html", "application/x-tar") if kept else (None, None)
+    assert [kind("index.html"), kind("empty.html"), kind("big.html", 1)] == [html] * 3
+    assert kind("rows.csv.gz") != "text/csv"
+    pack(str(site), f"{store.spec.uri}/packed", name="site", dst_options=there,
+         state_dir=str(tmp_path / "packing"))
+    assert kind("packed/site-000000.tar") == tar
+    unpack(f"{store.spec.uri}/packed", f"{store.spec.uri}/unpacked", src_options=there,
+           dst_options=there, state_dir=str(tmp_path / "unpacking"))
+    assert kind("unpacked/index.html") == html
+
+
+@every("multipart")  # a copy's preflight tries a multipart upload
+def test_headers_set_with_dst_opt_are_on_every_object(store: Backend, tmp_path: Path) -> None:
+    """aws --cache-control and --metadata, gcloud and azcopy have them: headers for every object
+    written, as a site's deploy sets. A copy inside the store keeps the source's own, so it
+    streams instead, or is refused if told always to copy inside."""
+    site = tmp_path / "site"
+    site.mkdir()
+    (site / "index.html").write_text("<p>hello</p>")
+    plain = dict(store.spec.options)
+    there = {**plain, "cache_control": "max-age=60", "meta.owner": "team"}
+    if store.caps.dirs:  # a filesystem keeps no headers, and says so
+        with pytest.raises(ValueError, match="has no option"):
+            transfer(str(site), store.spec.uri, dst_options=there, state_dir=str(tmp_path / "s0"))
+        return
+    transfer(str(site), f"{store.spec.uri}/a", dst_options=there, state_dir=str(tmp_path / "s1"))
+    got = store.read("a/index.html", 0, None, None)[1]
+    assert (got.get("cache_control"), got.get("meta:owner"), got.get("content_type")) == (
+        "max-age=60", "team", "text/html")
+    transfer(f"{store.spec.uri}/a", f"{store.spec.uri}/b", src_options=plain,
+             dst_options={**there, "cache_control": "no-cache"}, state_dir=str(tmp_path / "s2"))
+    assert store.read("b/index.html", 0, None, None)[1].get("cache_control") == "no-cache"
+    with pytest.raises(ValueError, match="server-side auto or never"):
+        transfer(f"{store.spec.uri}/a", f"{store.spec.uri}/c", src_options=plain,
+                 dst_options=there, server_side="always", state_dir=str(tmp_path / "s3"))
+
+
 @every()
 def test_empty_file(store: Backend) -> None:
     meta = put(store, "empty", b"")
@@ -323,8 +384,8 @@ def test_ranged_listing(store: Backend) -> None:
 @every("seekable")
 def test_the_folders_past_a_key_are_named(store: Backend) -> None:
     """Where a listing splits the rest of a range: the folders whose names sort after a key.
-    Not the folder that holds the key: S3, GCS and their local servers all leave it out, though
-    a/0/y in it sorts after a/0/x."""
+    Not the folder that holds the key, though a/0/y in it sorts after a/0/x: S3 and both local
+    servers leave it out, and GCS, whose start_offset takes it in, has it dropped."""
     for key in ("a/0/x", "a/0/y", "a/1/x", "a/2/x", "b/0/x", "c"):
         put(store, key, b"x")
     folders = cast(Any, store).folders_after  # only stores listed by range have it

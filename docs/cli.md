@@ -539,6 +539,8 @@ Where the store keeps what is deleted, [`undelete`](#undeleting) brings it back.
 |---|---|
 | `-q`, `--quiet` | No progress lines and no one-line summary. |
 | `-v`, `--verbose` | Log what the controller is doing every 30 seconds, and each estimate it lowers. |
+| `-vv` | Also show what the Ray workers print and log, which is otherwise dropped: warnings from the storage libraries, and errors raised in a task. It goes to stderr, so stdout still carries only JSON. A large run can print one line per problem. From Python, set `RAYFERRY_WORKER_LOGS=1` before the first run; Ray then prints what the workers print on your stdout. |
+| `--log-file PATH` | Also append the log to PATH. What the workers print reaches the terminal only, not the file. |
 | `--json-progress` | One line of JSON per second on stdout. `event` says what a line is: `progress`, or `summary` for the last one. |
 | `--version` | Print the version. |
 
@@ -551,6 +553,46 @@ archived object, a folder that can't be read, a name the destination can't take.
 links to folders or to nothing, FIFOs, sockets and devices don't count. Links to folders are never
 followed, so what is behind one isn't copied. Everything left out is in `failures.parquet`. `scan`
 copies nothing, so it exits 0 once the listing is done: check `status` in its summary instead.
+
+## Named stores
+
+Name a store once in `~/.config/rayferry/config.toml`, then use the name in place of its URI and
+options. The file can also be at `$XDG_CONFIG_HOME/rayferry/config.toml`, or wherever
+`RAYFERRY_CONFIG` points.
+
+```toml
+[stores.lake]
+uri = "s3://data-lake/events"
+region = "us-west-2"
+profile = "prod"
+
+[stores.scratch]
+uri = "/mnt/scratch"
+```
+
+```bash
+rayferry copy lake:2025/01 scratch:events/2025/01
+```
+
+`NAME:PATH` is the store's URI with PATH after it, and every key but `uri` is one of the store's
+options, as with `--src-opt` or `--dst-opt`. An option given on the command line wins over the
+file's. Only names in the file are expanded, so `s3://...` and local paths mean what they always
+did. A store without a `uri`, or a file that isn't TOML, stops the command with exit code 2.
+
+## Shell completion
+
+`rayferry completion SHELL` prints a completion script for bash, zsh or fish, built from the
+command's own options, so it lists whatever this version has. Load it in your shell's startup
+file:
+
+```bash
+eval "$(rayferry completion bash)"     # ~/.bashrc
+eval "$(rayferry completion zsh)"      # ~/.zshrc
+rayferry completion fish | source      # ~/.config/fish/config.fish
+```
+
+It completes the commands, each command's options, the values of options that take a fixed set,
+such as `--overwrite`, and local paths.
 
 ## State directory
 
