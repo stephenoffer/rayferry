@@ -873,7 +873,7 @@ class Dispatcher:
             if not self.stopping:
                 self._list()
                 if not self.listing.busy:  # the last files are in: pack and compact group them
-                    self.plan.all_listed()
+                    self.plan.all_listed(sum(n.cpu for n in self.nodes.values() if n.alive))
                 if not self.cfg.dry_run:
                     self._fill(now)
             if not self.nodes and not self.stopping:

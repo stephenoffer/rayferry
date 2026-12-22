@@ -294,7 +294,7 @@ def test_a_copy_ends_without_waiting_for_a_unit_whose_twin_is_done() -> None:
     waited for the request: 63 s for a copy that takes 18."""
     d, _ = learner()
     d.listing = SimpleNamespace(busy=False, running={})
-    d.plan, d.stopping = SimpleNamespace(empty=lambda: True, all_listed=lambda: None), ""
+    d.plan, d.stopping = SimpleNamespace(empty=lambda: True, all_listed=lambda cpus: None), ""
     stuck = Flight(cast(Any, None), cast(Any, None), 0.0)
     d.flights = {"ref": stuck}
     d.cfg = SimpleNamespace(dst_dirs=False)
@@ -316,10 +316,10 @@ def test_a_run_ends_by_stopping_beaten_units_but_not_the_probes(
     """A sync still needs its nodes after the run, to list and delete at the destination."""
     nodes = Nodes(monkeypatch, {"a": OK})
     d, _ = learner()
-    d.nodes, d.joining = {"a": SimpleNamespace(probe=nodes.probe("a"))}, {}
+    d.nodes, d.joining = {"a": SimpleNamespace(probe=nodes.probe("a"), alive=True, cpu=8)}, {}
     d.listing, d.phases = SimpleNamespace(busy=False, open=False, running={}, todo=[]), {}
     d.started = 0.0
-    d.plan, d.stopping = SimpleNamespace(empty=lambda: True, all_listed=lambda: None), ""
+    d.plan, d.stopping = SimpleNamespace(empty=lambda: True, all_listed=lambda cpus: None), ""
     d.cfg = SimpleNamespace(dst_dirs=False, dry_run=False)
     beaten = Flight(cast(Any, None), cast(Any, None), 0.0)
     beaten.done = True

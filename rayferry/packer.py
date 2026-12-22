@@ -455,9 +455,11 @@ class Queues:
         self.meta: deque[Op] = deque()
         self.open: dict[str, Large] = {}
         self._heap: list[tuple[int, str]] = []
+        self.most = 0  # bytes in the largest file ever queued
 
     def push(self, op: Op, front: bool = False) -> None:
         size = op_size(op)
+        self.most = max(self.most, size)
         q = min(queue_of(size), len(LIMITS) - 1)
         (self.files[q].appendleft if front else self.files[q].append)(op)
         self.count[q] += 1

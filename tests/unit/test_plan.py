@@ -84,6 +84,19 @@ def test_the_largest_files_go_first_once_less_waits_than_runs(setup: Setup) -> N
     assert [op_size(op) for op in queued(plan)] == [7 * MiB, 4 * MiB]
 
 
+def test_the_largest_files_go_first_once_one_would_take_half_the_time_left(
+        setup: Setup) -> None:
+    """At the most a core, or a connection, can go. A function on files of 16-256 MiB at 20
+    MB/s a core sent its largest from halfway, and they ran 15-20 s past the rest."""
+    plan = setup[0]
+    sizes = [20 * MiB, 200 * MiB, *[60 * MiB] * 10]  # 820 MiB
+    plan.add([FileMeta(f"f{i}", size, version="v") for i, size in enumerate(sizes)])
+    plan.all_listed(cpus=2)  # 411 MiB each to do: the largest takes under half the time left
+    assert [op_size(op) for op in queued(plan)] == sizes
+    plan.all_listed(cpus=3)  # 274 MiB each: it takes 73% of it
+    assert [op_size(op) for op in queued(plan)] == sorted(sizes, reverse=True)
+
+
 def test_a_source_without_a_version_is_copied_and_kept(setup: Setup) -> None:
     """A move could not tell whether what it would delete is what it copied."""
     plan, ledger, _, _ = setup
