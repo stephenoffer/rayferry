@@ -137,6 +137,17 @@ class State:
                 "Restore it, or delete the directory to start afresh: finished files are still "
                 "skipped, but uploads left open there are no longer known") from exc
 
+    def read_table(self, name: str) -> list[dict[str, Any]]:
+        """Its rows; none if it is missing, or cannot be read: what they would spare is done
+        again."""
+        try:
+            data = patiently(self.store, self.store.read, name, 0, None, None)[0]
+            return pq.read_table(io.BytesIO(data)).to_pylist() if data else []
+        except Exception as exc:
+            if self.store.classify(exc).kind is not Kind.NOT_FOUND:
+                log.warning("ignoring %s in the state directory: %s", name, exc)
+            return []
+
     def _write(self, name: str, data: bytes, dry: bool = False) -> None:
         if self.readonly and not dry:
             return

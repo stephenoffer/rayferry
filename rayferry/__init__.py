@@ -416,6 +416,8 @@ def map(
     Files are read whole: one over 1 GiB fails. Units are sized by what the function costs, as
     learned: its time and CPU, the bytes it returns, and the memory it holds, per byte. A rerun
     leaves files whose output is newer than they are; overwrite="always" does them all again.
+    With no dst, or a Lambda function, a run that stopped, run again, leaves the files it had
+    finished, unless they have changed; once a run has finished, the next does them all again.
 
     lambda_function: the ARN of a Lambda function, invoked once for each object of an S3 src
     with the event S3 Batch Operations sends (schema 2.0, one task, args as userArguments), so
@@ -664,7 +666,8 @@ def unpack(
     """Write every file of every tar archive (compressed or not) and zip archive under src to
     dst, under the archive's folder: a/b.tar's c/d.jpg to dst/a/c/d.jpg. Returns the run
     summary. An archive of any size streams through, its files written as they come; one of
-    them over 1 GiB fails the archive, and what came before it is written. A rerun unpacks
+    them over 1 GiB fails the archive, and what came before it is written. A run that stopped,
+    run again, leaves the archives it had finished; once a run has finished, the next unpacks
     every archive again.
     """
     from rayferry.meta import MapJob
@@ -915,9 +918,15 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         write=not (dry_run or reads))
     leaving: SystemExit | None = None
     try:
+        # A map's run is resumed only by the same job: another would take what it did for done.
+        job = {"job": repr((command, map_job.fn if isinstance(map_job.fn, str) else (
+            map_job.endpoint), map_job.args, map_job.suffix, map_job.swap, map_job.split,
+            map_job.gather, map_job.target, map_job.name, map_job.handler))} if mapping else {}
         state = State(where, redact(roots.src), redact(roots.dst),
-                      {"overwrite": overwrite, "verify": verify, "move": move}, dry_run,
+                      {"overwrite": overwrite, "verify": verify, "move": move, **job}, dry_run,
                       (source.endpoint, target.endpoint), dst_spec.options)
+        if mapping and not (state.resumed or dry_run):  # an earlier run's, which a resumed
+            state.write_parquet("results.parquet", b"")  # attempt of this one would read
         model = Model()
         if learned := state.read_json("profile.json", vital=False):
             model.load_json(learned)

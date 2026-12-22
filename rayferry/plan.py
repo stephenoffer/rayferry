@@ -73,6 +73,11 @@ class Plan:
         # rayferry map: a row a file done, with its output's name or what the function returned
         self.results = Rows("rel", "size", "mtime", "version", "output", "result",
                             types={"size": pa.int64(), "mtime": pa.float64()})
+        # Of unpack's archives, and the files of a map that writes nothing, those an earlier
+        # attempt of this run finished: no listing would find what they left.
+        self.done = {row["rel"]: row for row in state.read_table("results.parquet")} if (
+            state.resumed and (job := route.map) is not None and not job.gather and (
+                job.unpacks or not job.writes)) else {}
         # rayferry pack and compact: the files, until all are listed and can be grouped; then
         # each shard's files and where they begin, for index.parquet
         self.gathered: list[FileMeta] = []
@@ -165,6 +170,12 @@ class Plan:
         which it streams."""
         job = self.route.map
         assert job is not None
+        row = self.done.pop(f.rel, None)
+        if row and (row["size"], row["mtime"], row["version"]) == (f.size, f.mtime, f.version):
+            self.results.add(row)  # its row stays in results.parquet
+            self.ledger.planned(f, -1)
+            self.ledger.counts["same"] += 1
+            return
         if job.gather:  # its group is made in memory, as a map's file is read
             owed = self.owed.pop(f.rel, None)
             if owed is not None and list(owed) == [f.version, f.size]:

@@ -294,7 +294,7 @@ From Python, [`rayferry.map`](python-api.md) also takes the function itself, and
 | `--arg KEY=VALUE` | | A keyword argument for the function, as a string. Repeat it for more. |
 | `--suffix S` | | Added to each output's name: `a.csv` and `--suffix .gz` make `a.csv.gz`. |
 | `--replace-extension` | | The suffix takes the place of the name's extension, and of a compression extension after it: `a.csv.gz` and `--suffix .parquet` make `a.parquet`. Two files that would make one output are left out. |
-| `--overwrite if-different\|always\|never` | `if-different` | `if-different` leaves a file whose output is newer than it, so a rerun does only what changed since. `always` does every file again. A file with no output is done again by every run. |
+| `--overwrite if-different\|always\|never` | `if-different` | `if-different` leaves a file whose output is newer than it, so a rerun does only what changed since. `always` does every file again. A file with no output is done again by every run, but for one below. |
 | `--dst-opt KEY=VALUE` | | An option for the destination store. |
 | `--dry-run` | | List and count, and run nothing. |
 
@@ -305,6 +305,10 @@ returns per byte, which the write costs. And from each unit's peak memory it lea
 thread holds per byte it's given. A function that decodes images into pixels gets fewer threads
 a unit, and one that only uses CPU gets one thread a unit and a unit a core. Files over 1 GiB
 fail, as each is read whole.
+
+With no DST, nothing a listing would find shows what a run did. A run that stopped partway, run
+again, leaves the files it had finished, as its `results.parquet` lists them, unless they have
+changed since. Once a run has finished, the next does every file again.
 
 ### Lambda functions
 
@@ -324,8 +328,9 @@ cluster: its nodes only invoke.
 
 Invocations go at the rate the function takes. The run starts at 1,000 a second, slows down
 when Lambda answers `TooManyRequestsException`, and speeds up while it doesn't. A function that
-isn't there, or that the credentials may not invoke, stops the run. A rerun invokes every object
-again: give it `--files-from` with the failed ones to redo only those. Lambda bills each
+isn't there, or that the credentials may not invoke, stops the run. A run that stopped partway,
+run again, invokes only the objects it had not finished. Once a run has finished, the next
+invokes every object again: give it `--files-from` with the failed ones to redo only those. Lambda bills each
 invocation, and its run time.
 
 #### Running the handler on the cluster
@@ -413,7 +418,9 @@ devices in an archive are left out, and a file named twice is the last one, as `
 it. An archive of any size streams through, read 64 MiB at a time, and its files are written as
 they come, 16 at a time. Each of them is held whole while it is written: a file over 1 GiB fails
 the archive, as a name outside its folder (`../x`, `/etc/x`) does. The files before it are
-written, and nothing after. A rerun unpacks every archive again.
+written, and nothing after. A run that stopped partway, run again, leaves the archives it had
+finished, as its `results.parquet` lists them, and unpacks the rest. Once a run has finished,
+the next unpacks every archive again.
 
 `rayferry compact SRC DST` joins the files of each folder that are of one kind into fewer,
 in the same folder of DST. Each is named for its place and for the files in it, such as

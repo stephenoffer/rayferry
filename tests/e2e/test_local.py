@@ -618,6 +618,62 @@ def test_a_compact_rerun_keeps_every_row_once_as_files_come_and_go(tmp_path: Pat
     assert kept.read_text() == '{"from": "an earlier compact --replace"}\n'
 
 
+def noted(data: bytes, meta: Any, log: str) -> str:
+    """Writes down each file it is given."""
+    with open(log, "a") as f:
+        f.write(meta.rel + "\n")
+    return "seen"
+
+
+def also_noted(data: bytes, meta: Any, log: str) -> str:
+    return noted(data, meta, log)
+
+
+def test_a_stopped_map_resumes_and_another_function_starts_afresh(tmp_path: Path) -> None:
+    """With no destination only results.parquet says what a run did: run again after it
+    stopped, it did every file again, as a Lambda function would invoke every object again. Only
+    the same job is resumed, and only from what this run did."""
+    src, log, state = tmp_path / "src", tmp_path / "log", tmp_path / "state"
+    src.mkdir()
+    for i in range(40):
+        (src / f"f{i:02d}").write_bytes(b"x")
+    every = {f"f{i:02d}" for i in range(40)}
+
+    def run(fn: str, crash: bool = False) -> set[str]:
+        before = len(log.read_text().split()) if log.exists() else 0
+
+        def halt(p: dict[str, Any]) -> None:
+            if crash:
+                raise RuntimeError("stop")
+
+        try:
+            rayferry.map(str(src), fn=f"tests.e2e.test_local:{fn}", args={"log": str(log)},
+                         state_dir=str(state), progress=halt)
+            assert not crash
+        except RuntimeError:
+            assert crash
+        return set(log.read_text().split()[before:])
+
+    def stopped(keep: int) -> set[str]:
+        """The last run, as a run stopped after keep files leaves it."""
+        last = json.loads((state / "run.json").read_text())
+        del last["finished"]
+        (state / "run.json").write_text(json.dumps(last))
+        rows = pq.read_table(state / "results.parquet").slice(0, keep)
+        pq.write_table(rows, state / "results.parquet")
+        return set(rows.column("rel").to_pylist())
+
+    assert run("noted") == every
+    done = stopped(15)
+    assert run("noted") == every - done
+    assert {r["rel"] for r in pq.read_table(state / "results.parquet").to_pylist()} == every
+    stopped(15)
+    assert run("also_noted") == every  # another function: not that run resumed
+    assert run("noted") == every  # a new run, once the last finished
+    run("noted", crash=True)  # stopped before it wrote results of its own
+    assert run("noted") == every  # resumed: the run before's results are not what it did
+
+
 def test_map_of_a_function_keeps_what_it_returns(tmp_path: Path) -> None:
     """A function defined anywhere, shipped to the nodes; with no destination, what it
     returns is the result."""

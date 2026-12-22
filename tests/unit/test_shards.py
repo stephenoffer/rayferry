@@ -33,7 +33,7 @@ from rayferry.plan import TOO_BIG
 from rayferry.scan import ScanConfig, _beside
 from rayferry.shards import compact_groups, join, pack_groups, sample, tar, unpack
 from rayferry.worker import Ctx, Meter, Pace, TokenBucket
-from tests.unit.test_map import plan_of
+from tests.unit.test_map import ARN, HANDLER, WRITES, plan_of
 from tests.unit.test_pack import S3 as S3_CAPS
 
 PACK = MapJob("rayferry.shards:tar", "fn://rayferry.shards.tar", writes=True, gather="pack",
@@ -455,6 +455,42 @@ def test_an_archive_of_any_size_is_planned_and_held_to_a_window_and_its_files(
     assert not plan.ledger.failures.first
     [op] = plan.queues.take(plan.queues.count.index(1), 1)
     assert op_cost(op, plan.route, Model())[3] <= STREAM_CHUNK + MAP_MOST
+
+
+def queued(plan: Any) -> list[Op]:
+    return [op for i, n in enumerate(plan.queues.count) if n for op in plan.queues.take(i, n)]
+
+
+@pytest.mark.parametrize(("job", "kind", "left"), [
+    (UNPACK, "map", True), (MapJob(WRITES.fn, WRITES.endpoint), "apply", True),
+    (MapJob(ARN, "lambda://tag-it"), "lambda", True), (HANDLER, "lambda", True),
+    (WRITES, "map", False)])
+def test_a_resumed_run_leaves_what_an_earlier_attempt_finished(
+        job: MapJob, kind: str, left: bool, tmp_path: Path) -> None:
+    """What they did leaves nothing a listing would find: an archive's files, a function's
+    results, a Lambda function's work. A file changed since is done again. A map that writes is
+    left to its listing, which finds its outputs."""
+    a, b, c = FileMeta("a", 10, mtime=1.0, version="v1"), FileMeta("b", 10, mtime=2.0), FileMeta(
+        "c", 10)
+    first = plan_of(job, kind, tmp_path)
+    first.add([a, b, c])
+    for op in queued(first):
+        if op.file and op.file.rel != "c":  # c was under way when the run stopped
+            first.outcome(op, OpResult(0, Outcome.DONE, attrs=(("result", "1 files"),)))
+    first.state.write_parquet("results.parquet", first.results.parquet())
+    again = plan_of(job, kind, tmp_path)
+    assert again.state.resumed
+    again.add([a, replace(b, size=11), c])
+    assert sorted(op.file.rel for op in queued(again) if op.file) == (
+        ["b", "c"] if left else ["a", "b", "c"])
+    assert again.ledger.counts["same"] == left
+    assert [r["rel"] for r in again.results.first] == (["a"] if left else [])
+    again.state.write_parquet("results.parquet", again.results.parquet())
+    again.state.finish({}, complete=True)
+    later = plan_of(job, kind, tmp_path)  # a new run, once that one finished: all of it again
+    assert not later.state.resumed
+    later.add([a])
+    assert [op.file.rel for op in queued(later) if op.file] == ["a"]
 
 
 def test_the_plan_groups_once_all_is_listed_and_settles_a_group_together(
