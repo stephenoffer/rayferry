@@ -29,8 +29,8 @@ REACHED = {
     "delete tiny 1x32": 0.96,
     "delete tiny 8x32": 0.97,
     "map small 1x32 heavy": 0.91,
-    # Short of 90%. A restore of tiny files: not yet looked into.
-    "restore tiny 1x32": 0.86,
+    "restore tiny 1x32": 0.92,
+    # Short of 90%.
     # A function on large files, 20 MB/s a core: the last units run on with cores idle.
     "map large 1x32 heavy": 0.81,
     # A unit reads all its members, then writes the archive: the card's two directions are
@@ -46,3 +46,11 @@ def test_a_job_gets_what_it_got_of_its_hardware(name: str) -> None:
     assert out["status"] == "complete", out["status"]
     got = cast(float, out["utilization"])
     assert got >= REACHED[name] - 0.05, (name, got, out["binding"])
+
+
+def test_a_restore_asks_the_store_no_faster_than_it_takes() -> None:
+    """Each restore's request is one of the 3,500 writes a second S3 takes. With no estimate for
+    them, restores of 105,000 tiny objects ran 40 units at once, and 43% were refused."""
+    case = next(c for c in matrix.matrix() if c[0] == "restore tiny 1x32")
+    out = matrix.measure(case)
+    assert cast(int, out["throttles"]) <= 0.05 * cast(int, out["files"]), out["throttles"]

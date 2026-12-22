@@ -150,9 +150,12 @@ class Dispatcher:
         self.claimed = False
         self.stopping = ""
         self.lost_since = 0.0
-        # A move's deletes change its source, in the store's class of writes, as a delete's do.
+        # A move's deletes change its source, in the store's class of writes, as a delete's do,
+        # and so does each restore's request: with no estimate there, restores of 105,000 tiny
+        # objects ran 40 units at once and S3 refused 43% of their requests.
+        changes = move or cfg.purge or route.job == "restore"
         for ep, side, net in ((route.src_ep, "r", route.src_net),
-                              *([(route.src_ep, "w", route.src_net)] if move or cfg.purge else []),
+                              *([(route.src_ep, "w", route.src_net)] if changes else []),
                               (route.dst_ep, dst_side(route), route.dst_net)):
             self.ep_sig[(ep, side)] = Signal()
             if not net:  # a node's own disk: its estimates are the node's disk_r and disk_w
