@@ -73,11 +73,13 @@ class Plan:
         # rayferry map: a row a file done, with its output's name or what the function returned
         self.results = Rows("rel", "size", "mtime", "version", "output", "result",
                             types={"size": pa.int64(), "mtime": pa.float64()})
-        # Of unpack's archives, and the files of a map that writes nothing, those an earlier
-        # attempt of this run finished: no listing would find what they left.
+        # Of the files of a map that writes nothing, those an earlier attempt of this run
+        # finished; of unpack's archives, those any earlier run of this job unpacked, each
+        # looked for again by its last file: no listing would find what they left.
         self.done = {row["rel"]: row for row in state.read_table("results.parquet")} if (
-            state.resumed and (job := route.map) is not None and not job.gather and (
-                job.unpacks or not job.writes)) else {}
+            (state.resumed or state.again) and (job := route.map) is not None and not job.gather
+            and (job.unpacks or (state.resumed and not job.writes))) else {}
+        self.looking: dict[str, dict[str, Any]] = {}  # those rows, while their file is looked for
         # rayferry pack and compact: the files, until all are listed and can be grouped; then
         # each shard's files and where they begin, for index.parquet
         self.gathered: list[FileMeta] = []
@@ -172,10 +174,15 @@ class Plan:
         assert job is not None
         row = self.done.pop(f.rel, None)
         if row and (row["size"], row["mtime"], row["version"]) == (f.size, f.mtime, f.version):
-            self.results.add(row)  # its row stays in results.parquet
-            self.ledger.planned(f, -1)
-            self.ledger.counts["same"] += 1
-            return
+            if job.unpacks:  # left only while the last file it wrote is there
+                if row["output"]:  # else an empty archive, or a row of an older Rayferry
+                    self.looking[f.rel] = row
+                    self.queues.push(Op(OpKind.MAP, f, attrs=(("there", row["output"]),),
+                                        check=True))
+                    return
+            else:
+                self._same(f, row)
+                return
         if job.gather:  # its group is made in memory, as a map's file is read
             owed = self.owed.pop(f.rel, None)
             if owed is not None and list(owed) == [f.version, f.size]:
@@ -198,6 +205,19 @@ class Plan:
             self.ledger.settled(f, "failed", TOO_BIG)
         else:
             self.queues.push(Op(OpKind.MAP, f))
+
+    def report(self, stopped: bool) -> bytes:
+        """results.parquet. A run that stopped keeps the rows it had yet to come to, or to look
+        for: done before, they stay done for its next attempt."""
+        if stopped:
+            self.results.add(*self.done.values(), *self.looking.values())
+        return self.results.parquet()
+
+    def _same(self, f: FileMeta, row: dict[str, Any]) -> None:
+        """Done by an earlier attempt or run: its row stays in results.parquet."""
+        self.results.add(row)
+        self.ledger.planned(f, -1)
+        self.ledger.counts["same"] += 1
 
     def all_listed(self) -> None:
         """Every file is listed: rayferry pack and compact group them, an op a group."""
@@ -394,6 +414,12 @@ class Plan:
         assert f is not None
         if op.members:
             self._gathered(op, f, r)
+        elif op.check and o in (Outcome.SKIPPED, Outcome.CHANGED):  # an archive looked for
+            row = self.looking.pop(f.rel)
+            if o is Outcome.SKIPPED:  # the last file it wrote is there
+                self._same(f, row)
+            else:
+                self.queues.push(Op(OpKind.MAP, f))  # unpacked again
         elif o is Outcome.DONE:
             got = dict(r.attrs)
             self.results.add({"rel": f.rel, "size": f.size, "mtime": f.mtime,

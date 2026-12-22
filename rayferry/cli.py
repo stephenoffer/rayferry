@@ -545,7 +545,8 @@ def _grouped(s: dict[str, Any], command: str) -> str:
     line = (f"rayferry: {command}ed {s['mapped']:,} {what} ({s['bytes'] / GB:,.1f} GB) into "
             f"{s['outputs']:,} {made} in {s['seconds']:,.0f} s")
     if s.get("same"):
-        line += f"; {s['same']:,} were in {made} already"
+        line += f"; {s['same']:,} " + (
+            "were unpacked already" if command == "unpack" else f"were in {made} already")
     if s.get("failed"):
         line += f"; {s['failed']:,} failed: see {s['state_dir']}/failures.parquet"
     return line

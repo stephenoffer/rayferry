@@ -337,6 +337,11 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
         return _invoke(i, f, job, x)
     if op.members:
         return _gather(i, op, f, x, job)
+    if job.unpacks and op.check:  # unpacked by an earlier run: left, if its last file is there
+        there = dict(op.attrs)["there"]
+        if x.meter.timed(x.dst, "m", "head", 0, x.dst.head, there) is not None:
+            return OpResult(i, Outcome.SKIPPED)
+        return OpResult(i, Outcome.CHANGED, f"{there} is gone")
     if job.unpacks:
         return _unpack(i, f, x, job)
     suffix = job.suffix
@@ -521,7 +526,7 @@ def _unpack(i: int, f: FileMeta, x: Ctx, job: MapJob) -> OpResult:
     outside its folder does, and what came before it is written."""
     folder = f.rel.rpartition("/")[0]
     src, done = _Window(x, f), threading.Condition()
-    held, writing, names, folders = 0, set[str](), set[str](), set[str]()
+    held, writing, names, folders, last = 0, set[str](), set[str](), set[str](), ""
     broken: list[BaseException] = []
     waited = 0.0
 
@@ -565,6 +570,7 @@ def _unpack(i: int, f: FileMeta, x: Ctx, job: MapJob) -> OpResult:
                     held += len(body)
                     writing.add(rel)
                 names.add(rel)
+                last = rel  # looked for when a later run finds this archive unchanged
                 pool.submit(put, rel, body)
         except (PhaseError, GivenUp):
             raise
@@ -580,7 +586,8 @@ def _unpack(i: int, f: FileMeta, x: Ctx, job: MapJob) -> OpResult:
                    max(time.perf_counter() - t - src.seconds - waited, 0.0),
                    max(time.thread_time() - c - src.cpu, 0.0))
     return OpResult(i, Outcome.DONE, attrs=(("result", f"{len(names)} files"),
-                                            ("outputs", str(len(names)))))
+                                            ("outputs", str(len(names))),
+                                            *((("output", last),) if last else ())))
 
 
 RESULT_MOST = 4096  # characters of a function's result kept for results.parquet

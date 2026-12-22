@@ -666,9 +666,10 @@ def unpack(
     """Write every file of every tar archive (compressed or not) and zip archive under src to
     dst, under the archive's folder: a/b.tar's c/d.jpg to dst/a/c/d.jpg. Returns the run
     summary. An archive of any size streams through, its files written as they come; one of
-    them over 1 GiB fails the archive, and what came before it is written. A run that stopped,
-    run again, leaves the archives it had finished; once a run has finished, the next unpacks
-    every archive again.
+    them over 1 GiB fails the archive, and what came before it is written. Run again, it leaves
+    an archive it unpacked before, unchanged since, while the last file that archive wrote is
+    still in dst: results.parquet, in the state directory, says which. Point state_dir at a new
+    folder to unpack every archive again.
     """
     from rayferry.meta import MapJob
     from rayferry.shards import ARCHIVES
@@ -925,8 +926,8 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         state = State(where, redact(roots.src), redact(roots.dst),
                       {"overwrite": overwrite, "verify": verify, "move": move, **job}, dry_run,
                       (source.endpoint, target.endpoint), dst_spec.options)
-        if mapping and not (state.resumed or dry_run):  # an earlier run's, which a resumed
-            state.write_parquet("results.parquet", b"")  # attempt of this one would read
+        if mapping and not (state.resumed or (state.again and map_job.unpacks) or dry_run):
+            state.write_parquet("results.parquet", b"")  # an earlier run's: not what this did
         model = Model()
         if learned := state.read_json("profile.json", vital=False):
             model.load_json(learned)
@@ -1013,7 +1014,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
         if hashing:
             state.write_parquet("hashes.parquet", disp.plan.hashes.parquet())
         if mapping and not dry_run:
-            state.write_parquet("results.parquet", disp.plan.results.parquet())
+            state.write_parquet("results.parquet", disp.plan.report(bool(disp.stopping)))
         if command == "pack" and not dry_run and (index := disp.plan.index.parquet()):
             patiently(target, target.write, "index.parquet", index, {},
                       FileMeta("index.parquet", len(index)), False, None)

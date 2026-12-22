@@ -418,9 +418,15 @@ devices in an archive are left out, and a file named twice is the last one, as `
 it. An archive of any size streams through, read 64 MiB at a time, and its files are written as
 they come, 16 at a time. Each of them is held whole while it is written: a file over 1 GiB fails
 the archive, as a name outside its folder (`../x`, `/etc/x`) does. The files before it are
-written, and nothing after. A run that stopped partway, run again, leaves the archives it had
-finished, as its `results.parquet` lists them, and unpacks the rest. Once a run has finished,
-the next unpacks every archive again.
+written, and nothing after.
+
+Run again, `unpack` leaves each archive an earlier run unpacked, as that run's `results.parquet`
+lists it, if the archive is unchanged and the last file it wrote is still in DST. One lookup an
+archive checks that. So a stopped run picks up where it stopped, and a folder that new archives
+arrive in can be unpacked again and again: each run unpacks only the new ones and those that
+changed. The record is in the [state directory](#state-directory). A run on another machine, or
+with a new `--state-dir`, unpacks every archive again. A file deleted from DST is put back only
+if it was an archive's last.
 
 `rayferry compact SRC DST` joins the files of each folder that are of one kind into fewer,
 in the same folder of DST. Each is named for its place and for the files in it, such as
@@ -614,7 +620,7 @@ is in a bucket, or in a shared folder without file locks, nothing stops it: give
 | `summary.json` | The last run's summary |
 | `failures.parquet` | Every path with a problem, and why: not copied (failed, vanished, kept changing, or not a regular file), or copied but not deleted as `move` or `sync` should. Only present when there is something to list. |
 | `hashes.parquet` | `rayferry hash`: a row a file, with its digests |
-| `results.parquet` | `rayferry map`, `convert`, `pack`, `compact` and `unpack`: a row a file done (a part, for a file in parts), with its output's name or what the function returned |
+| `results.parquet` | `rayferry map`, `convert`, `pack`, `compact` and `unpack`: a row a file done (a part, for a file in parts), with its output's name (for an archive, the last file it wrote) or what the function returned |
 | `removed.parquet` | Every path `sync` deleted at the destination, or `delete` deleted. After a dry run, or when `--max-delete` stopped it, what it would have deleted. |
 | `copied-*.parquet` | With `--manifest`: every file copied, its size, version, CRC32C if one was computed, and the time. A resumed run adds its own. A run that is killed outright can leave out the last 5 minutes. |
 | `uploads.json` | Open multipart uploads and the parts that have arrived, for resume |

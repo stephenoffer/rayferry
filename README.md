@@ -111,7 +111,7 @@ extra, with an exit code your pipeline can act on. On 100,000 files it was 1.4 t
 | `hash` | Write a SHA-256 of every file to a Parquet manifest, 1.9 times as fast as rclone. |
 | `restore`, `undelete` | Bring back archived objects, or deleted ones where the store keeps them. |
 | `map` | Run your own Python function on every file. `--lambda` runs a Lambda function written for S3 Batch Operations with no Batch Operations job; given the handler instead of the ARN, it runs on your cluster with no Lambda bill. |
-| `pack`, `unpack` | Write WebDataset shards for training, or turn tar and zip archives back into files. |
+| `pack`, `unpack` | Write WebDataset shards for training, or turn tar and zip archives back into files. Run again with the same state directory, `unpack` does only new or changed archives. |
 | `stage` | Put a model or dataset on every node's own disk. A rerun copies only what a node lacks. |
 
 [The command line](docs/cli.md) has every command and option. [The examples](examples/) show most

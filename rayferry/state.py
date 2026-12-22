@@ -92,7 +92,9 @@ class State:
         run = self.read_json("run.json") or {}
         ours = (run.get("src"), run.get("dst"), run.get("stores", [*stores])) == (
             src, dst, [*stores])
-        self.resumed = ours and not run.get("finished") and run.get("options") == options
+        same = ours and run.get("options") == options
+        self.resumed = same and not run.get("finished")
+        self.again = same and bool(run.get("finished"))  # this run, done before: unpack's archives
         if self.resumed:
             self.run = run
             self.run["attempt"] += 1

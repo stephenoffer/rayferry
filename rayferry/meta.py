@@ -163,7 +163,8 @@ class Op:
     crc32c: int | None = None  # whole-object CRC32C for FINALIZE
     attrs: tuple[tuple[str, str], ...] = ()
     spent: tuple[FileMeta, ...] = ()  # DELETE: the files, as they were listed
-    check: bool = False  # DELETE: by an earlier attempt, so look at the copies first
+    check: bool = False  # DELETE: by an earlier attempt, so look at the copies first. MAP: an
+    # archive an earlier run unpacked, so look for the last file it wrote, attrs' "there", first
     mirror: bool = False  # DELETE: at the destination, what the source lacks: look there first
     algos: tuple[str, ...] = ()  # HASH: the digests to make, crc32c or hashlib's names
     members: tuple[FileMeta, ...] = ()  # MAP of a group: the files of the output file names

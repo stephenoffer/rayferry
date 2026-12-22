@@ -44,7 +44,10 @@ PIPED_FROM = MiB  # a smaller file comes in a read or two: there is nothing to o
 
 
 def op_size(op: Op) -> int:
-    """The bytes an op reads: its range, or its whole file. A restore reads none."""
+    """The bytes an op reads: its range, or its whole file. A restore reads none, nor a look
+    for what an archive left."""
+    if op.kind is OpKind.MAP and op.check:
+        return 0
     if op.kind in (OpKind.PART, OpKind.COPY_PART, OpKind.CHECK, OpKind.HASH, OpKind.RESTORE) or (
             op.kind is OpKind.MAP and op.end):  # a part of a line file that convert splits
         return op.end - op.start
@@ -175,6 +178,9 @@ def op_cost(op: Op, route: Route, model: Model) -> OpCost:
         return t, c, moved, 0, ((src_r, 1), (dst_w, 1))
     if op.kind in BATCHED:
         return delete_cost(op, route, model)
+    if op.kind is OpKind.MAP and op.check:  # one look at the destination
+        t, c = model.predict(route.dst_ep, "m", "head", 0)
+        return t, c, 0, 0, ((f"{route.dst_ep}|r", 1),)
     if op.kind is OpKind.MAP:
         return map_cost(size, tkey, route, model, len(op.members) or 1)
     if op.kind is OpKind.RESTORE:  # one request that changes the object

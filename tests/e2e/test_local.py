@@ -548,6 +548,53 @@ def test_pack_then_unpack_gives_back_every_file(tmp_path: Path) -> None:
     assert digest(back) == {rel: hashlib.sha256(data).hexdigest() for rel, data in made.items()}
 
 
+def test_unpack_again_unpacks_only_what_is_new_changed_or_gone(tmp_path: Path) -> None:
+    """Run again, unpack leaves each archive it unpacked before, unchanged, whose last file is
+    still there, and writes none of its files. It unpacks a new archive, a changed one, and one
+    whose last file was deleted. A new state directory unpacks them all."""
+    import io
+    import tarfile
+    import zipfile
+
+    src, dst, state = tmp_path / "src", tmp_path / "dst", tmp_path / "state"
+    (src / "sub").mkdir(parents=True)
+
+    def archive(rel: str, names: list[str]) -> None:
+        if rel.endswith(".zip"):
+            with zipfile.ZipFile(src / rel, "w") as z:
+                for name in names:
+                    z.writestr(name, name.encode())
+            return
+        with tarfile.open(src / rel, "w:gz" if rel.endswith(".gz") else "w") as t:
+            for name in names:
+                info = tarfile.TarInfo(name)
+                info.size = len(name)
+                t.addfile(info, io.BytesIO(name.encode()))
+
+    def run(where: Path = state) -> dict[str, Any]:
+        s = rayferry.unpack(str(src), str(dst), state_dir=str(where))
+        assert (s["status"], s["failed"]) == ("complete", 0), s["first_problems"]
+        return s
+
+    archive("a.tar", ["x0", "x1", "x2"])
+    archive("sub/b.tar.gz", ["y0", "y1", "y2"])
+    archive("c.zip", ["z0", "z1", "z2"])
+    s = run()
+    assert (s["mapped"], s["same"], s["outputs"]) == (3, 0, 9)
+    stamps = {p: p.stat().st_mtime_ns for p in dst.rglob("*") if p.is_file()}
+    s = run()
+    assert (s["mapped"], s["same"], s["outputs"]) == (0, 3, 0)
+    assert {p: p.stat().st_mtime_ns for p in dst.rglob("*") if p.is_file()} == stamps
+    (dst / "sub" / "y2").unlink()  # b's last file
+    archive("c.zip", ["z0", "z1", "z2", "z3"])
+    archive("d.tar", ["w0"])
+    s = run()
+    assert (s["mapped"], s["same"], s["outputs"]) == (3, 1, 8)
+    assert (dst / "sub" / "y2").read_bytes() == b"y2" and (dst / "z3").read_bytes() == b"z3"
+    assert (dst / "x0").stat().st_mtime_ns == stamps[dst / "x0"]
+    assert run(tmp_path / "fresh")["mapped"] == 4
+
+
 def test_compact_joins_a_folder_and_replace_deletes_what_it_joined(tmp_path: Path) -> None:
     src, dst = tmp_path / "src", tmp_path / "dst"
     (src / "d").mkdir(parents=True)
@@ -672,6 +719,44 @@ def test_a_stopped_map_resumes_and_another_function_starts_afresh(tmp_path: Path
     assert run("noted") == every  # a new run, once the last finished
     run("noted", crash=True)  # stopped before it wrote results of its own
     assert run("noted") == every  # resumed: the run before's results are not what it did
+
+
+def gated(data: bytes, meta: Any, log: str, gate: str) -> str:
+    """Writes down each file it is given. The last two then wait for the gate to open."""
+    noted(data, meta, log)
+    if meta.rel >= "f10":
+        until = time.monotonic() + 60
+        while not os.path.exists(gate) and time.monotonic() < until:
+            time.sleep(0.05)
+    return "seen"
+
+
+def test_a_map_stopped_by_an_interrupt_resumes_with_what_it_had_not_done(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stopped partway as Ctrl-C stops it, a run's results.parquet holds what it did, and run
+    again, it does only the rest. Each file is a unit of its own here, so that the stop falls
+    between units: a unit reports its files when it ends."""
+    monkeypatch.setattr("rayferry.packer.MAX_FILES", 1)
+    src, log, state, gate = tmp_path / "src", tmp_path / "log", tmp_path / "state", tmp_path / "go"
+    src.mkdir()
+    for i in range(12):
+        (src / f"f{i:02d}").write_bytes(b"x")
+
+    def interrupt(p: dict[str, Any]) -> None:
+        if p["files"] >= 10:  # the last two wait at the gate
+            raise KeyboardInterrupt
+
+    run = {"fn": "tests.e2e.test_local:gated", "args": {"log": str(log), "gate": str(gate)},
+           "state_dir": str(state)}
+    with pytest.raises(TransferError, match="stopped: interrupted"):
+        rayferry.map(str(src), progress=interrupt, **run)
+    done = {r["rel"] for r in pq.read_table(state / "results.parquet").to_pylist()}
+    assert done == {f"f{i:02d}" for i in range(10)}
+    before = len(log.read_text().split())
+    gate.touch()
+    s = rayferry.map(str(src), **run)
+    assert sorted(log.read_text().split()[before:]) == ["f10", "f11"]
+    assert (s["status"], s["same"], s["mapped"]) == ("complete", 10, 2)
 
 
 def test_map_of_a_function_keeps_what_it_returns(tmp_path: Path) -> None:
