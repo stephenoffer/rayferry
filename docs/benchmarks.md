@@ -135,20 +135,24 @@ and one machine took about as long as eight, 268 seconds against 272.
 
 ## When the data passes through the machines
 
-<!-- chart streamed: When every byte passes through the machines, JuiceFS is faster | 1.1 TB, 11,651 Parquet files, on eight machines. Shorter is better. -->
+<!-- chart streamed: When every byte passes through the machines, Rayferry and JuiceFS tie | 1.1 TB, 11,651 Parquet files, on eight machines. Shorter is better. -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-streamed-dark.svg">
-  <img src="../assets/bench-streamed-light.svg" width="800" alt="Seconds to copy 1.1 TB on eight machines with every byte passing through them. JuiceFS 109, Rayferry 120.">
+  <img src="../assets/bench-streamed-light.svg" width="800" alt="Seconds to copy 1.1 TB on eight machines with every byte passing through them. Rayferry 102, JuiceFS 102.">
 </picture>
 
 | Tool | How | Seconds | Rayferry is |
 |---|---|---|---|
-| JuiceFS 1.4.2 sync | cluster mode, 256 threads a machine | 109 (105-118) | 10% slower |
-| **Rayferry, told to stream** | every byte through the machines | 120 (118-124) | |
+| **Rayferry, told to stream** | every byte through the machines | 102 (101-102) | |
+| JuiceFS 1.4.2 sync | cluster mode, 256 threads a machine | 102 (101-103) | as fast |
 
-This is what a copy between two clouds has to do. JuiceFS keeps the network full from start to
-finish, and Rayferry starts and ends more slowly. On the mixed set, streaming took Rayferry 297
-seconds (295-300), against 272 when S3 made the copy.
+This is what a copy between two clouds has to do. Both kept the eight network cards full, about 99
+Gbit/s in all, for most of the copy. JuiceFS starts sooner: it moves data within two seconds, where
+Rayferry sends its first copies about 3 seconds in, after checking every machine. Run for run,
+Rayferry was a second faster twice and a second slower once. That day JuiceFS copied this set 18
+times and Rayferry 20: 3 of JuiceFS's copies ended with a file wrong or missing, and none of
+Rayferry's. On the mixed set, streaming took Rayferry 297 seconds (295-300), against 272 when S3
+made the copy.
 
 ## From S3 to a local disk
 
@@ -482,10 +486,10 @@ job and $1 per million files.
 
 ## When to use something else
 
-When every byte has to pass through eight machines, JuiceFS was faster. From S3 to a local disk on
-one machine, JuiceFS was, though it doesn't wait for the disk, and from a local disk to S3, s3sync
-was. For a few small files the other tools were all quicker, and for a sync that finds nothing to
-copy s3sync, JuiceFS and s5cmd were, with s3sync among the quickest in both.
+From S3 to a local disk on one machine, JuiceFS was faster, though it doesn't wait for the disk,
+and from a local disk to S3, s3sync was. When every byte has to pass through eight machines,
+JuiceFS was as fast. For a few small files the other tools were all quicker, and for a sync that
+finds nothing to copy s3sync, JuiceFS and s5cmd were, with s3sync among the quickest in both.
 
 Among the other jobs, s5cmd on every machine put files on their disks faster than `rayferry stage`:
 4.4 times as fast for 10,000 small files on each, and 1.3 times for 168 GB on each. rclone deleted
