@@ -7,6 +7,7 @@ and the endpoints have left.
 
 from __future__ import annotations
 
+import contextlib
 import heapq
 import logging
 import math
@@ -848,7 +849,10 @@ class Dispatcher:
         """Stop whatever still runs on the cluster, however the run ended."""
         self.cancel()
         for ref in self.listing.running:
-            ray.cancel(ref, force=True)
+            # Ray forces no actor's call to stop: the first page, on a probe that is killed
+            # below, which ends the call with it.
+            with contextlib.suppress(ValueError):
+                ray.cancel(ref, force=True)
         self.listing.running.clear()
         for probe in [*(n.probe for n in self.nodes.values()),
                       *(probe for _, probe, _ in self.joining.values())]:
