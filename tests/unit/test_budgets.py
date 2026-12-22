@@ -340,19 +340,26 @@ def test_one_machine_sends_stuck_copies_again_itself(sim: Sim, copy: bool) -> No
 
 
 def test_a_node_counts_how_long_it_has_moved_next_to_nothing() -> None:
-    node = new_node(NodeInfo("n", 32, GiB, ""), None, Preflight(ok=True, mem_limit=GiB))
+    """Next to nothing is under a fiftieth of the most it has moved: the last units of 110 s
+    runs trickled for 8 s rather than stopped. A node that was always slow is not quiet."""
+    node, slow = (new_node(NodeInfo(n, 32, GiB, ""), None, Preflight(ok=True, mem_limit=GiB))
+                  for n in "ns")
 
-    def read(t: float, moved: int) -> None:
+    def read(node: Node, t: float, moved: int) -> None:
         node.absorb(Counters(t, moved, moved, 0, 0, 0.0, 0, 0, GiB, 0, 0))
 
-    read(0, 0)
-    read(1, 10**9)
+    read(node, 0, 0)
+    read(node, 1, 10**9)  # 2 GB/s in and out
     assert node.quiet == 0
-    read(2, 10**9)
-    read(3.5, 10**9 + 1000)
-    assert node.quiet == 2.5
-    read(4, 2 * 10**9)
+    read(node, 2, 10**9)
+    read(node, 3.5, 10**9 + 1000)
+    read(node, 4.5, 10**9 + 1000 + 10**7)  # 20 MB/s, a hundredth of its peak
+    assert node.quiet == 3.5
+    read(node, 5.5, 10**9 + 1000 + 10**7 + 3 * 10**7)  # 60 MB/s, three hundredths
     assert node.quiet == 0
+    for t in range(5):
+        read(slow, t, t * 10**7)  # 20 MB/s from the start
+    assert slow.quiet == 0
 
 
 def test_a_unit_on_a_node_that_moves_nothing_has_a_twin_once_all_is_sent(sim: Sim) -> None:
