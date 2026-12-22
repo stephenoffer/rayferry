@@ -32,7 +32,7 @@ from rayferry.meta import (
     TryAgain,
 )
 from rayferry.model import MAP_HELD, Model
-from rayferry.packer import Route, footprint, held_by, op_cost
+from rayferry.packer import MAP_RANGE, Route, footprint, held_by, op_cost
 from rayferry.plan import TOO_BIG, Plan
 from rayferry.scan import ScanConfig, _beside, _Collector, needs_copy
 from rayferry.state import State
@@ -218,6 +218,34 @@ def test_what_a_function_returns_decides_what_is_done() -> None:
                if (ep, side) == ("fn://tests.unit.test_map.shout", "f")) == 3
 
 
+@pytest.mark.parametrize("version", ["v", None])
+def test_a_larger_file_is_read_in_ranges_side_by_side(version: str | None) -> None:
+    """Read whole at a connection's 90 MB/s, a 250 MB file kept its function's core idle 3 s
+    of every 16. In ranges the function still gets every byte, in order. A file listed with no
+    version is read whole: its size is only a guess until it has been read."""
+    data = bytes(range(97)) * (MAP_RANGE * 5 // 2 // 97)  # two ranges and a half
+    asked: list[tuple[int, int | None]] = []
+    written: dict[str, bytes] = {}
+
+    def read(rel: str, start: int, end: int | None, v: str | None) -> tuple[bytes, dict[str, str]]:
+        asked.append((start, end))
+        return data[start:end], {}
+
+    src = SimpleNamespace(endpoint="s3://s", read=read, classify=maps.Function.classify)
+    dst = SimpleNamespace(endpoint="s3://d", classify=maps.Function.classify,
+                          write=lambda rel, out, *_: written.__setitem__(rel, out))
+    unit = SimpleNamespace(verify=False, no_clobber=False, threads=1, map=WRITES,
+                           src=Spec("s3://b/p"))
+    x = Ctx(cast(Any, unit), cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
+    op = Op(OpKind.MAP, FileMeta("a.txt", len(data), version=version))
+    results = worker._results([op], x, lambda i, op: worker._run_op(
+        i, op, x, TokenBucket(math.inf, 1), threading.Event()))
+    assert [r.outcome for r in results] == [Outcome.DONE]
+    assert written == {"a.txt.up": data.upper() + b"!"}
+    assert sorted(asked) == ([(0, MAP_RANGE), (MAP_RANGE, 2 * MAP_RANGE),
+                              (2 * MAP_RANGE, len(data))] if version else [(0, None)])
+
+
 def test_bytes_with_nowhere_to_go_fail_the_file() -> None:
     results, written, _ = run(MapJob(WRITES.fn, WRITES.endpoint), ["a.txt", "count"])
     assert [r.outcome for r in results] == [Outcome.FAILED, Outcome.DONE] and not written
@@ -322,6 +350,14 @@ def test_costs_of_a_function_and_of_a_lambda_function() -> None:
     t, cpu, moved, held, reqs = op_cost(Op(OpKind.MAP, FileMeta("a", size)), route, model)
     assert moved == size and held == size * MAP_HELD
     assert dict(reqs) == {"s3://a|r": 1, "s3://o|w": 1}
+    # A larger file's ranges are requests each, read side by side: the time of one, not eight.
+    big = Op(OpKind.MAP, FileMeta("a", 8 * MAP_RANGE, version="v"))
+    one = model.predict("s3://a", "r", "", MAP_RANGE)[0]
+    t8, _, _, _, reqs = op_cost(big, route, model)
+    tf = model.predict(WRITES.endpoint, "f", "", 8 * MAP_RANGE)[0]
+    tw = model.predict("s3://o", "w", "", int(8 * MAP_RANGE * model.map_ratios(
+        WRITES.endpoint, 3)[0]))[0]
+    assert dict(reqs)["s3://a|r"] == 8 and t8 == pytest.approx(one + tf + tw)
     assert cpu >= size / 50e6  # the function's own, until it is learned
     remote = Route("s3://a", "lambda://tag-it", True, True, False, False, False, S3_CAPS,
                    job="lambda", map=MapJob(ARN, "lambda://tag-it"))

@@ -185,7 +185,9 @@ def op_cost(op: Op, route: Route, model: Model) -> OpCost:
     if op.kind in BATCHED:
         return delete_cost(op, route, model)
     if op.kind is OpKind.MAP:
-        return map_cost(size, tkey, route, model, len(op.members) or 1)
+        n, ahead = (len(op.members), READERS) if op.members else (
+            1 if op.end or meta is None else map_ranges(meta), HASH_AHEAD)
+        return map_cost(size, tkey, route, model, n, ahead)
     if op.kind is OpKind.RESTORE:  # one request that changes the object
         t, c = model.predict(route.src_ep, "u", "restore", 0)
         return t, c, 0, 0, ((f"{route.src_ep}|w", 1),)
@@ -281,10 +283,12 @@ READERS = 16  # a group's files are read, and an archive's written, this many at
 UNPACKED = 256 << 10  # the size an archive's files are guessed at, to count their writes
 
 
-def map_cost(size: int, tkey: str, route: Route, model: Model, n: int = 1) -> OpCost:
+def map_cost(size: int, tkey: str, route: Route, model: Model, n: int = 1,
+             ahead: int = READERS) -> OpCost:
     """A file given to a map's function: read whole, the function run on it in the thread, and
-    what it returns written. A group's n files are read READERS at a time, and an archive's
-    files written so. A Lambda function is one request, and moves nothing here."""
+    what it returns written. Its n reads, a group's files or a file's ranges, are `ahead` at a
+    time, and an archive's files written READERS at a time. A Lambda function is one request,
+    and moves nothing here."""
     job = route.map
     assert job is not None
     if job.remote:
@@ -294,7 +298,7 @@ def map_cost(size: int, tkey: str, route: Route, model: Model, n: int = 1) -> Op
     tr, cr = model.predict(route.src_ep, "r", tkey, size // n)
     tf, cf = model.predict(job.endpoint, "f", tkey, size)
     reqs: Requests = ((f"{route.src_ep}|r", n),)
-    tr, cr = tr * n / min(n, READERS), cr * n
+    tr, cr = tr * n / min(n, ahead), cr * n
     if not job.writes:
         return tr + tf, cr + cf, size, int(size * held), reqs
     k = max(1, size // UNPACKED) if job.unpacks else 1
@@ -311,6 +315,15 @@ def hash_key(tkey: str, algos: tuple[str, ...]) -> str:
 ONE_SIDED = ("hash", "restore", "apply", "lambda")  # jobs that write nothing at the destination
 MAPS = ("map", "apply", "lambda")  # rayferry map: to a destination, or results alone, or Lambda
 MAP_MOST = GiB  # a larger file is more than a unit's memory budget holds, read whole
+# A map's larger file is read in ranges of this size, HASH_AHEAD side by side: read whole at a
+# connection's 90 MB/s, a 250 MB file kept its function's core idle 3 s of every 16.
+MAP_RANGE = 16 * MiB
+
+
+def map_ranges(f: FileMeta) -> int:
+    """The ranges a map's file is read in: one if it has no version, as its size is only a
+    guess until it has been read."""
+    return max(1, -(-f.size // MAP_RANGE)) if f.version else 1
 
 
 def byte_dims(route: Route) -> tuple[str, ...]:

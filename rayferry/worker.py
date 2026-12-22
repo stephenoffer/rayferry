@@ -47,11 +47,13 @@ from rayferry.meta import (
 from rayferry.packer import (
     HASH_AHEAD,
     LIMITS,
+    MAP_RANGE,
     PIPED_FROM,
     READERS,
     STREAM_CHUNK,
     batch_key,
     hash_key,
+    map_ranges,
     pipes,
 )
 from rayferry.pipe import Pipe
@@ -344,7 +346,7 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
         data = head + data  # no lines at all, if a long one began in an earlier part
         suffix = f".part{op.part:05d}{suffix}"
     else:
-        data, _ = _read(x, f)
+        data = _whole(x, f)
     fn = maps.Function(job)
     try:
         got = x.meter.timed(fn, "f", f.type_key, len(data), fn, data, f)
@@ -367,6 +369,16 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     x.meter.timed(x.dst, "w", f.type_key, len(out), x.dst.write, rel, out, {}, made,
                   x.unit.no_clobber, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", rel),))
+
+
+def _whole(x: Ctx, f: FileMeta) -> bytes:
+    """A map's file, read whole: in ranges of MAP_RANGE, HASH_AHEAD side by side, if larger."""
+    n = map_ranges(f)
+    if n == 1:
+        return _read(x, f)[0]
+    with ThreadPoolExecutor(min(n, HASH_AHEAD)) as pool:
+        return b"".join(pool.map(lambda at: _read(x, f, at, min(at + MAP_RANGE, f.size))[0],
+                                 range(0, f.size, MAP_RANGE)))
 
 
 def _gather(i: int, op: Op, out: FileMeta, x: Ctx, job: MapJob) -> OpResult:

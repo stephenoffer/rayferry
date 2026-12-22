@@ -51,11 +51,13 @@ from rayferry.model import PRIORS, Model, endpoint_kind
 from rayferry.packer import (
     CONNECTION,
     HASH_AHEAD,
+    MAP_RANGE,
     OVERHEAD,
     READERS,
     STREAM_CHUNK,
     Route,
     hash_key,
+    map_ranges,
     op_size,
     pipes,
 )
@@ -159,8 +161,12 @@ def requests(op: Op, src: str, dst: str, piped: bool = False, work: Work = Work(
             sizes = [m.size for m in op.members]
             reads = [Req(src, "r", "r", op.members[0].type_key, sum(sizes[i:i + READERS]),
                          parts=tuple(sizes[i:i + READERS])) for i in range(0, len(sizes), READERS)]
-        else:
+        elif op.end or f is None or map_ranges(f) == 1:
             reads = [Req(src, "r", "r", tkey, op.end - op.start if op.end else size)]
+        else:  # ranges, HASH_AHEAD side by side
+            n = [min(MAP_RANGE, size - at) for at in range(0, size, MAP_RANGE)]
+            reads = [Req(src, "r", "r", tkey, sum(n[i:i + HASH_AHEAD]),
+                         parts=tuple(n[i:i + HASH_AHEAD])) for i in range(0, len(n), HASH_AHEAD)]
         given = sum(r.size for r in reads)
         return [*reads, Req(FN, "f", "f", tkey, given),
                 Req(dst, "w", "w", tkey, int(given * work.fn_out))]

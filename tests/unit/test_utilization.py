@@ -28,6 +28,7 @@ REACHED = {
     "delete tiny 1x32": 0.96,
     "delete tiny 8x32": 0.97,
     "restore tiny 1x32": 0.91,
+    "map large 1x32": 0.95,
     # Short of 90%.
     # Tiny files on a node of 8 CPUs, whose cores bind: not yet looked into.
     "s3>s3 tiny 1x8": 0.85,
