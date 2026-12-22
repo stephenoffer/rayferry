@@ -13,7 +13,10 @@ test_declared_capabilities checks the table against the backends themselves.
 from __future__ import annotations
 
 import gzip
+import io
 import os
+import random
+import tarfile
 import uuid
 from collections.abc import Iterator
 from dataclasses import replace
@@ -27,7 +30,7 @@ from rayferry import TransferError, pack, transfer, undelete, unpack
 from rayferry.backends import open_backend
 from rayferry.backends.base import CHANGED, Backend, MiB
 from rayferry.meta import FileMeta, Kind, Spec
-from rayferry.packer import LIMITS
+from rayferry.packer import LIMITS, STREAM_CHUNK
 from rayferry.roots import RootLost
 from rayferry.state import State
 from rayferry.sync import lacking, still_there
@@ -148,6 +151,13 @@ def every(capability: str = "") -> pytest.MarkDecorator:
         for name in CAPS], indirect=True)
 
 
+def headers(b: Backend, rel: str) -> dict[str, str]:
+    """What the store keeps with an object, as a look at it says: a read from GCS says none."""
+    meta = b.head(rel)
+    assert meta is not None, rel
+    return dict(meta.attrs)
+
+
 def put(b: Backend, rel: str, data: bytes, **attrs: str) -> FileMeta:
     parent = rel.rpartition("/")[0]
     if parent:
@@ -186,6 +196,31 @@ def test_write_head_read_list(store: Backend) -> None:
     assert store.head("dir/missing") is None
 
 
+@every("multipart")  # a run's preflight tries a multipart upload
+def test_unpack_streams_an_archive_larger_than_a_window_and_leaves_it_after(
+        store: Backend, tmp_path: Path) -> None:
+    """An archive is read a window at a time, by ranged reads of the version listed, and its
+    files written as they come. Run again, one look finds the last of them: it is left."""
+    rng = random.Random(3)
+    members = {f"m{i:02d}": rng.randbytes(25 * MiB if i % 10 == 0 else 1000) for i in range(30)}
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w:gz", compresslevel=1) as t:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            t.addfile(info, io.BytesIO(data))
+    assert raw.tell() > STREAM_CHUNK
+    put(store, "in/s.tar.gz", raw.getvalue())
+    there = dict(store.spec.options)
+    run = {"src_options": there, "dst_options": there, "state_dir": str(tmp_path / "state")}
+    s = unpack(f"{store.spec.uri}/in", f"{store.spec.uri}/out", **run)
+    assert (s["mapped"], s["outputs"], s["failed"]) == (1, 30, 0), s["first_problems"]
+    for name, data in members.items():
+        assert store.read(f"out/{name}", 0, None, None)[0] == data
+    again = unpack(f"{store.spec.uri}/in", f"{store.spec.uri}/out", **run)
+    assert (again["mapped"], again["same"], again["outputs"]) == (0, 1, 0)
+
+
 @every("multipart")  # a copy's preflight tries a multipart upload
 def test_a_file_from_a_disk_is_stored_as_the_type_its_name_says(store: Backend,
                                                                  tmp_path: Path) -> None:
@@ -204,12 +239,12 @@ def test_a_file_from_a_disk_is_stored_as_the_type_its_name_says(store: Backend,
         transfer(str(folder), store.spec.uri, dst_options=there,
                  state_dir=str(tmp_path / f"state-{folder.name}"))
 
-    def kind(rel: str, end: int | None = None) -> str | None:
-        return store.read(rel, 0, end, None)[1].get("content_type")
+    def kind(rel: str) -> str | None:
+        return headers(store, rel).get("content_type")
 
     kept = not store.caps.dirs  # a filesystem keeps no type: there the files come back bare
     html, tar = ("text/html", "application/x-tar") if kept else (None, None)
-    assert [kind("index.html"), kind("empty.html"), kind("big.html", 1)] == [html] * 3
+    assert [kind("index.html"), kind("empty.html"), kind("big.html")] == [html] * 3
     assert kind("rows.csv.gz") != "text/csv"
     pack(str(site), f"{store.spec.uri}/packed", name="site", dst_options=there,
          state_dir=str(tmp_path / "packing"))
@@ -234,12 +269,12 @@ def test_headers_set_with_dst_opt_are_on_every_object(store: Backend, tmp_path: 
             transfer(str(site), store.spec.uri, dst_options=there, state_dir=str(tmp_path / "s0"))
         return
     transfer(str(site), f"{store.spec.uri}/a", dst_options=there, state_dir=str(tmp_path / "s1"))
-    got = store.read("a/index.html", 0, None, None)[1]
+    got = headers(store, "a/index.html")
     assert (got.get("cache_control"), got.get("meta:owner"), got.get("content_type")) == (
         "max-age=60", "team", "text/html")
     transfer(f"{store.spec.uri}/a", f"{store.spec.uri}/b", src_options=plain,
              dst_options={**there, "cache_control": "no-cache"}, state_dir=str(tmp_path / "s2"))
-    assert store.read("b/index.html", 0, None, None)[1].get("cache_control") == "no-cache"
+    assert headers(store, "b/index.html").get("cache_control") == "no-cache"
     with pytest.raises(ValueError, match="server-side auto or never"):
         transfer(f"{store.spec.uri}/a", f"{store.spec.uri}/c", src_options=plain,
                  dst_options=there, server_side="always", state_dir=str(tmp_path / "s3"))
