@@ -161,7 +161,8 @@ class Plan:
 
     def _add_map(self, f: FileMeta) -> None:
         """A file to give to a map's function: whole, or a line file in parts that run side by
-        side. A Lambda function is given an object of any size."""
+        side. A Lambda function is given an object of any size, and so is unpack an archive,
+        which it streams."""
         job = self.route.map
         assert job is not None
         if job.gather:  # its group is made in memory, as a map's file is read
@@ -182,7 +183,7 @@ class Plan:
             for i in range(n):
                 self.queues.push(Op(OpKind.MAP, f, i * job.split, min((i + 1) * job.split, f.size),
                                     part=i))
-        elif self.route.job != "lambda" and f.size > MAP_MOST:
+        elif self.route.job != "lambda" and not job.unpacks and f.size > MAP_MOST:
             self.ledger.settled(f, "failed", TOO_BIG)
         else:
             self.queues.push(Op(OpKind.MAP, f))

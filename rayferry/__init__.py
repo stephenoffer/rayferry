@@ -541,7 +541,7 @@ def convert(
                 max_connections=max_connections)
 
 
-GROUP = 1 << 30  # pack's and compact's outputs, and the most unpack reads whole
+GROUP = 1 << 30  # pack's and compact's outputs, at most
 
 
 def pack(
@@ -663,8 +663,9 @@ def unpack(
 ) -> dict[str, Any]:
     """Write every file of every tar archive (compressed or not) and zip archive under src to
     dst, under the archive's folder: a/b.tar's c/d.jpg to dst/a/c/d.jpg. Returns the run
-    summary. Each archive is read whole: one over 1 GiB fails. A rerun unpacks every archive
-    again.
+    summary. An archive of any size streams through, its files written as they come; one of
+    them over 1 GiB fails the archive, and what came before it is written. A rerun unpacks
+    every archive again.
     """
     from rayferry.meta import MapJob
     from rayferry.shards import ARCHIVES

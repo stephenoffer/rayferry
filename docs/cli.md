@@ -410,9 +410,10 @@ file added in the middle changes the shards after it.
 codec Rayferry reads (`.tar.gz`, `.tgz`, `.tar.zst` and so on), and zip. An archive's files go
 to DST under its folder: `a/b.tar` holding `c/d.jpg` makes `DST/a/c/d.jpg`. Folders, links and
 devices in an archive are left out, and a file named twice is the last one, as `tar -x` leaves
-it. An archive that names a file outside its folder (`../x`, `/etc/x`) fails, and nothing of
-it is written. Archives are read whole: one over 1 GiB fails. A rerun unpacks every archive
-again.
+it. An archive of any size streams through, read 64 MiB at a time, and its files are written as
+they come, 16 at a time. Each of them is held whole while it is written: a file over 1 GiB fails
+the archive, as a name outside its folder (`../x`, `/etc/x`) does. The files before it are
+written, and nothing after. A rerun unpacks every archive again.
 
 `rayferry compact SRC DST` joins the files of each folder that are of one kind into fewer,
 in the same folder of DST. Each is named for its place and for the files in it, such as

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import io
 import logging
 import math
 import random
@@ -50,7 +51,16 @@ from rayferry.meta import (
     UnitResult,
     past,
 )
-from rayferry.packer import LIMITS, PIPED_FROM, READERS, STREAM_CHUNK, batch_key, hash_key, pipes
+from rayferry.packer import (
+    LIMITS,
+    MAP_MOST,
+    PIPED_FROM,
+    READERS,
+    STREAM_CHUNK,
+    batch_key,
+    hash_key,
+    pipes,
+)
 from rayferry.pipe import Pipe
 from rayferry.roots import RootLost, confirm
 
@@ -175,14 +185,19 @@ class Meter:
             raise
         except Exception as exc:
             raise PhaseError(side, backend.endpoint, backend.classify(exc), exc) from exc
-        seconds, cpu = time.perf_counter() - t, time.thread_time() - c
+        self.record(backend.endpoint, side, tkey, size, time.perf_counter() - t,
+                    time.thread_time() - c)
+        return result
+
+    def record(self, endpoint: str, side: str, tkey: str, size: int, seconds: float,
+               cpu: float) -> None:
+        """A timing taken outside timed(): an archive's unpacking, between its reads."""
         with self.lock:
-            self.stats.setdefault((backend.endpoint, side, tkey), Stats()).add(size, seconds, cpu)
+            self.stats.setdefault((endpoint, side, tkey), Stats()).add(size, seconds, cpu)
             if side == "r":
                 self.read += size
             elif side == "w":
                 self.written += size
-        return result
 
     def failed(self, err: PhaseError) -> None:
         """A throttle is the store's answer to the whole cluster, which slows down for it. It
@@ -322,6 +337,8 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
         return _invoke(i, f, job, x)
     if op.members:
         return _gather(i, op, f, x, job)
+    if job.unpacks:
+        return _unpack(i, f, x, job)
     suffix = job.suffix
     if op.end:  # a part of a line file: its lines, after the file's first if that names columns
         data = _lines(x, f, op.start, op.end, op.end - op.start)
@@ -341,8 +358,6 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
         if isinstance(err.__cause__, maps.TryAgain):
             return OpResult(i, Outcome.RETRY, f"the function asked to try again: {err.__cause__}")
         raise
-    if job.unpacks:  # (name, bytes) for each of an archive's files
-        return _scatter(i, f, got, x)
     if got is None:
         return OpResult(i, Outcome.DONE)
     if not isinstance(got, (bytes, bytearray, memoryview)):
@@ -449,32 +464,123 @@ def _member(x: Ctx, m: FileMeta) -> bytes:
     raise AssertionError("unreachable")
 
 
-def _scatter(i: int, f: FileMeta, got: Any, x: Ctx) -> OpResult:
-    """rayferry unpack: each of an archive's files, written READERS at a time beside it."""
-    folder = f.rel.rpartition("/")[0]
-    files = [(f"{folder}/{name}" if folder else name, bytes(data)) for name, data in got]
-    _folders(x, [rel for rel, _ in files])
-
-    def put(item: tuple[str, bytes]) -> None:
-        rel, body = item
-        crc = _crc(body, x.unit.verify)
-        made = replace(f, rel=rel, size=len(body), crc32c=crc, version=None, sparse=False)
-        x.meter.timed(x.dst, "w", made.type_key, len(body), x.dst.write, rel, body,
-                      {**named_type(rel), **x.put}, made, x.unit.no_clobber, crc)
-
-    if files:
-        with ThreadPoolExecutor(min(READERS, len(files))) as pool:
-            list(pool.map(put, files))
-    return OpResult(i, Outcome.DONE, attrs=(("result", f"{len(files)} files"),
-                                            ("outputs", str(len(files)))))
-
-
 def _folders(x: Ctx, rels: list[str]) -> None:
     """Where a store has folders, those these files go in: a file there is written only into
     one that is there."""
     if x.dst.caps.dirs:
         for folder in sorted({rel.rpartition("/")[0] for rel in rels} - {""}):
             x.meter.timed(x.dst, "m", "mkdir", 0, x.dst.mkdir, folder)
+
+
+IN_FLIGHT = 256 << 20  # an archive's files read and not yet written: one larger goes alone
+
+
+class _Window(io.RawIOBase):
+    """A file as a file object, read a window of STREAM_CHUNK at a time where it is asked for:
+    on the op's own thread, so that a read that hangs is given up as any other is."""
+
+    def __init__(self, x: Ctx, f: FileMeta) -> None:
+        super().__init__()
+        self.x, self.f, self.pos, self.at, self.data = x, f, 0, 0, b""
+        self.seconds = self.cpu = 0.0  # spent reading
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def tell(self) -> int:
+        return self.pos
+
+    def seek(self, pos: int, whence: int = 0) -> int:
+        self.pos = pos + (0, self.pos, self.f.size)[whence]
+        return self.pos
+
+    def readinto(self, b: Any) -> int:
+        if self.pos >= self.f.size:
+            return 0
+        if not self.at <= self.pos < self.at + len(self.data):
+            t, c = time.perf_counter(), time.thread_time()
+            self.data = b""  # not two windows held at once
+            self.data, _ = _read(self.x, self.f, self.pos,
+                                 min(self.pos + STREAM_CHUNK, self.f.size))
+            self.at = self.pos
+            self.seconds += time.perf_counter() - t
+            self.cpu += time.thread_time() - c
+        got = self.data[self.pos - self.at:self.pos - self.at + len(b)]
+        b[:len(got)] = got
+        self.pos += len(got)
+        return len(got)
+
+
+def _unpack(i: int, f: FileMeta, x: Ctx, job: MapJob) -> OpResult:
+    """rayferry unpack: each of an archive's files written beside it as the archive is read,
+    READERS at a time and IN_FLIGHT bytes held at most, so an archive of any size streams
+    through. Each file is held whole: one over MAP_MOST fails the archive, as a name that lands
+    outside its folder does, and what came before it is written."""
+    folder = f.rel.rpartition("/")[0]
+    src, done = _Window(x, f), threading.Condition()
+    held, writing, names, folders = 0, set[str](), set[str](), set[str]()
+    broken: list[BaseException] = []
+    waited = 0.0
+
+    def put(rel: str, body: bytes) -> None:
+        nonlocal held
+        try:
+            crc = _crc(body, x.unit.verify)
+            made = replace(f, rel=rel, size=len(body), crc32c=crc, version=None, sparse=False)
+            x.meter.timed(x.dst, "w", made.type_key, len(body), x.dst.write, rel, body,
+                          {**named_type(rel), **x.put}, made, x.unit.no_clobber, crc)
+        except BaseException as exc:
+            broken.append(exc)
+        finally:
+            with done:
+                held -= len(body)
+                writing.discard(rel)
+                done.notify_all()
+
+    t, c = time.perf_counter(), time.thread_time()
+    pool = ThreadPoolExecutor(READERS)
+    try:
+        try:
+            for name, size, got in shards.members(io.BufferedReader(src, 1 << 20), f):
+                if size > MAP_MOST:
+                    raise ValueError(f"{f.rel} holds {name}, over 1 GiB: each file of an "
+                                     "archive is held whole while it is written")
+                rel = f"{folder}/{name}" if folder else name
+                waiting = time.perf_counter()
+                with done:  # room for it, and a name twice in it written in turn
+                    while not broken and (rel in writing or (held and held + size > IN_FLIGHT)):
+                        done.wait()
+                waited += time.perf_counter() - waiting
+                if broken:
+                    break
+                body = got.read()
+                parent = rel.rpartition("/")[0]
+                if x.dst.caps.dirs and parent and parent not in folders:
+                    x.meter.timed(x.dst, "m", "mkdir", 0, x.dst.mkdir, parent)
+                    folders.add(parent)
+                with done:
+                    held += len(body)
+                    writing.add(rel)
+                names.add(rel)
+                pool.submit(put, rel, body)
+        except (PhaseError, GivenUp):
+            raise
+        except Exception as exc:  # in the archive: its failure, as a function's would be
+            raise PhaseError("f", job.endpoint, maps.Function.classify(exc), exc) from exc
+    finally:
+        waiting = time.perf_counter()
+        pool.shutdown(wait=True)
+        waited += time.perf_counter() - waiting
+    if broken:
+        raise broken[0]
+    x.meter.record(job.endpoint, "f", f.type_key, f.size,
+                   max(time.perf_counter() - t - src.seconds - waited, 0.0),
+                   max(time.thread_time() - c - src.cpu, 0.0))
+    return OpResult(i, Outcome.DONE, attrs=(("result", f"{len(names)} files"),
+                                            ("outputs", str(len(names)))))
 
 
 RESULT_MOST = 4096  # characters of a function's result kept for results.parquet

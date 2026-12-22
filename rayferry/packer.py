@@ -280,16 +280,19 @@ def map_cost(size: int, tkey: str, route: Route, model: Model, n: int = 1) -> Op
     if job.invoked:
         t, c = model.predict(job.endpoint, "w", tkey, size)
         return t, c, 0, 0, ((f"{job.endpoint}|w", 1),)
-    out, held = model.map_ratios(job.endpoint, min(queue_of(size), len(LIMITS) - 1))
+    out, ratio = model.map_ratios(job.endpoint, min(queue_of(size), len(LIMITS) - 1))
+    held = int(size * ratio)
+    if job.unpacks:  # streamed: a window of the archive, and its files being written
+        held = min(held, STREAM_CHUNK + MAP_MOST)
     tr, cr = model.predict(route.src_ep, "r", tkey, size // n)
     tf, cf = model.predict(job.endpoint, "f", tkey, size)
     reqs: Requests = ((f"{route.src_ep}|r", n),)
     tr, cr = tr * n / min(n, READERS), cr * n
     if not job.writes:
-        return tr + tf, cr + cf, size, int(size * held), reqs
+        return tr + tf, cr + cf, size, held, reqs
     k = max(1, size // UNPACKED) if job.unpacks else 1
     tw, cw = model.predict(route.dst_ep, "w", tkey, int(size * out) // k)
-    return (tr + tf + tw * k / min(k, READERS), cr + cf + cw * k, size, int(size * held),
+    return (tr + tf + tw * k / min(k, READERS), cr + cf + cw * k, size, held,
             (*reqs, (f"{route.dst_ep}|w", k)))
 
 
