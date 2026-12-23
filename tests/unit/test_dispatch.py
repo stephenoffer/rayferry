@@ -476,7 +476,7 @@ def test_a_unit_late_as_its_peers_are_has_no_twin(monkeypatch: pytest.MonkeyPatc
     units on time waits on something of its own, and has one."""
     d, launched = flying(monkeypatch)
     peer = Flight(d.flights["ref0"].unit, d.flights["ref0"].cand, 0.0)
-    d.flights["peer"] = peer
+    d.flights["peer"], peer.refs["peer"] = peer, d.nodes["b"]  # sent, as _launch sends one
     d._speculate(100.0)
     assert launched == ["a"]  # both 100 times as long, and nothing on time lately
     d.ratios.extend([1.2, 0.9, 7.0])  # lately, most on time
