@@ -23,6 +23,8 @@ from rayferry.probe import MANY, Counters, NodeProbe, Preflight
 from rayferry.roots import local_root, sample
 
 RATES = ("rx", "tx", "disk_r", "disk_w")
+QUIET_BPS = 1e6  # what a node moves without a unit: Ray, the counters, logs
+QUIET_SHARE = 0.02  # of its own peak: a unit that trickles, where it once ran at its cards' speed
 UNIT_SHARE = 8  # at its estimates a node runs at least this many units: fine grain to pack
 LOSSY = 0.02  # more retransmits than this above a path's usual share mean congestion
 
@@ -161,6 +163,8 @@ class Node:
     carried: dict[str, float] = field(default_factory=dict)  # bytes its units report, this tick
     recent: dict[str, deque[tuple[float, float]]] = field(default_factory=dict)  # per second, in
     # the last ten ticks, by the counters and by the units
+    quiet: float = 0.0  # seconds it has moved next to nothing, by its own clock
+    peak: float = 0.0  # the most its cards and disks have moved in a second, in all
     denied: float = 0.0  # since when every unit has found its credentials not to work
     ops: float = 0.0
     errors: float = 0.0
@@ -214,6 +218,10 @@ class Node:
             self.rates["cpu"] = (c.cpu - p.cpu) / dt
             self.rates["mem"] = float(c.mem)
             self.rates["retrans"] = (c.retrans - p.retrans) / sent if sent > 1000 else 0.0
+            moving = sum(self.rates[dim] for dim in RATES)
+            self.peak = max(self.peak, moving)
+            still = moving < max(QUIET_BPS, QUIET_SHARE * self.peak)
+            self.quiet = self.quiet + dt if still else 0.0
             if sent > 1000:
                 self.losses.append(self.rates["retrans"])
         self.last = c
