@@ -19,6 +19,7 @@ from rayferry import (
     __version__,
     check,
     compact,
+    config,
     convert,
     delete,
     hashes,
@@ -31,7 +32,9 @@ from rayferry import (
     unpack,
 )
 from rayferry import map as map_files
+from rayferry.completion import SHELLS, script
 from rayferry.formats import TARGETS
+from rayferry.meta import WORKER_LOGS
 
 GB = 1e9
 SIZES = {"": 1, "b": 1, "k": 1 << 10, "m": 1 << 20, "g": 1 << 30, "t": 1 << 40, "p": 1 << 50}
@@ -73,13 +76,26 @@ def _parser() -> argparse.ArgumentParser:
         c = sub.add_parser(name, help=text)
         c.add_argument("src")
         c.add_argument("dst")
-        c.add_argument("--overwrite", choices=("never", "if-different", "always"),
-                       default="if-different")
-        c.add_argument("--verify", choices=("size", "checksum"), default="size")
-        c.add_argument("--server-side", choices=("auto", "never", "always"), default="auto")
+        c.add_argument("--overwrite",
+                       choices=("never", "if-different", "if-size-differs", "always"),
+                       default="if-different",
+                       help="replace a file DST has: if-different (its size or checksum "
+                       "differs, or, without checksums, SRC is newer), if-size-differs (only "
+                       "its size), never, or always (default: %(default)s)")
+        c.add_argument("--verify", choices=("size", "checksum"), default="size",
+                       help="check each file by size, or also by a CRC32C of every byte read "
+                       "(default: %(default)s)")
+        c.add_argument("--server-side", choices=("auto", "never", "always"), default="auto",
+                       help="copy inside the store when both ends are in one: auto (where that "
+                       "is faster), always, or never (default: %(default)s)")
         c.add_argument("--max-gbps", type=float, help="cap on total bandwidth, Gbit/s")
         c.add_argument("--state-dir", help="where run state goes (a path or URI)")
-        c.add_argument("--profile", help="learned performance profile to load and save")
+        c.add_argument("--perf-profile", metavar="FILE",
+                       help="load what an earlier run learned about speeds from FILE, and save "
+                       "the update there")
+        c.add_argument("--profile", metavar="FILE",
+                       help="the same as --perf-profile for now; a later release makes it choose "
+                       "the AWS credentials profile, as aws and s5cmd do")
         c.add_argument("--dry-run", action="store_true", help="scan and report, copy nothing")
         c.add_argument("--abort-incomplete", action="store_true",
                        help="abort open multipart uploads if the run stops early")
@@ -90,7 +106,8 @@ def _parser() -> argparse.ArgumentParser:
         c.add_argument("--max-connections", type=int, metavar="N",
                        help="most connections to copy with across the cluster")
         c.add_argument("--manifest", action="store_true",
-                       help="list every file copied in copied-*.parquet in the state directory")
+                       help="list every file copied in copied-*.parquet in the state directory, "
+                       "or with --dry-run every file it would copy, in planned-*.parquet")
         if name == "sync":
             c.add_argument("--max-delete", type=int, metavar="N",
                            help="delete nothing if the mirror would delete more than N files")
@@ -124,14 +141,15 @@ def _parser() -> argparse.ArgumentParser:
     u.add_argument("uri")
     u.add_argument("--dry-run", action="store_true", help="list and count, bring back nothing")
     m = sub.add_parser("map", help="give every file under SRC to a Python function, or every "
-                       "S3 object to an AWS Lambda function")
+                       "S3 object to an AWS Lambda function, on Lambda or here")
     m.add_argument("src")
     m.add_argument("dst", nargs="?", help="where the bytes the function returns are written")
     how = m.add_mutually_exclusive_group(required=True)
     how.add_argument("--fn", metavar="MODULE:FUNCTION",
                      help="a function every node can import, called fn(data, meta, **args)")
-    how.add_argument("--lambda", dest="lambda_function", metavar="ARN",
-                     help="a Lambda function, invoked with the event S3 Batch Operations sends")
+    how.add_argument("--lambda", dest="lambda_function", metavar="ARN|MODULE:FUNCTION",
+                     help="a Lambda function, invoked with the event S3 Batch Operations sends; "
+                          "or its handler, which every node can import, run here with it")
     m.add_argument("--arg", type=pair, action="append", default=[], metavar="KEY=VALUE",
                    help="a keyword argument for the function; a Lambda's userArguments")
     m.add_argument("--suffix", default="", help="added to each output's name")
@@ -199,9 +217,11 @@ def _parser() -> argparse.ArgumentParser:
                         "node, each onto its own disk")
     st.add_argument("src")
     st.add_argument("dst")
-    st.add_argument("--overwrite", choices=("never", "if-different", "always"),
-                    default="if-different")
-    st.add_argument("--verify", choices=("size", "checksum"), default="size")
+    st.add_argument("--overwrite",
+                    choices=("never", "if-different", "if-size-differs", "always"),
+                    default="if-different", help="as for copy (default: %(default)s)")
+    st.add_argument("--verify", choices=("size", "checksum"), default="size",
+                    help="as for copy (default: %(default)s)")
     st.add_argument("--dry-run", action="store_true", help="list and count, copy nothing")
     st.add_argument("--state-dir", help="where each node's state goes, in a folder named for it")
     st.add_argument("--max-cpus", type=float, help="most Ray CPUs to hold on each node")
@@ -210,7 +230,8 @@ def _parser() -> argparse.ArgumentParser:
     d = sub.add_parser("delete", help="delete everything under URI that the filters select")
     d.add_argument("uri")
     d.add_argument("--max-delete", type=int, metavar="N",
-                   help="delete nothing if there are more than N files")
+                   help="list everything first, and delete nothing if there are more than "
+                   "N files")
     d.add_argument("--dry-run", action="store_true", help="list and count, delete nothing")
     for c in (k, h, w, r, u, m, v, pk, cp, un, d):
         c.add_argument("--state-dir", help="where run state goes (a path or URI)")
@@ -219,10 +240,14 @@ def _parser() -> argparse.ArgumentParser:
         c.add_argument("--max-connections", type=int, metavar="N",
                        help="most connections to use across the cluster")
     for name, c in sub.choices.items():
-        c.add_argument("--include", action="append", default=[], metavar="GLOB")
-        c.add_argument("--exclude", action="append", default=[], metavar="GLOB")
+        c.add_argument("--include", action="append", default=[], metavar="GLOB",
+                       help="only paths that match; repeat it for several patterns")
+        c.add_argument("--exclude", action="append", default=[], metavar="GLOB",
+                       help="skip paths that match; repeatable, and it wins over --include")
         if name not in ("delete", "rewrite", "restore", "undelete"):  # a link leads elsewhere
-            c.add_argument("--symlinks", choices=("follow", "skip"), default="follow")
+            c.add_argument("--symlinks", choices=("follow", "skip"), default="follow",
+                           help="follow links to files, or skip every link; links to folders "
+                           "are never followed (default: %(default)s)")
         c.add_argument("--min-size", type=size, default=0, help="skip smaller files (64K, 1G)")
         c.add_argument("--max-size", type=size, help="skip larger files")
         c.add_argument("--min-age", type=duration, help="skip files modified more recently (15m)")
@@ -235,7 +260,13 @@ def _parser() -> argparse.ArgumentParser:
         c.add_argument("--json-progress", action="store_true",
                        help="one line of JSON per second on stdout, and the summary as the last")
         c.add_argument("-q", "--quiet", action="store_true", help="no progress lines")
-        c.add_argument("-v", "--verbose", action="store_true")
+        c.add_argument("-v", "--verbose", action="count", default=0,
+                       help="log what the controller does every 30 seconds and each estimate it "
+                       "lowers; -vv also shows what the Ray workers print and log")
+        c.add_argument("--log-file", metavar="PATH", help="also append the log to PATH")
+    done = sub.add_parser("completion", help="print shell completion: eval \"$(rayferry "
+                          "completion bash)\", or zsh, or rayferry completion fish | source")
+    done.add_argument("shell", choices=SHELLS)
     return p
 
 
@@ -292,8 +323,35 @@ def main(argv: list[str] | None = None) -> int:
 
 def _main(argv: list[str] | None, out: IO[str]) -> int:
     args = _parser().parse_args(argv)
-    logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING,
-                        format="%(asctime)s %(levelname)s %(message)s")
+    if args.command == "completion":  # none of the options below are its
+        out.write(script(_parser(), args.shell))
+        return 0
+    shape = "%(asctime)s %(levelname)s %(message)s"
+    logging.basicConfig(level=logging.INFO if args.verbose else logging.WARNING, format=shape)
+    if args.log_file:  # not through basicConfig: it does nothing once the log has a handler
+        to_file = logging.FileHandler(args.log_file)
+        to_file.setFormatter(logging.Formatter(shape))
+        logging.getLogger().addHandler(to_file)
+    if args.verbose > 1:
+        os.environ[WORKER_LOGS] = "1"
+    if getattr(args, "profile", None):  # aws and s5cmd take --profile for credentials
+        if args.perf_profile:
+            print("rayferry: give --perf-profile alone, not --profile with it", file=sys.stderr)
+            return 2
+        print("rayferry: --profile will choose the AWS credentials profile in a later release. "
+              "For a speed profile use --perf-profile FILE, and for credentials --src-opt or "
+              "--dst-opt profile=NAME", file=sys.stderr)
+    try:  # NAME:PATH, a store named in the config file: before any option is read
+        named = config.stores()
+    except ValueError as exc:
+        print(f"rayferry: {exc}", file=sys.stderr)
+        return 2
+    for side in ("src", "dst"):
+        if (where := getattr(args, side, None)) is not None:
+            uri, options = config.resolve(where, named)
+            setattr(args, side, uri)
+            if hasattr(args, f"{side}_opt"):  # those given here win
+                setattr(args, f"{side}_opt", [*options.items(), *getattr(args, f"{side}_opt")])
     files = None
     if args.files_from:
         with args.files_from as f:
@@ -383,7 +441,7 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
                 args.src, args.dst, move=args.command == "move", overwrite=args.overwrite,
                 verify=args.verify, server_side=args.server_side, max_gbps=args.max_gbps,
                 dst_options=dict(args.dst_opt), state_dir=args.state_dir,
-                profile=args.profile, dry_run=args.dry_run,
+                profile=args.perf_profile or args.profile, dry_run=args.dry_run,
                 abort_incomplete=args.abort_incomplete, max_cpus=args.max_cpus,
                 max_connections=args.max_connections, manifest=args.manifest,
                 mirror=args.command == "sync", max_delete=getattr(args, "max_delete", None),
@@ -502,7 +560,8 @@ def _grouped(s: dict[str, Any], command: str) -> str:
     line = (f"rayferry: {command}ed {s['mapped']:,} {what} ({s['bytes'] / GB:,.1f} GB) into "
             f"{s['outputs']:,} {made} in {s['seconds']:,.0f} s")
     if s.get("same"):
-        line += f"; {s['same']:,} were in {made} already"
+        line += f"; {s['same']:,} " + (
+            "were unpacked already" if command == "unpack" else f"were in {made} already")
     if s.get("failed"):
         line += f"; {s['failed']:,} failed: see {s['state_dir']}/failures.parquet"
     return line

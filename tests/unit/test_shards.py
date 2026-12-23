@@ -7,9 +7,11 @@ import importlib
 import io
 import math
 import pkgutil
+import random
 import re
 import tarfile
 import threading
+import time
 import zipfile
 from dataclasses import replace
 from pathlib import Path
@@ -27,12 +29,12 @@ from rayferry.backends.base import GiB, MiB
 from rayferry.backends.posixfs import Posix
 from rayferry.meta import FileMeta, MapJob, Op, OpKind, OpResult, Outcome, Spec
 from rayferry.model import Model
-from rayferry.packer import READERS, Route, op_cost
+from rayferry.packer import MAP_MOST, READERS, STREAM_CHUNK, Route, op_cost
 from rayferry.plan import TOO_BIG
 from rayferry.scan import ScanConfig, _beside
 from rayferry.shards import compact_groups, join, pack_groups, sample, tar, unpack
 from rayferry.worker import Ctx, Meter, Pace, TokenBucket
-from tests.unit.test_map import plan_of
+from tests.unit.test_map import ARN, HANDLER, WRITES, plan_of
 from tests.unit.test_pack import S3 as S3_CAPS
 
 PACK = MapJob("rayferry.shards:tar", "fn://rayferry.shards.tar", writes=True, gather="pack",
@@ -170,6 +172,8 @@ def test_line_files_are_joined_a_line_each_and_a_csv_header_once() -> None:
 
 
 def archive(kind: str, members: dict[str, bytes]) -> bytes:
+    if kind == "tar.zst":
+        return pa.Codec("zstd").compress(archive("tar", members), asbytes=True)
     out = io.BytesIO()
     if kind == "zip":
         with zipfile.ZipFile(out, "w") as z:
@@ -191,7 +195,7 @@ def archive(kind: str, members: dict[str, bytes]) -> bytes:
     return out.getvalue()
 
 
-@pytest.mark.parametrize("kind", ["tar", "tar.gz", "tgz", "zip"])
+@pytest.mark.parametrize("kind", ["tar", "tar.gz", "tgz", "tar.zst", "zip"])
 def test_an_archive_unpacks_to_its_files_alone(kind: str) -> None:
     members = {"a/1.jpg": b"one", "./b.txt": b"two", "c": b""}
     got = unpack(archive(kind, members), FileMeta(f"x/s.{kind}", 0))
@@ -372,7 +376,245 @@ def test_an_archive_is_unpacked_beside_itself(dirs: bool) -> None:
     [r] = run(UNPACK, [Op(OpKind.MAP, FileMeta("d/s.tar", len(src.data["d/s.tar"])))], src, dst)
     assert r.outcome is Outcome.DONE and dict(r.attrs)["outputs"] == "2"
     assert dst.data == {"d/a/1.jpg": b"one", "d/b": b"two"}
-    assert dst.made == (["d", "d/a"] if dirs else [])
+    assert sorted(dst.made) == (["d", "d/a"] if dirs else [])  # each as its first file comes
+
+
+def unpacked(src: Store, dst: Store, rel: str, put: dict[str, str] | None = None,
+             op: Op | None = None) -> tuple[OpResult, Meter]:
+    unit = SimpleNamespace(verify=False, no_clobber=False, threads=2, map=UNPACK)
+    x = Ctx(cast(Any, unit), cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf),
+            put=put or {})
+    whole = op or Op(OpKind.MAP, FileMeta(rel, len(src.data[rel])))
+    [r] = worker._results([whole], x, lambda i, op: (
+        worker._run_op(i, op, x, TokenBucket(math.inf, 2), threading.Event())))
+    return r, x.meter
+
+
+@pytest.mark.parametrize("kind", ["tar", "tar.gz", "tar.zst", "zip"])
+def test_an_archive_streams_through_a_window_at_a_time(kind: str,
+                                                        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read whole, an archive over 1 GiB failed: it is read a window at a time, and its files
+    written as they come. Its unpacking is timed apart from its reads."""
+    monkeypatch.setattr(worker, "STREAM_CHUNK", 1024)
+    found = {f"f{i:02d}": random.Random(i).randbytes(300) for i in range(40)}
+    rel = f"d/s.{kind}"
+    src, dst, sizes = Store({rel: archive(kind, found)}), Store({}), list[int]()
+    read = src.read
+
+    def counted(rel: str, start: int, end: int | None, version: str | None) -> Any:
+        sizes.append((len(src.data[rel]) if end is None else end) - start)
+        return read(rel, start, end, version)
+
+    src.read = counted
+    r, meter = unpacked(src, dst, rel)
+    assert r.outcome is Outcome.DONE and dict(r.attrs)["outputs"] == "40"
+    assert dict(r.attrs)["output"] == "d/f39"  # the last it wrote, for a later run to look for
+    assert dst.data == {f"d/{name}": data for name, data in found.items()}
+    assert len(sizes) > 1 and max(sizes) <= 1024
+    assert meter.stats[UNPACK.endpoint, "f", FileMeta(rel, 0).type_key].s == len(src.data[rel])
+
+
+@pytest.mark.parametrize("kind", ["tar.gz", "tar.zst"])
+def test_a_store_error_inside_an_archive_is_the_stores_and_tried_again(
+        kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Raised through a decompressor, it is still the store's: the archive is read again, and
+    not failed as one that cannot be read."""
+    monkeypatch.setattr(worker, "STREAM_CHUNK", 1024)
+    found = {f"f{i:02d}": random.Random(i).randbytes(300) for i in range(10)}
+    rel = f"s.{kind}"
+    src, dst, calls = Store({rel: archive(kind, found)}), Store({}), [0]
+    read = src.read
+
+    def once(rel: str, start: int, end: int | None, version: str | None) -> Any:
+        calls[0] += 1
+        if calls[0] == 2:
+            raise worker.maps.TryAgain("slow down")
+        return read(rel, start, end, version)
+
+    src.read = once
+    r, _ = unpacked(src, dst, rel)
+    assert r.outcome is Outcome.DONE and dst.data == found and calls[0] > 2
+
+
+def test_headers_set_on_write_reach_every_file_of_an_archive() -> None:
+    src, dst = Store({"s.tar": archive("tar", {"a": b"1", "b/c.json": b"2"})}), Store({})
+    seen: dict[str, dict[str, str]] = {}
+
+    def write(rel: str, data: bytes, attrs: dict[str, str], *_: Any) -> None:
+        seen[rel] = attrs
+
+    dst.write = write
+    r, _ = unpacked(src, dst, "s.tar", {"cache_control": "no-cache", "meta:k": "v"})
+    assert r.outcome is Outcome.DONE and set(seen) == {"a", "b/c.json"}
+    assert all(a["cache_control"] == "no-cache" and a["meta:k"] == "v" for a in seen.values())
+    assert seen["b/c.json"]["content_type"] == "application/json"
+
+
+def test_a_name_twice_in_an_archive_is_written_in_turn() -> None:
+    """Written side by side, the first of the two could land last."""
+    out = io.BytesIO()
+    with tarfile.open(fileobj=out, mode="w") as t:
+        for data in (b"old", b"new"):
+            info = tarfile.TarInfo("a")
+            info.size = 3
+            t.addfile(info, io.BytesIO(data))
+    src, dst = Store({"s.tar": out.getvalue()}), Store({})
+    write = dst.write
+
+    def slow(rel: str, data: bytes, *rest: Any) -> None:
+        if data == b"old":
+            time.sleep(0.3)
+        write(rel, data, *rest)
+
+    dst.write = slow
+    r, _ = unpacked(src, dst, "s.tar")
+    assert r.outcome is Outcome.DONE and dict(r.attrs)["outputs"] == "1"
+    assert dst.data["a"] == b"new"
+
+
+def test_an_archive_holds_so_much_of_its_files_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(worker, "IN_FLIGHT", 10)
+    src, dst = Store({"s.tar": archive("tar", {f"f{i:02d}": b"four" for i in range(20)})}), Store(
+        {})
+    now, most, lock, write = [0], [0], threading.Lock(), dst.write
+
+    def held(rel: str, data: bytes, *rest: Any) -> None:
+        with lock:
+            now[0] += len(data)
+            most[0] = max(most[0], now[0])
+        time.sleep(0.01)
+        write(rel, data, *rest)
+        with lock:
+            now[0] -= len(data)
+
+    dst.write = held
+    r, _ = unpacked(src, dst, "s.tar")
+    assert r.outcome is Outcome.DONE and len(dst.data) == 20 and 0 < most[0] <= 10
+
+
+def test_an_archive_fails_at_a_name_outside_its_folder_or_a_file_too_big_to_hold(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Streamed, what came before is written, and nothing after."""
+    src = Store({"d/s.tar": archive("tar", {"a": b"one", "../x": b"two", "b": b"three"})})
+    dst = Store({})
+    r, _ = unpacked(src, dst, "d/s.tar")
+    assert r.outcome is Outcome.FAILED and "would land outside its folder" in r.detail
+    assert dst.data == {"d/a": b"one"}
+    monkeypatch.setattr(worker, "MAP_MOST", 4)
+    src, dst = Store({"s.tar": archive("tar", {"a": b"one", "big": b"fivee", "b": b"c"})}), Store(
+        {})
+    r, _ = unpacked(src, dst, "s.tar")
+    assert r.outcome is Outcome.FAILED and "held whole" in r.detail and dst.data == {"a": b"one"}
+
+
+def test_an_archive_of_any_size_is_planned_and_held_to_a_window_and_its_files(
+        tmp_path: Path) -> None:
+    plan = plan_of(UNPACK, "map", tmp_path)
+    plan.add([FileMeta("big.tar", 50 * GiB)])
+    assert not plan.ledger.failures.first
+    [op] = plan.queues.take(plan.queues.count.index(1), 1)
+    assert op_cost(op, plan.route, Model())[3] <= STREAM_CHUNK + MAP_MOST
+
+
+def queued(plan: Any) -> list[Op]:
+    return [op for i, n in enumerate(plan.queues.count) if n for op in plan.queues.take(i, n)]
+
+
+@pytest.mark.parametrize(("job", "kind", "left"), [
+    (MapJob(WRITES.fn, WRITES.endpoint), "apply", True),
+    (MapJob(ARN, "lambda://tag-it"), "lambda", True), (HANDLER, "lambda", True),
+    (WRITES, "map", False)])
+def test_a_resumed_run_leaves_what_an_earlier_attempt_finished(
+        job: MapJob, kind: str, left: bool, tmp_path: Path) -> None:
+    """What they did leaves nothing a listing would find: a function's results, a Lambda
+    function's work. A file changed since is done again. A map that writes is left to its
+    listing, which finds its outputs."""
+    a, b, c = FileMeta("a", 10, mtime=1.0, version="v1"), FileMeta("b", 10, mtime=2.0), FileMeta(
+        "c", 10)
+    first = plan_of(job, kind, tmp_path)
+    first.add([a, b, c])
+    for op in queued(first):
+        if op.file and op.file.rel != "c":  # c was under way when the run stopped
+            first.outcome(op, OpResult(0, Outcome.DONE, attrs=(("result", "1 files"),)))
+    first.state.write_parquet("results.parquet", first.results.parquet())
+    again = plan_of(job, kind, tmp_path)
+    assert again.state.resumed
+    again.add([a, replace(b, size=11), c])
+    assert sorted(op.file.rel for op in queued(again) if op.file) == (
+        ["b", "c"] if left else ["a", "b", "c"])
+    assert again.ledger.counts["same"] == left
+    assert [r["rel"] for r in again.results.first] == (["a"] if left else [])
+    again.state.write_parquet("results.parquet", again.results.parquet())
+    again.state.finish({}, complete=True)
+    later = plan_of(job, kind, tmp_path)  # a new run, once that one finished: all of it again
+    assert not later.state.resumed
+    later.add([a])
+    assert [op.file.rel for op in queued(later) if op.file] == ["a"]
+
+
+def test_unpack_looks_for_what_an_earlier_run_unpacked_and_leaves_it_if_there(
+        tmp_path: Path) -> None:
+    """Once a run has finished, the next leaves an archive it unpacked, unchanged since, if the
+    last file it wrote is there: one look, costed as one. Gone, the archive is unpacked again,
+    as one changed since is, one not done, or one that wrote nothing."""
+    a, b, c, d, e = (FileMeta("a.tar", 10, mtime=1.0, version="v1"), FileMeta("b.tar", 10),
+                     FileMeta("c.tar", 10), FileMeta("d.tar", 10), FileMeta("e.tar", 10))
+    first = plan_of(UNPACK, "map", tmp_path)
+    first.add([a, b, c, d, e])
+    for op in queued(first):
+        rel = cast(FileMeta, op.file).rel
+        if rel != "c.tar":  # which failed
+            wrote = () if rel == "e.tar" else (("output", f"{rel[0]}/z"),)
+            first.outcome(op, OpResult(0, Outcome.DONE, attrs=(("result", "1 files"), *wrote)))
+    first.state.write_parquet("results.parquet", first.report(False))
+    first.state.finish({}, complete=True)
+    later = plan_of(UNPACK, "map", tmp_path)
+    assert later.state.again and not later.state.resumed
+    later.add([a, replace(b, size=11), c, d, e])
+    ops = {cast(FileMeta, op.file).rel: op for op in queued(later)}
+    assert sorted(ops) == ["a.tar", "b.tar", "c.tar", "d.tar", "e.tar"]
+    assert [rel for rel, op in ops.items() if op.check] == ["a.tar", "d.tar"]
+    assert dict(ops["a.tar"].attrs) == {"there": "a/z"}
+    assert op_cost(ops["a.tar"], later.route, Model())[2:] == (0, 0, (("s3://o|r", 1),))
+    later.outcome(ops["a.tar"], OpResult(0, Outcome.SKIPPED))
+    later.outcome(ops["d.tar"], OpResult(0, Outcome.CHANGED, "d/z is gone"))
+    [again] = queued(later)
+    assert again.file == d and not again.check  # unpacked again, as an archive is
+    assert later.ledger.counts["same"] == 1
+    assert [r["rel"] for r in later.results.first] == ["a.tar"]
+
+
+def test_a_stopped_run_keeps_what_was_done_before_that_it_had_not_come_to(
+        tmp_path: Path) -> None:
+    """Stopped while listing, a run's results.parquet still holds what earlier attempts or
+    runs did that it had yet to list or look for: its next attempt leaves those too."""
+    a, b = FileMeta("a.tar", 10), FileMeta("b.tar", 10)
+    first = plan_of(UNPACK, "map", tmp_path)
+    first.add([a, b])
+    for op in queued(first):
+        rel = cast(FileMeta, op.file).rel
+        first.outcome(op, OpResult(0, Outcome.DONE, attrs=(("output", f"{rel}.z"),)))
+    first.state.write_parquet("results.parquet", first.report(False))
+    first.state.finish({}, complete=True)
+    stopped = plan_of(UNPACK, "map", tmp_path)
+    stopped.add([a])  # looked for, and not yet found, when the run stopped; b not yet listed
+    stopped.state.write_parquet("results.parquet", stopped.report(True))
+    after = plan_of(UNPACK, "map", tmp_path)
+    assert after.state.resumed
+    after.add([a, b])
+    assert [(cast(FileMeta, op.file).rel, op.check) for op in queued(after)] == [
+        ("a.tar", True), ("b.tar", True)]
+
+
+def test_an_archive_looked_for_is_left_if_its_last_file_is_there() -> None:
+    src = Store({"s.tar": archive("tar", {"x": b"1"})})
+    look = Op(OpKind.MAP, FileMeta("s.tar", len(src.data["s.tar"])), attrs=(("there", "x"),),
+              check=True)
+    r, _ = unpacked(src, Store({"x": b"1"}), "s.tar", op=look)
+    assert r.outcome is Outcome.SKIPPED
+    dst = Store({})
+    r, _ = unpacked(src, dst, "s.tar", op=look)
+    assert (r.outcome, r.detail, dst.data) == (Outcome.CHANGED, "x is gone", {})
 
 
 def test_the_plan_groups_once_all_is_listed_and_settles_a_group_together(
@@ -494,3 +736,5 @@ def test_the_commands(monkeypatch: pytest.MonkeyPatch) -> None:
         "rayferry: packed 3 files (2.0 GB) into 2 shards in 4 s; 5 were in shards already")
     assert cli.describe(cast(Any, s), "unpack") == (
         "rayferry: unpacked 3 archives (2.0 GB) into 2 files in 4 s")
+    assert cli.describe(cast(Any, {**s, "same": 5}), "unpack") == (
+        "rayferry: unpacked 3 archives (2.0 GB) into 2 files in 4 s; 5 were unpacked already")

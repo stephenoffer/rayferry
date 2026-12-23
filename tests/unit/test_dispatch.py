@@ -12,7 +12,7 @@ from typing import Any, cast
 import pytest
 from ray.exceptions import NodeDiedError, RayTaskError, TaskCancelledError, WorkerCrashedError
 
-from rayferry import _preflight, cluster, dispatch
+from rayferry import _list_first, _preflight, _start_probes, cluster, dispatch, scan, transfer
 from rayferry.cluster import Node
 from rayferry.control import Resource, Signal
 from rayferry.dispatch import Dispatcher, Flight
@@ -360,7 +360,7 @@ def test_a_move_deletes_its_last_sources_past_a_beaten_unit(tmp_path: Path) -> N
     d.listing, d.nodes = SimpleNamespace(busy=False, running={}), {}
     d.src, d.claimed = SimpleNamespace(caps=SimpleNamespace(delete_batch=1000)), True
     d.route = ROUTE
-    d.cfg, d.stopping = SimpleNamespace(dst_dirs=False), ""
+    d.cfg, d.stopping = SimpleNamespace(dst_dirs=False, purge=False), ""
     copy = SimpleNamespace(ops=[SimpleNamespace(kind=OpKind.COPY)])
     late = Flight(cast(Any, copy), cast(Any, None), 0.0)
     deletes = SimpleNamespace(ops=[SimpleNamespace(kind=OpKind.DELETE)])
@@ -570,6 +570,66 @@ def test_one_node_that_fails_preflight_does_not_fail_the_run(
     nodes = Nodes(monkeypatch, {"good": OK, "dead": NodeDiedError("gone"), "hung": None})
     assert list(_preflight(None, None, True)) == ["good"]
     assert nodes.killed == ["dead", "hung"]
+
+
+def test_preflight_asks_the_probes_started_before_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run starts them once Ray is there, so that their processes start while it gets ready."""
+    nodes = Nodes(monkeypatch, {"a": OK, "b": OK})
+    started = _start_probes()
+    monkeypatch.setattr(cluster, "start_probe", lambda node: pytest.fail("a second probe"))
+    assert list(_preflight(None, None, True, started=started)) == ["a", "b"]
+    assert len(nodes.asked) == 2
+
+
+def test_a_run_refused_after_its_probes_started_stops_them(monkeypatch: pytest.MonkeyPatch,
+                                                          tmp_path: Path) -> None:
+    """They start as Ray connects, before the roots are checked. Refused then, a run left a
+    probe on every node for as long as its error's traceback was kept."""
+    nodes = Nodes(monkeypatch, {"a": OK, "b": OK})
+    monkeypatch.setattr(cluster, "connect", lambda: "local")
+    monkeypatch.setattr(cluster, "warm", lambda node: None)
+    (tmp_path / "r" / "child").mkdir(parents=True)
+    with pytest.raises(ValueError, match="inside"):
+        transfer(str(tmp_path / "r" / "child"), str(tmp_path / "r"), mirror=True,
+                 state_dir=str(tmp_path / "state"))
+    assert sorted(nodes.killed) == ["a", "b"]
+
+
+def test_the_first_page_is_listed_by_a_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Its process runs already, where a task waited up to 3 s for one. Without one, a task."""
+    asked: list[tuple[Any, ...]] = []
+
+    def remote(by: str) -> Any:
+        return lambda *args: asked.append((by, *args)) or [f"{by} table", f"{by} info"]
+
+    probe = SimpleNamespace(scan=SimpleNamespace(
+        options=lambda num_returns: SimpleNamespace(remote=remote(f"probe/{num_returns}"))))
+    monkeypatch.setattr(scan, "scan_task", SimpleNamespace(remote=remote("task")))
+    assert _list_first({"a": probe}, "s", "d", "w", "c") == ["probe/2 table", "probe/2 info"]
+    assert _list_first({}, "s", "d", "w", "c") == ["task table", "task info"]
+    assert asked == [("probe/2", "s", "d", "w", "c"), ("task", "s", "d", "w", "c")]
+
+
+def test_a_run_that_stops_while_a_probe_lists_the_first_page_ends(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ray cannot force an actor's call to stop, and said so in place of the run's own reason
+    for stopping: that source and destination were one place under two names."""
+    d = cast(Any, object.__new__(Dispatcher))
+    probe = SimpleNamespace()
+    d.flights, d.joining, d.nodes = {}, {}, {"a": SimpleNamespace(probe=probe)}
+    d.listing = SimpleNamespace(running={"first page": None, "task": None})
+    cancelled: list[Any] = []
+    killed: list[Any] = []
+
+    def cancel(ref: Any, force: bool = False) -> None:
+        if ref == "first page" and force:
+            raise ValueError("force=True is not supported for actor tasks.")
+        cancelled.append(ref)
+
+    monkeypatch.setattr(dispatch.ray, "cancel", cancel)
+    monkeypatch.setattr(dispatch.ray, "kill", killed.append)
+    d.close()
+    assert cancelled == ["task"] and killed == [probe] and not d.listing.running
 
 
 def test_a_node_that_joins_and_never_answers_is_given_up(monkeypatch: pytest.MonkeyPatch) -> None:

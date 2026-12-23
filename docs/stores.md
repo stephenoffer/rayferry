@@ -36,7 +36,7 @@ rayferry copy /mnt/data az://container/data \
 
 | Option | Meaning |
 |---|---|
-| `profile`, `region` | Named AWS profile, and region |
+| `profile`, `region` | Named AWS profile, and region. Without a region, Rayferry asks S3 where the bucket is and tells every node. |
 | `role_arn`, `external_id` | Act as this role, taken with the credentials the node has |
 | `bucket_owner` | Account the bucket must belong to. Any other is refused. |
 | `endpoint_url` | Address of an S3-compatible store |
@@ -46,6 +46,7 @@ rayferry copy /mnt/data az://container/data \
 | `fips`, `dualstack` | `true` uses those AWS endpoints |
 | `requester_pays` | `true` accepts the charges on a requester-pays bucket |
 | `storage_class`, `acl` | Set on each object written |
+| `keep_mtime` | `true` keeps each file's modification time in the object's `mtime` metadata, and gives it back on the way down ([how](#keeping-files-times)) |
 | `tags` | `true` at the source keeps object tags when files pass through the cluster, for one more request per file. Copies made inside S3 keep them anyway, except for files over 1 GiB. |
 | `sse`, `kms_key_id` | Server-side encryption, and the KMS key for it |
 | `bucket_key` | `true` uses an S3 Bucket Key, which saves KMS requests |
@@ -67,6 +68,7 @@ rayferry copy /mnt/data az://container/data \
 | `ca_bundle` | Path to a certificate bundle |
 | `checksums` | `false` sends no CRC32C with each write. With `--overwrite never`, a large file that was copied can then be reported as skipped, if Google's reply was lost. |
 | `kms_key_name`, `storage_class` | Set on each object written |
+| `keep_mtime` | `true` keeps each file's modification time in the object's `mtime` metadata, and gives it back on the way down ([how](#keeping-files-times)) |
 
 ## Azure Blob Storage
 
@@ -76,9 +78,25 @@ rayferry copy /mnt/data az://container/data \
 | `account_url` | Full address of the account, such as a private one or an emulator |
 | `ca_bundle` | Path to a certificate bundle |
 | `tier` | Access tier for each blob written: `Hot`, `Cool`, `Cold` or `Archive` |
+| `keep_mtime` | `true` keeps each file's modification time in the object's `mtime` metadata, and gives it back on the way down ([how](#keeping-files-times)) |
 | `account_key_env`, `sas_token_env`, `connection_string_env` | Variables holding a key, a SAS token or a connection string |
 
 Azure support is tested against the Azurite emulator, not yet against Azure itself.
+
+## Local and network disks
+
+| Option | Default | Meaning |
+|---|---|---|
+| `fsync` | `true` | Wait for the disk before a file counts as copied, and for each folder's entries after a unit. |
+
+With `--dst-opt fsync=false`, Rayferry leaves both to the page cache, as `cp` and JuiceFS do, and a
+copy to a fast disk ends sooner. A file still appears under its name only once every byte is
+written. But after a power loss or a kernel crash, a file can be there at its full size without its
+bytes, and a rerun would take it for copied: after one, run again with `--overwrite always`.
+
+`--verify checksum` then reads each file back from the page cache, so it checks what was written,
+not what is on the disk. A `move`, or `compact --replace`, refuses `fsync=false`: it deletes each
+source once it's copied, and a crash would lose both.
 
 ## fsspec stores
 
@@ -91,6 +109,56 @@ rayferry copy sftp://host/data /mnt/data --src-opt username=me --src-opt passwor
 
 An SFTP server's key has to be in `known_hosts` on every node.
 [Why, and what to do if it isn't](security.md#servers-that-are-who-they-say).
+
+## Headers and metadata on write
+
+On S3, Google Cloud Storage and Azure, these `--dst-opt` options set a header on every object a
+run writes, over whatever the source had:
+
+| Option | Header |
+|---|---|
+| `content_type` | `Content-Type` |
+| `cache_control` | `Cache-Control` |
+| `content_encoding` | `Content-Encoding` |
+| `content_disposition` | `Content-Disposition` |
+| `content_language` | `Content-Language` |
+| `meta.KEY` | user metadata `KEY` |
+
+```bash
+rayferry sync ./site s3://www-example/ --dst-opt cache_control=max-age=300 --dst-opt meta.release=42
+```
+
+A copy inside one store keeps the source's headers, so with any of these set, `--server-side auto`
+streams instead, and `--server-side always` is refused. Filesystems keep no headers and refuse the
+options.
+
+They're set on what a run writes. A rerun with other values leaves files that are already there
+and unchanged as they are; `--overwrite always` writes them again, with the new headers.
+
+## Keeping files' times
+
+An object store keeps the time an object was written, not the time its file was last changed. So
+by default a file uploaded and downloaded again has the time of its download. With
+`--dst-opt keep_mtime=true`, as with rclone:
+
+- Uploading to S3, Google Cloud Storage or Azure, each object keeps its file's modification time in
+  the user metadata `mtime`, in the form rclone writes there: Unix seconds with nanoseconds on S3
+  (`1600000000.123456789`), RFC 3339 with nanoseconds in UTC on Google Cloud Storage and Azure
+  (`2020-09-13T12:26:40.123456789Z`). A copy between object stores keeps the time the source kept, in the destination's form. With the
+  option, Rayferry owns the `mtime` key: a value there that isn't a time is replaced.
+- Downloading to a disk, each file gets the time its object keeps, where it keeps one. Either form
+  is read, and so is Google Cloud Storage's `goog-reserved-file-mtime`, so objects rclone wrote keep
+  their times too. On S3, a time before 1970 isn't kept.
+
+```bash
+rayferry sync /data s3://backup/data --dst-opt keep_mtime=true
+rayferry sync s3://backup/data /restore --dst-opt keep_mtime=true
+```
+
+The cost is on later syncs down to the disk. A listing gives an object's write time, which is newer
+than the time its file was given, so for each file of the same size whose object looks newer,
+Rayferry asks the object for the time it keeps: one request each, and then the file counts as the
+same.
 
 ## Deleting
 
@@ -132,6 +200,8 @@ reach your machines. That happens when:
 - between filesystems, where Linux copies inside the kernel
 
 A `move` within one filesystem is a rename. Everything else streams through the cluster.
+
+Headers or metadata set with `--dst-opt` [are written only by streaming](#headers-and-metadata-on-write), so they turn these copies off.
 
 Between two AWS regions Rayferry streams, because S3's own copy was slower: one m6i.8xlarge
 streamed 50 GB from us-west-2 to us-east-1 in 79 seconds, where S3 took 138. Where S3 doesn't say

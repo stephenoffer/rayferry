@@ -3,13 +3,16 @@
 import argparse
 import ast
 import json
+import logging
 import os
+import shlex
+import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from rayferry import TransferError, cli
+from rayferry import TransferError, cli, config
 from rayferry.cli import describe, duration, eta, size
 
 
@@ -182,3 +185,154 @@ def test_python_m_runs_main_once_everything_is_defined() -> None:
     last = tree.body[-1]
     assert isinstance(last, ast.If) and "__main__" in ast.unparse(last.test)
 
+
+
+def test_every_option_says_what_it_does() -> None:
+    """--overwrite, --verify, --server-side, --include, --exclude and --symlinks said nothing
+    in --help, and the choices alone don't say what each does or which is the default."""
+    sub = next(a for a in cli._parser()._actions if isinstance(a, argparse._SubParsersAction))
+    silent = [f"{name} {a.option_strings[0]}" for name, p in sub.choices.items()
+              for a in p._actions if a.option_strings and not a.help]
+    assert silent == []
+
+
+def test_vv_shows_the_workers_output_and_log_file_keeps_the_log(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hundreds of failed uploads went unseen: Ray's workers printed them, and nothing showed what
+    they print."""
+    def fake(src: str, dst: str, **kw: Any) -> dict[str, Any]:
+        logging.getLogger("rayferry").warning("a node is slow")
+        return {"files": 1, "bytes": 1, "seconds": 1.0, "bytes_per_s": 1.0, "failed": 0,
+                "files_planned": 1, "bytes_planned": 1, "state_dir": "/tmp/st",
+                "status": "complete"}
+
+    monkeypatch.setattr(cli, "transfer", fake)
+    monkeypatch.setenv("RAYFERRY_WORKER_LOGS", "")  # unset by teardown, as main sets it
+    log = tmp_path / "run.log"
+    root = logging.getLogger()
+    before = list(root.handlers)
+    try:
+        assert cli.main(["copy", "/a", "/b", "-q", "-vv", "--log-file", str(log)]) == 0
+    finally:
+        for h in set(root.handlers) - set(before):
+            root.removeHandler(h)
+            h.close()
+    assert os.environ["RAYFERRY_WORKER_LOGS"] == "1"
+    assert "WARNING a node is slow" in log.read_text()
+
+
+def test_bash_completion_completes_commands_options_and_their_choices(
+        tmp_path: Path, capfd: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["completion", "bash"]) == 0
+    script = tmp_path / "rayferry.bash"
+    script.write_text(capfd.readouterr().out)
+
+    def complete(*words: str) -> list[str]:
+        line = " ".join(shlex.quote(w) for w in ("rayferry", *words))
+        run = subprocess.run(["bash", "-c", f'source "$0"; COMP_WORDS=({line}); '
+                              f'COMP_CWORD={len(words)}; _rayferry; echo "${{COMPREPLY[*]}}"',
+                              str(script)], capture_output=True, text=True, check=True)
+        return run.stdout.split()
+
+    assert {"copy", "compact", "convert"} <= set(complete("co"))
+    assert complete("copy", "--overw") == ["--overwrite"]
+    assert complete("copy", "--overwrite", "") == ["never", "if-different", "if-size-differs",
+                                                    "always"]
+    assert complete("sync", "--max-del") == ["--max-delete"]
+    # --overwrite=<TAB>: bash splits the word at "="
+    assert complete("copy", "--overwrite", "=") == ["never", "if-different",
+                                                     "if-size-differs", "always"]
+    assert complete("copy", "--overwrite", "=", "if") == ["if-different", "if-size-differs"]
+    assert complete("completion", "") == ["bash", "zsh", "fish"]
+
+
+def test_zsh_and_fish_completion(capfd: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["completion", "zsh"]) == 0
+    assert capfd.readouterr().out.startswith("autoload -U +X bashcompinit && bashcompinit\n")
+    assert cli.main(["completion", "fish"]) == 0
+    fish = capfd.readouterr().out
+    assert ("complete -c rayferry -n '__fish_seen_subcommand_from copy' -l overwrite -xa "
+            "'never if-different if-size-differs always'") in fish
+    assert "complete -c rayferry -n __fish_use_subcommand -a 'scan copy move sync" in fish
+    assert ("complete -c rayferry -n '__fish_seen_subcommand_from completion' -xa "
+            "'bash zsh fish'") in fish
+
+
+def test_a_named_store_expands_and_given_options_win(tmp_path: Path,
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "config.toml").write_text(
+        '[stores.lake]\nuri = "s3://data-lake/events/"\nregion = "us-west-2"\n'
+        'profile = "prod"\nanonymous = false\n')
+    monkeypatch.setenv("RAYFERRY_CONFIG", str(tmp_path / "config.toml"))
+    got: dict[str, Any] = {}
+
+    def fake(src: str, dst: str, **kw: Any) -> dict[str, Any]:
+        got.update(src=src, dst=dst, **kw)
+        return {"files": 0, "bytes": 0, "seconds": 1.0, "bytes_per_s": 0.0, "failed": 0,
+                "files_planned": 0, "bytes_planned": 0, "state_dir": "/tmp/st",
+                "status": "complete"}
+
+    monkeypatch.setattr(cli, "transfer", fake)
+    assert cli.main(["copy", "lake:2025/01", "s3://other/x", "-q",
+                     "--src-opt", "region=eu-west-1"]) == 0
+    assert (got["src"], got["dst"]) == ("s3://data-lake/events/2025/01", "s3://other/x")
+    assert got["src_options"] == {"region": "eu-west-1", "profile": "prod", "anonymous": "false"}
+    assert got["dst_options"] == {}
+
+
+def test_a_named_store_without_a_uri_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                capfd: pytest.CaptureFixture[str]) -> None:
+    (tmp_path / "config.toml").write_text('[stores.lake]\nregion = "us-west-2"\n')
+    monkeypatch.setenv("RAYFERRY_CONFIG", str(tmp_path / "config.toml"))
+    assert cli.main(["copy", "lake:a", "/b", "-q"]) == 2
+    assert "[stores.lake] needs a uri" in capfd.readouterr().err
+
+
+def test_only_a_configured_name_followed_by_a_path_is_a_store() -> None:
+    named = {"lake": {"uri": "s3://b/p"}}
+    assert config.resolve("lake:", named) == ("s3://b/p", {})
+    assert config.resolve("lake:/", named) == ("s3://b/p/", {})  # a folder stays one
+    assert config.resolve("s3://b/p", named) == ("s3://b/p", {})
+    assert config.resolve("ocean:x", named) == ("ocean:x", {})
+    assert config.resolve("/data/lake:x", named) == ("/data/lake:x", {})
+
+
+def test_overwrite_if_size_differs_reaches_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    got: dict[str, Any] = {}
+
+    def fake(src: str, dst: str, **kw: Any) -> dict[str, Any]:
+        got.update(kw)
+        return {"files": 0, "bytes": 0, "seconds": 1.0, "bytes_per_s": 0.0, "failed": 0,
+                "files_planned": 0, "bytes_planned": 0, "state_dir": "/tmp/st",
+                "status": "complete"}
+
+    monkeypatch.setattr(cli, "transfer", fake)
+    assert cli.main(["copy", "/a", "/b", "-q", "--overwrite", "if-size-differs"]) == 0
+    assert got["overwrite"] == "if-size-differs"
+
+
+@pytest.mark.parametrize(("flags", "warned"), [(["--perf-profile", "learned.json"], False),
+                                               (["--profile", "learned.json"], True)])
+def test_perf_profile_and_the_old_profile_flag(flags: list[str], warned: bool,
+                                               monkeypatch: pytest.MonkeyPatch,
+                                               capfd: pytest.CaptureFixture[str]) -> None:
+    """aws and s5cmd read --profile as credentials: `--profile prod` loaded a speed profile from
+    a file named prod, with the default credentials. --perf-profile is that now; --profile still
+    is, and says what it will become."""
+    got: dict[str, Any] = {}
+
+    def fake(src: str, dst: str, **kw: Any) -> dict[str, Any]:
+        got.update(kw)
+        return {"files": 0, "bytes": 0, "seconds": 1.0, "bytes_per_s": 0.0, "failed": 0,
+                "files_planned": 0, "bytes_planned": 0, "state_dir": "/tmp/st",
+                "status": "complete"}
+
+    monkeypatch.setattr(cli, "transfer", fake)
+    assert cli.main(["copy", "/a", "/b", "-q", *flags]) == 0
+    assert got["profile"] == "learned.json"
+    assert ("AWS credentials profile in a later release" in capfd.readouterr().err) == warned
+
+
+def test_perf_profile_and_profile_together_are_refused(capfd: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["copy", "/a", "/b", "--perf-profile", "a", "--profile", "b"]) == 2
+    assert "--perf-profile alone" in capfd.readouterr().err

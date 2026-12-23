@@ -22,7 +22,7 @@ import pyarrow as pa
 import ray
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import Backend, ours, shown, unsafe
+from rayferry.backends.base import Backend, kept_ns, ours, shown, unsafe
 from rayferry.maps import kind_of, outputs
 from rayferry.meta import FileMeta, Spec, past
 from rayferry.packer import LIMITS, queue_of
@@ -79,6 +79,7 @@ class ScanConfig:
     alone: bool = False  # rayferry pack, compact and unpack: what dst has has no bearing
     case_insensitive: bool = False
     dst_dirs: bool = False  # the destination's names are paths through directories
+    kept_times: bool = False  # keep_mtime on a disk: its files have the times objects keep
     max_key: int = 1024
     dst_prefix_bytes: int = 0
     max_object: int = 1 << 62
@@ -241,6 +242,8 @@ def needs_copy(src: FileMeta, dst: FileMeta | None, cfg: ScanConfig) -> bool:
             cfg.overwrite != "never" and src.mtime > dst.mtime + 1.0)
     if cfg.overwrite == "never":
         return False
+    if cfg.overwrite == "if-size-differs":  # as aws and rclone --size-only: alike if one size
+        return dst.size != src.size
     crcs = src.crc32c is not None and dst.crc32c is not None
     if dst.size != src.size or (crcs and src.crc32c != dst.crc32c):
         return True
@@ -318,6 +321,23 @@ def reaches(rel_dir: str, cfg: ScanConfig) -> bool:
                             for b in begin)
 
 
+def purged(files: list[FileMeta], cfg: ScanConfig) -> tuple[list[FileMeta], list[tuple[str, str]]]:
+    """rayferry delete: of a page, the files to delete, which the filters select, and those it
+    leaves, with why. An archived object is deleted as any other; a link (never what it leads
+    to), a FIFO and the like stay, and a folder that cannot be read is all left."""
+    doomed, left = list[FileMeta](), list[tuple[str, str]]()
+    for f in files:
+        if f.special and f.rel.endswith("/"):  # a folder whose files are not listed
+            if reaches(f.rel.rstrip("/"), cfg):
+                left.append((f.rel, f.special))
+        elif wanted(f.rel, cfg) and fits(f, cfg):
+            if f.special and f.special != "archived":
+                left.append((f.rel, f.special))
+            else:
+                doomed.append(f)
+    return doomed, left
+
+
 def refused(f: FileMeta, cfg: ScanConfig) -> str:
     """Why a file that has changed since it was listed is not to be copied any more, or ""."""
     return _problem(f, cfg, set()) or ("" if fits(f, cfg) else FILTERED)
@@ -373,6 +393,12 @@ class _Collector:
         self.info.listed += sum(not _ours(f.rel) for f in src)
         if cfg.files is not None:
             self.info.found += [f.rel for f in src if f.rel in cfg.files]
+        if cfg.purge:
+            doomed, left = purged(src, cfg)
+            self.info.special += left
+            for f in doomed:
+                (self.info.large if f.size >= LIMITS[-1] else self.small).append(f)
+            return
         for f in sorted(src, key=lambda m: m.rel):
             if f.special and f.rel.endswith("/"):  # a folder whose files are not listed
                 if reaches(f.rel.rstrip("/"), cfg):
@@ -549,6 +575,8 @@ def pages(b: Backend, work: Work, cfg: ScanConfig, left: list[Work],
 def _beside(dst: Backend, page: Page, work: Work, cfg: ScanConfig) -> list[FileMeta]:
     """The destination's side of a source page, by the cheapest means the store offers. Files
     that cannot be written there are only reported: looking for some of their names fails."""
+    if cfg.purge:  # a delete writes nothing
+        return []
     if cfg.alone:  # each output is of many files, or many of one: its run looks for it
         return []
     files = {f.rel: f for f in page.files if wanted(f.rel, cfg) and not _problem(f, cfg, set())}
@@ -628,8 +656,29 @@ def _look(dst: Backend, rels: list[str]) -> list[FileMeta]:
     return out
 
 
-@ray.remote(num_returns=2)
-def scan_task(src: Spec, dst: Spec, work: Work, cfg: ScanConfig) -> tuple[pa.Table, ScanInfo]:
+def _kept_times(src: Backend, files: list[FileMeta], there: list[FileMeta]) -> list[FileMeta]:
+    """keep_mtime: a file on the disk has the time its object kept, older than the object's own,
+    so the object looks newer. Those that look newer at the same size are asked for the time they
+    keep, one request each, and compared by it."""
+    at = {f.rel: f for f in there}
+    ask = [f for f in files if (d := at.get(f.rel)) is not None and d.size == f.size
+           and f.mtime > d.mtime + 1.0]
+    if not ask:
+        return files
+    with ThreadPoolExecutor(16) as pool:
+        heads = dict(zip((f.rel for f in ask), pool.map(
+            lambda f: patiently(src, src.head, f.rel), ask), strict=True))
+    out = []
+    for f in files:
+        head = heads.get(f.rel)
+        ns = kept_ns(head.attrs) if head is not None else None
+        out.append(f if ns is None else replace(f, mtime=ns / 1e9, mtime_ns=ns))
+    return out
+
+
+def scan(src: Spec, dst: Spec, work: Work, cfg: ScanConfig) -> tuple[pa.Table, ScanInfo]:
+    """List a piece of work and decide what to do with each file: what scan_task runs on a
+    node, and a node's probe for the first page."""
     confirm(src, dst)
     out = _Collector()
     s, d = open_backend(src), open_backend(dst)
@@ -642,6 +691,12 @@ def scan_task(src: Spec, dst: Spec, work: Work, cfg: ScanConfig) -> tuple[pa.Tab
         if cfg.move and root is not None:  # moving its target away would break the link
             files = [replace(f, special="link-into-source") if (
                 f.link and leads_inside(root, f.rel)) else f for f in files]
-        out.decide(files, _beside(d, page, work, cfg), cfg, tuple(page.dirs))
+        there = _beside(d, page, work, cfg)
+        if cfg.kept_times:
+            files = _kept_times(s, files, there)
+        out.decide(files, there, cfg, tuple(page.dirs))
     confirm(src, dst)
     return out.result(d, cfg)
+
+
+scan_task = ray.remote(num_returns=2)(scan)

@@ -121,8 +121,10 @@ estimate of their own, and `sync` deletes through the same batches as copies. Un
 they shared one cost, and a delete of 1,000 names was counted as a single read.
 
 A task of deletes takes the names a quarter of its store's estimate deletes in about a second, and
-splits a batch when that is fewer than it holds. S3 took about 1.5 seconds to answer a delete of
-anything from 250 to 1,000 names, each deleted only as the version listed. Sized by threads alone,
+splits a batch when that is fewer than it holds. On AWS each name is a delete of its own, 64 at
+once, and only of the version listed: S3 throttled batches of 1,000 names from about 2,000 a
+second, with the versions or without, where one process sent it 950 single deletes a second without
+a throttle. Other stores with S3's API, and undeletes, get batches. Sized by threads alone,
 one task took every name waiting and ran for ten seconds while the others found none to take.
 Names the store throttles go back to the dispatcher, to be sent at the rate it allows once it has
 heard. Retried inside the task, they held it for up to 18 seconds while the estimate fell. A move
@@ -135,7 +137,7 @@ goes up while requests keep their speed, and a store's only while it finishes ab
 as it is sent. It comes down when requests slow, when a store throttles, or when the network starts
 resending packets. TCP finds the speed of a link in much the same way.
 
-What was learned is saved, so the next run between the same two places starts from it. `--profile`
+What was learned is saved, so the next run between the same two places starts from it. `--perf-profile`
 carries it to other places too.
 
 ## Finish cleanly
@@ -161,7 +163,7 @@ from what they report. What changes is the work a file gets, and so what it cost
 
 | Command | What each file gets | What it is costed as |
 |---|---|---|
-| `delete` | A key in a batch delete: a thousand a request on S3 | One request a key, in the store's class of writes. S3 takes about 3,500 a second |
+| `delete` | A delete of its own on AWS, 64 at once; elsewhere a key in a batch, where the store takes them | One request a key, in the store's class of writes. S3 takes about 3,500 a second |
 | `check --checksum`, `hash` | A read, digested as the bytes arrive: of both sides, to check | The reads, and the CPU each digest takes per byte, learned while running |
 | `rewrite` | A copy onto itself that the store makes, only of the version listed | A copy inside the store |
 | `restore`, `undelete` | A request to make it readable, or to bring it back | One request each |

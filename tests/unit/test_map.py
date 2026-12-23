@@ -1,14 +1,17 @@
-"""rayferry map: output names, the Lambda event, the worker's handling of what a function
-returns, the plan, the scan's pairing with outputs, and the costs the model learns."""
+"""rayferry map: output names, the Lambda event, a Lambda handler run here, the worker's handling
+of what a function returns, the plan, the scan's pairing with outputs, and the costs the model
+learns."""
 
 import io
 import json
 import math
 import threading
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any, ClassVar, cast
+from urllib.parse import unquote_plus
 
 import pyarrow.parquet as pq
 import pytest
@@ -55,6 +58,36 @@ def shout(data: bytes, meta: FileMeta, end: str = "") -> Any:
     if meta.rel.startswith("bad"):
         raise ValueError("not a table")
     return data.upper() + end.encode()
+
+
+HANDLER = MapJob("tests.unit.test_map:handler", "fn://tests.unit.test_map.handler",
+                 (("tag", "x"),), run="r1", handler=True)
+SEEN: list[tuple[dict[str, Any], Any]] = []
+THROTTLED = {"p/slow"}
+
+
+def handler(event: dict[str, Any], context: Any) -> Any:
+    """A handler written for S3 Batch Operations, as AWS's examples are: what it answers, by the
+    object's name."""
+    SEEN.append((event, context))
+    task = event["tasks"][0]
+    key = unquote_plus(task["s3Key"])
+    name = key.rpartition("/")[2]
+    if name == "raise":
+        raise ValueError("not a jpeg")
+    if name == "later":
+        raise TryAgain("the service is busy")
+    if key in THROTTLED:  # once: S3 answered SlowDown to the handler's own request
+        THROTTLED.discard(key)
+        raise ClientError({"Error": {"Code": "SlowDown"},
+                           "ResponseMetadata": {"HTTPStatusCode": 503}}, "GetObject")
+    if name == "none":
+        return None
+    code = {"temp": "TemporaryFailure", "perm": "PermanentFailure"}.get(name, "Succeeded")
+    return {"invocationSchemaVersion": "2.0", "treatMissingKeysAs": "PermanentFailure",
+            "invocationId": event["invocationId"], "results": [{
+                "taskId": task["taskId"], "resultCode": code,
+                "resultString": f"{key} {event['job']['userArguments']['tag']}"}]}
 
 
 @pytest.fixture(autouse=True)
@@ -129,14 +162,51 @@ def test_a_result_missing_is_what_the_function_said_or_a_temporary_failure() -> 
         fn.invoke("b", "k", {}, "r")
 
 
+def test_a_handler_is_run_here_with_the_event_lambda_would_give_it() -> None:
+    SEEN.clear()
+    fn = maps.Handler(HANDLER)
+    assert fn.endpoint == "fn://tests.unit.test_map.handler"
+    assert fn.invoke("b", "p/a b+c.jpg", {"tag": "x"}, "r1") == ("Succeeded", "p/a b+c.jpg x")
+    [(event, context)] = SEEN
+    assert event["invocationSchemaVersion"] == "2.0"
+    assert event["job"] == {"id": "r1", "userArguments": {"tag": "x"}}
+    [task] = event["tasks"]
+    assert task["s3Bucket"] == "b" and task["s3Key"] == "p/a%20b%2Bc.jpg"
+    assert context.aws_request_id == event["invocationId"]
+    assert context.function_name == "tests.unit.test_map.handler"
+    assert 890_000 < context.get_remaining_time_in_millis() <= 900_000
+    assert fn.invoke("b", "p/none", {}, "r1") == ("TemporaryFailure", "no result")
+
+
+def test_a_handler_is_run_for_each_object(monkeypatch: pytest.MonkeyPatch) -> None:
+    """As a Lambda function's answers are taken; and, run here, a throttle the handler meets is
+    waited out in the unit, and TryAgain hands the object back for later at once, as a map's
+    function does, not tried again in the unit."""
+    monkeypatch.setattr(worker.time, "sleep", lambda s: None)
+    THROTTLED.add("p/slow")
+    SEEN.clear()
+    results, written, meter = run(HANDLER, ["ok", "temp", "perm", "raise", "later", "slow"])
+    assert [r.outcome for r in results] == [Outcome.DONE, Outcome.RETRY, Outcome.FAILED,
+                                            Outcome.FAILED, Outcome.RETRY, Outcome.DONE]
+    assert dict(results[0].attrs) == {"result": "p/ok x"}
+    assert "PermanentFailure" in results[2].detail and "not a jpeg" in results[3].detail
+    assert "busy" in results[4].detail and not written
+    assert [e["tasks"][0]["s3Key"] for e, _ in SEEN].count("p/later") == 1
+    assert ("fn://tests.unit.test_map.handler", "w") in meter.throttled
+
+
 class LambdaService(BaseHTTPRequestHandler):
-    """Lambda's Invoke API, as boto3 speaks it: a function that answers by the object's key."""
+    """Lambda's Invoke API, as boto3 speaks it: a function that answers by the object's key.
+    `keys` are those it was invoked for."""
+
+    keys: ClassVar[list[str]] = []
 
     def do_POST(self) -> None:
         assert self.path.startswith("/2015-03-31/functions/") and self.path.endswith(
             "/invocations")
         event = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         key = event["tasks"][0]["s3Key"]
+        self.keys.append(key)
         status, headers, body = 200, {}, task_result("Succeeded", f"saw {key}")(event)
         if key == "p/boom":
             headers = {"X-Amz-Function-Error": "Unhandled"}
@@ -157,7 +227,9 @@ class LambdaService(BaseHTTPRequestHandler):
 
 def test_lambda_is_invoked_over_its_own_api(monkeypatch: pytest.MonkeyPatch) -> None:
     """boto3 itself, against a stand-in for the service: what it sends, and how its function
-    errors and throttles come back."""
+    errors and throttles come back. Each is invoked once: rayferry owns retries, and botocore's
+    max_attempts of 1 had invoked a throttled function a second time."""
+    LambdaService.keys = []
     server = ThreadingHTTPServer(("127.0.0.1", 0), LambdaService)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
@@ -169,6 +241,7 @@ def test_lambda_is_invoked_over_its_own_api(monkeypatch: pytest.MonkeyPatch) -> 
         with pytest.raises(ClientError) as busy:
             fn.invoke("b", "p/busy", {}, "r")
         assert fn.classify(busy.value).kind is Kind.THROTTLED
+        assert LambdaService.keys == ["p/a%20b", "p/boom", "p/busy"]  # quoted, as sent
     finally:
         server.shutdown()
 
@@ -363,6 +436,9 @@ def test_costs_of_a_function_and_of_a_lambda_function() -> None:
                    job="lambda", map=MapJob(ARN, "lambda://tag-it"))
     t, cpu, moved, held, reqs = op_cost(Op(OpKind.MAP, FileMeta("a", size)), remote, model)
     assert (moved, held, reqs) == (0, 0, (("lambda://tag-it|w", 1),)) and t >= 0.2
+    here = replace(remote, dst_ep=HANDLER.endpoint, map=HANDLER)
+    t, cpu, moved, held, reqs = op_cost(Op(OpKind.MAP, FileMeta("a", size)), here, model)
+    assert (moved, held, reqs) == (0, 0, ((f"{HANDLER.endpoint}|w", 1),))
 
 
 def test_what_a_function_holds_is_learned_at_once_and_forgotten_slowly() -> None:
@@ -397,6 +473,9 @@ def test_a_function_that_will_not_load_fails_preflight() -> None:
     ({"fn": 3}, "must be a function"),
     ({"lambda_function": "arn:aws:s3:::b"}, "not the ARN"),
     ({"lambda_function": ARN, "dst": "s3://o"}, "no destination"),
+    ({"lambda_function": "nomodule"}, "an ARN, or module:function"),
+    ({"lambda_function": 3}, "an ARN, or a handler"),
+    ({"lambda_function": "a:b", "dst": "s3://o"}, "no destination"),
     ({"fn": "a:b", "suffix": ".x"}, "give a destination"),
     ({"fn": "a:b", "dst": "s3://o", "replace_extension": True}, "needs a suffix"),
 ])
@@ -405,6 +484,8 @@ def test_map_refuses_what_makes_no_sense(kw: dict[str, Any], match: str) -> None
         rayferry.map("s3://b/p", **kw)
     with pytest.raises(ValueError, match="source must be S3"):
         rayferry.map("gs://b/p", lambda_function=ARN)
+    with pytest.raises(ValueError, match="source must be S3"):
+        rayferry.map("gs://b/p", lambda_function="a:b")
 
 
 def test_the_map_command_and_its_summary(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -430,3 +511,15 @@ def test_the_map_command_and_its_summary(monkeypatch: pytest.MonkeyPatch) -> Non
     assert cli.describe(s, "map") == ("rayferry: mapped 2 files (4.0 GB read) in 3 s; see "
                                       "/st/results.parquet; 1 done already, 1 failed; "
                                       "failures.parquet says why")
+
+
+@pytest.mark.parametrize("run", [
+    lambda: rayferry.map("/a", "/b", fn="json:dumps", overwrite="if-size-differs"),
+    lambda: rayferry.convert("/a", "/b", to="parquet", overwrite="if-size-differs"),
+    lambda: rayferry.compact("/a", "/b", overwrite="if-size-differs"),
+])
+def test_outputs_are_not_compared_by_size(run: Any) -> None:
+    """An output's size says nothing of its source's: if-size-differs would have redone outputs
+    by time, as if-different does, without a word."""
+    with pytest.raises(ValueError, match="not 'if-size-differs'"):
+        run()

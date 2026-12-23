@@ -84,12 +84,15 @@ class Listing:
         if not self.shards:
             return
         queues = self.plan.queues
-        starved = [q for q in range(len(LIMITS)) if not queues.count[q]]
-        if sum(queues.count) >= QUEUED_LOW and not starved:
+        # A delete's files wait as names, in no queue of sizes: loaded only as they run low,
+        # the driver holds a few batches of them at a time, however many are listed.
+        waiting = self.plan.to_delete() if self.cfg.purge else sum(queues.count)
+        starved = [] if self.cfg.purge else [q for q in range(len(LIMITS)) if not queues.count[q]]
+        if waiting >= QUEUED_LOW and not starved:
             return
         richness = [sum(left[q] for q in starved) or sum(left) / 1e9 for _, left in self.shards]
         order = sorted(range(len(self.shards)), key=richness.__getitem__, reverse=True)
-        if sum(queues.count) < QUEUED_LOW or richness[order[0]] >= 1:
+        if waiting < QUEUED_LOW or richness[order[0]] >= 1:
             lists = []
             for i in order[:SPREAD]:
                 table, left = self.shards[i]
@@ -122,8 +125,9 @@ class Listing:
             info: ScanInfo = ray.get(info_ref)
             # Now, before anything in it counts: it is on the node that listed it, and should
             # that be lost, no other may list in its place, so Ray could not make it again.
-            small = None if self.cfg.dry_run or not any(c for c, _ in info.hist) else (
-                ray.get(table))
+            # A dry run lists the names only for a manifest: it copies none of them.
+            small = ray.get(table) if any(c for c, _ in info.hist) and (
+                not self.cfg.dry_run or self.ledger.copied is not None) else None
         except RayError as exc:  # its node or worker was lost, or it ran early: list again
             blamed = node is not None and self.node_lost(node, exc)
             if isinstance(exc, RayTaskError) and not blamed and work not in self.early:
@@ -136,8 +140,11 @@ class Listing:
         self.todo.extend(info.work)
         self.ledger.scanned(info)
         self.unseen.difference_update(info.found)
-        if not self.cfg.dry_run:  # the counts are all that one reports
-            self.plan.add(info.large, count=False)
+        if self.cfg.dry_run:  # the counts are all it reports, and with --manifest, the names
+            listed = from_table(small) if small is not None else []
+            self.ledger.would_copy([*info.large, *listed])
+            return ""
+        self.plan.add(info.large, count=False)
         if small is not None:
             self.shards.append((small, [c for c, _ in info.hist]))
         return ""

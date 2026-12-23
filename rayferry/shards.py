@@ -14,13 +14,14 @@ import io
 import re
 import tarfile
 import zipfile
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from typing import IO
 
 import pyarrow as pa
 
 from rayferry.backends.base import unsafe
-from rayferry.formats import CODECS, _pack, _unpack
+from rayferry.formats import CODECS, _pack, _unpack, _unpacking
 from rayferry.maps import HEADED, LINED, kind_of
 from rayferry.meta import FileMeta
 
@@ -198,24 +199,31 @@ def join(datas: Sequence[bytes], metas: Sequence[FileMeta], compression: str = "
 
 def unpack(data: bytes, meta: FileMeta) -> list[tuple[str, bytes]]:
     """Every file in a tar or zip archive, by its name there: the last, of a name there twice,
-    as tar -x leaves it. Folders, links and devices are left out. A name that would land outside
-    the archive's folder fails the archive."""
+    as tar -x leaves it."""
+    return list({name: got.read() for name, _, got in members(io.BytesIO(data), meta)}.items())
+
+
+def members(raw: IO[bytes], meta: FileMeta) -> Iterator[tuple[str, int, IO[bytes]]]:
+    """Each file of a tar or zip archive as it is read: its name there, its size, and its bytes,
+    to be read before the next. A tar is read once, front to back, and a zip where its directory
+    says. Folders, links and devices are left out. A name that would land outside the archive's
+    folder fails the archive there."""
     ext, codec = kind_of(meta.rel)
-    raw = _unpack(data, ".gz" if ext == ".tgz" else codec)
-    out: list[tuple[str, bytes]] = []
     if ext == ".zip":
-        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        with zipfile.ZipFile(raw) as z:
             for info in z.infolist():
                 if not info.is_dir():
-                    out.append((_safe(info.filename, meta), z.read(info)))
-        return list(dict(out).items())
-    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:") as t:
+                    name = _safe(info.filename, meta)
+                    with z.open(info) as got:
+                        yield name, info.file_size, got
+        return
+    with tarfile.open(fileobj=_unpacking(raw, ".gz" if ext == ".tgz" else codec), mode="r|") as t:
         for member in t:
             if member.isfile():
+                name = _safe(member.name, meta)
                 got = t.extractfile(member)
                 assert got is not None
-                out.append((_safe(member.name, meta), got.read()))
-    return list(dict(out).items())
+                yield name, member.size, got
 
 
 def _safe(name: str, meta: FileMeta) -> str:

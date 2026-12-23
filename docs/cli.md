@@ -10,6 +10,7 @@ rayferry check SRC DST [options]    compare SRC with DST: what is missing, diffe
 rayferry hash URI [options]         digest every file under URI into hashes.parquet
 rayferry map SRC [DST] --fn M:F     give every file under SRC to a Python function
 rayferry map SRC --lambda ARN       give every S3 object under SRC to an AWS Lambda function
+rayferry map SRC --lambda M:F       or run that function's handler on the cluster itself
 rayferry convert SRC DST --to FMT   convert every table, compressed file or image under SRC
 rayferry pack SRC DST [options]     pack every file under SRC into tar shards, as WebDataset reads
 rayferry unpack SRC DST [options]   write every file of every tar or zip archive under SRC
@@ -109,6 +110,12 @@ report bucket:
 rayferry map s3://ours/images --lambda arn:aws:lambda:us-east-1:123456789012:function:thumbnail
 ```
 
+Or run the same function's handler on the cluster's own machines, with no Lambda function at all:
+
+```bash
+rayferry map s3://ours/images --lambda thumbnail:lambda_handler
+```
+
 Move logs older than 90 days to a cheaper storage class, in place:
 
 ```bash
@@ -159,23 +166,29 @@ These work with `copy`, `move` and `sync`.
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--overwrite if-different\|never\|always` | `if-different` | See below. |
+| `--overwrite if-different\|if-size-differs\|never\|always` | `if-different` | See below. |
 | `--verify size\|checksum` | `size` | `checksum` computes a CRC32C of every byte Rayferry reads. [What each store does with it](stores.md#checksums). |
 | `--server-side auto\|never\|always` | `auto` | `auto` copies inside the store when both ends allow it, except between two S3 regions, where streaming was faster. `always` copies inside the store whenever it can. `never` sends every byte through the cluster. |
-| `--dry-run` | | List both sides and report counts and the first ten problems. Nothing is written, except that `sync` [lists what it would delete](#what-sync-deletes). |
+| `--dry-run` | | List both sides and report counts and the first ten problems. Nothing is written, except that `sync` [lists what it would delete](#what-sync-deletes), and `--manifest` lists what it would copy. |
 | `--max-cpus N` | all free CPUs | The most Ray CPUs to hold across the cluster, listing included. At least 1. |
 | `--max-gbps N` | no cap | The most bandwidth into the destination, in Gbit/s. Copies made inside an object store aren't limited: they don't use your network. |
 | `--max-connections N` | no cap | The most connections to copy with, across the cluster. Two things aren't counted. Listing opens up to 16 for each task. Deleting from a store other than AWS, and resuming a `move`, open up to 16 for each connection that is counted. |
 | `--max-delete N` | no cap | `sync` only. If more than N files would be deleted, delete none. |
 | `--state-dir PATH_OR_URI` | `~/.rayferry/<hash>` | Where the run keeps its [state](#state-directory). |
-| `--profile FILE` | | Load what an earlier run learned about speeds from FILE, and save the update there. |
-| `--manifest` | | List every file copied in `copied-*.parquet`, in the state directory. |
+| `--perf-profile FILE` | | Load what an earlier run learned about speeds from FILE, and save the update there. |
+| `--profile FILE` | | The same as `--perf-profile`, with a warning: a later release makes `--profile` choose the AWS credentials profile, as `aws` and s5cmd do. For credentials now, use `--src-opt` or `--dst-opt profile=NAME`. |
+| `--manifest` | | List every file copied in `copied-*.parquet`, in the state directory. With `--dry-run`, list every file the run would copy, in `planned-*.parquet`, with its size. |
 | `--abort-incomplete` | | If the run stops early, abort open multipart uploads instead of keeping them for resume. |
 | `--dst-opt KEY=VALUE` | | An option for the destination store. |
 
 `if-different` copies a file when the destination doesn't have it, when the sizes differ, or when
 both stores list a checksum and those differ. With no checksums to compare, it copies when the
 source was modified after the destination was written.
+
+`if-size-differs` copies a file only when the destination doesn't have it or the sizes differ, as
+`--size-only` does for `aws s3 sync` and rclone. It's for destinations whose times or checksums
+can't be compared, such as copies that other tools made. A file changed in place at the same size
+isn't copied.
 
 `never` leaves every existing file alone. On S3, Google Cloud Storage, Azure and most filesystems
 the write itself is conditional, so a file that someone else creates during the run isn't replaced
@@ -287,7 +300,7 @@ From Python, [`rayferry.map`](python-api.md) also takes the function itself, and
 | `--arg KEY=VALUE` | | A keyword argument for the function, as a string. Repeat it for more. |
 | `--suffix S` | | Added to each output's name: `a.csv` and `--suffix .gz` make `a.csv.gz`. |
 | `--replace-extension` | | The suffix takes the place of the name's extension, and of a compression extension after it: `a.csv.gz` and `--suffix .parquet` make `a.parquet`. Two files that would make one output are left out. |
-| `--overwrite if-different\|always\|never` | `if-different` | `if-different` leaves a file whose output is newer than it, so a rerun does only what changed since. `always` does every file again. A file with no output is done again by every run. |
+| `--overwrite if-different\|always\|never` | `if-different` | `if-different` leaves a file whose output is newer than it, so a rerun does only what changed since. `always` does every file again. A file with no output is done again by every run, but for one below. |
 | `--dst-opt KEY=VALUE` | | An option for the destination store. |
 | `--dry-run` | | List and count, and run nothing. |
 
@@ -298,6 +311,10 @@ returns per byte, which the write costs. And from each unit's peak memory it lea
 thread holds per byte it's given. A function that decodes images into pixels gets fewer threads
 a unit, and one that only uses CPU gets one thread a unit and a unit a core. Files over 1 GiB
 fail, as each is read whole.
+
+With no DST, nothing a listing would find shows what a run did. A run that stopped partway, run
+again, leaves the files it had finished, as its `results.parquet` lists them, unless they have
+changed since. Once a run has finished, the next does every file again.
 
 ### Lambda functions
 
@@ -317,9 +334,35 @@ cluster: its nodes only invoke.
 
 Invocations go at the rate the function takes. The run starts at 1,000 a second, slows down
 when Lambda answers `TooManyRequestsException`, and speeds up while it doesn't. A function that
-isn't there, or that the credentials may not invoke, stops the run. A rerun invokes every object
-again: give it `--files-from` with the failed ones to redo only those. Lambda bills each
+isn't there, or that the credentials may not invoke, stops the run. A run that stopped partway,
+run again, invokes only the objects it had not finished. Once a run has finished, the next
+invokes every object again: give it `--files-from` with the failed ones to redo only those. Lambda bills each
 invocation, and its run time.
+
+#### Running the handler on the cluster
+
+`rayferry map SRC --lambda MODULE:FUNCTION` runs the function's handler on the cluster's own
+machines instead, with no Lambda function, Batch Operations job or IAM role to set up. Every node
+must be able to import it, as for `--fn`: preflight checks before any object is given to it. It
+gets the same event, and a context with Lambda's fields except `memory_limit_in_mb`. Its 15
+minutes count from the call, but nothing stops it then. Its answers are taken as in the table
+above, with two more:
+
+- An error with HTTP status 429 or 503 that it meets and raises, such as S3's `SlowDown`, is
+  waited out, and the run slows down for it.
+- `rayferry.TryAgain`, raised, has the object tried again later.
+
+It runs where Rayferry runs, which changes three things for code written for Lambda:
+
+- It reads and writes with each node's credentials and environment variables, not a Lambda
+  role's. Set `AWS_REGION` and anything else it reads on the nodes.
+- Many calls run at once in each process, as with `--fn`. What it keeps between calls must be
+  safe to share between threads: boto3's clients are, its resources and sessions aren't.
+- Calls on a node share its `/tmp`, so a file it writes there needs a name of its own.
+
+Nothing is billed for invocations, and the run goes as fast as the cluster and the stores the
+handler uses allow. [`examples/batch_handler.py`](../examples/batch_handler.py) is a handler
+written this way.
 
 `results.parquet` has a row for each file done: `rel`, `size`, `mtime`, `version`, `output` (the
 output's name) and `result`. The summary counts those as `mapped`, files whose output is newer
@@ -378,9 +421,18 @@ file added in the middle changes the shards after it.
 codec Rayferry reads (`.tar.gz`, `.tgz`, `.tar.zst` and so on), and zip. An archive's files go
 to DST under its folder: `a/b.tar` holding `c/d.jpg` makes `DST/a/c/d.jpg`. Folders, links and
 devices in an archive are left out, and a file named twice is the last one, as `tar -x` leaves
-it. An archive that names a file outside its folder (`../x`, `/etc/x`) fails, and nothing of
-it is written. Archives are read whole: one over 1 GiB fails. A rerun unpacks every archive
-again.
+it. An archive of any size streams through, read 64 MiB at a time, and its files are written as
+they come, 16 at a time. Each of them is held whole while it is written: a file over 1 GiB fails
+the archive, as a name outside its folder (`../x`, `/etc/x`) does. The files before it are
+written, and nothing after.
+
+Run again, `unpack` leaves each archive an earlier run unpacked, as that run's `results.parquet`
+lists it, if the archive is unchanged and the last file it wrote is still in DST. One lookup an
+archive checks that. So a stopped run picks up where it stopped, and a folder that new archives
+arrive in can be unpacked again and again: each run unpacks only the new ones and those that
+changed. The record is in the [state directory](#state-directory). A run on another machine, or
+with a new `--state-dir`, unpacks every archive again. A file deleted from DST is put back only
+if it was an archive's last.
 
 `rayferry compact SRC DST` joins the files of each folder that are of one kind into fewer,
 in the same folder of DST. Each is named for its place and for the files in it, such as
@@ -478,26 +530,29 @@ many millions of versions it takes minutes.
 
 ## Deleting
 
-`rayferry delete URI` lists everything under URI first, and deletes nothing until the listing is
-done. Then it deletes each file only as it was listed: a file written or changed since stays, and
-is named in `failures.parquet`. It takes the [filters](#choosing-files) and these options:
+`rayferry delete URI` deletes everything under URI that the [filters](#choosing-files) select, as
+it lists it. With `--max-delete` or `--dry-run` the whole listing comes first, and nothing is
+deleted until it is done. Each file is deleted only as it was listed: a file written or changed
+since stays, and is named in `failures.parquet`. It takes these options:
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--max-delete N` | no cap | If more than N files would be deleted, delete none. |
+| `--max-delete N` | no cap | List everything first, and if more than N files would be deleted, delete none. |
 | `--dry-run` | | List and count, and delete nothing. |
 | `--max-cpus N`, `--max-connections N` | all free CPUs, no cap | As for [copying](#copying). |
 | `--state-dir PATH_OR_URI` | `~/.rayferry/<hash>` | Where the run keeps its [state](#state-directory). |
 
-Deletes are sent as copies are: in batches the store takes at once, a few at a time, at the rate the
-store is estimated to take, and slower when it says so. S3 counts each name in a batch against the
-3,500 changes a second it allows a prefix. Archived objects are deleted like any other. Links,
-whatever they lead to, and folders that can't be read stay, and are counted as `special`. Empty
-folders on a local disk stay too. URI must be a folder or a prefix, not a single file. Whatever went,
-or after a dry run or a refusal would have gone, is in `removed.parquet` in the state directory, and
-the first ten in the summary under `first_removed`. The exit code is 1 if anything failed or
-`--max-delete` stopped it. Where the store keeps what is deleted, [`undelete`](#undeleting)
-brings it back.
+Deletes are sent as copies are: a few tasks at a time, at the rate the store is estimated to take,
+and slower when it says so. On AWS each object is a request of its own, 64 at once a task, since S3
+throttled batches of 1,000 far sooner; other stores with S3's API get batches. An object S3
+throttles is tried once more, within a second, before the run takes it back. S3 allows a prefix
+about 3,500 changes a second, and counts each object deleted as one. Archived objects are deleted
+like any other. Links, whatever they lead to, and folders that can't be read stay, and are counted
+as `special`. Empty folders on a local disk stay too. URI must be a folder or a prefix, not a
+single file. Whatever went, or after a dry run or a refusal would have gone, is in
+`removed.parquet` in the state directory, and the first ten in the summary under `first_removed`.
+The exit code is 1 if anything failed, a folder couldn't be read, or `--max-delete` stopped it.
+Where the store keeps what is deleted, [`undelete`](#undeleting) brings it back.
 
 ## Output
 
@@ -505,6 +560,8 @@ brings it back.
 |---|---|
 | `-q`, `--quiet` | No progress lines and no one-line summary. |
 | `-v`, `--verbose` | Log what the controller is doing every 30 seconds, and each estimate it lowers. |
+| `-vv` | Also show what the Ray workers print and log, which is otherwise dropped: warnings from the storage libraries, and errors raised in a task. It goes to stderr, so stdout still carries only JSON. A large run can print one line per problem. From Python, set `RAYFERRY_WORKER_LOGS=1` before the first run; Ray then prints what the workers print on your stdout. |
+| `--log-file PATH` | Also append the log to PATH. What the workers print reaches the terminal only, not the file. |
 | `--json-progress` | One line of JSON per second on stdout. `event` says what a line is: `progress`, or `summary` for the last one. |
 | `--version` | Print the version. |
 
@@ -518,6 +575,46 @@ links to folders or to nothing, FIFOs, sockets and devices don't count. Links to
 followed, so what is behind one isn't copied. Everything left out is in `failures.parquet`. `scan`
 copies nothing, so it exits 0 once the listing is done: check `status` in its summary instead.
 
+## Named stores
+
+Name a store once in `~/.config/rayferry/config.toml`, then use the name in place of its URI and
+options. The file can also be at `$XDG_CONFIG_HOME/rayferry/config.toml`, or wherever
+`RAYFERRY_CONFIG` points.
+
+```toml
+[stores.lake]
+uri = "s3://data-lake/events"
+region = "us-west-2"
+profile = "prod"
+
+[stores.scratch]
+uri = "/mnt/scratch"
+```
+
+```bash
+rayferry copy lake:2025/01 scratch:events/2025/01
+```
+
+`NAME:PATH` is the store's URI with PATH after it, and every key but `uri` is one of the store's
+options, as with `--src-opt` or `--dst-opt`. An option given on the command line wins over the
+file's. Only names in the file are expanded, so `s3://...` and local paths mean what they always
+did. A store without a `uri`, or a file that isn't TOML, stops the command with exit code 2.
+
+## Shell completion
+
+`rayferry completion SHELL` prints a completion script for bash, zsh or fish, built from the
+command's own options, so it lists whatever this version has. Load it in your shell's startup
+file:
+
+```bash
+eval "$(rayferry completion bash)"     # ~/.bashrc
+eval "$(rayferry completion zsh)"      # ~/.zshrc
+rayferry completion fish | source      # ~/.config/fish/config.fish
+```
+
+It completes the commands, each command's options, the values of options that take a fixed set,
+such as `--overwrite`, and local paths.
+
 ## State directory
 
 Each pair of source and destination gets its own folder, so running the same command finds it
@@ -530,7 +627,7 @@ is in a bucket, or in a shared folder without file locks, nothing stops it: give
 | `summary.json` | The last run's summary |
 | `failures.parquet` | Every path with a problem, and why: not copied (failed, vanished, kept changing, or not a regular file), or copied but not deleted as `move` or `sync` should. Only present when there is something to list. |
 | `hashes.parquet` | `rayferry hash`: a row a file, with its digests |
-| `results.parquet` | `rayferry map`, `convert`, `pack`, `compact` and `unpack`: a row a file done (a part, for a file in parts), with its output's name or what the function returned |
+| `results.parquet` | `rayferry map`, `convert`, `pack`, `compact` and `unpack`: a row a file done (a part, for a file in parts), with its output's name (for an archive, the last file it wrote) or what the function returned |
 | `removed.parquet` | Every path `sync` deleted at the destination, or `delete` deleted. After a dry run, or when `--max-delete` stopped it, what it would have deleted. |
 | `copied-*.parquet` | With `--manifest`: every file copied, its size, version, CRC32C if one was computed, and the time. A resumed run adds its own. A run that is killed outright can leave out the last 5 minutes. |
 | `uploads.json` | Open multipart uploads and the parts that have arrived, for resume |

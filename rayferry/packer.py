@@ -47,7 +47,10 @@ PIPED_FROM = MiB  # a smaller file comes in a read or two: there is nothing to o
 
 
 def op_size(op: Op) -> int:
-    """The bytes an op reads: its range, or its whole file. A restore reads none."""
+    """The bytes an op reads: its range, or its whole file. A restore reads none, nor a look
+    for what an archive left."""
+    if op.kind is OpKind.MAP and op.check:
+        return 0
     if op.kind in (OpKind.PART, OpKind.COPY_PART, OpKind.CHECK, OpKind.HASH, OpKind.RESTORE) or (
             op.kind is OpKind.MAP and op.end):  # a part of a line file that convert splits
         return op.end - op.start
@@ -125,7 +128,8 @@ class Route:
     rename: bool  # same-filesystem rename (moves only)
     caps: Caps  # destination limits
     piped: bool = False  # reads go to their writes as they arrive (rayferry.pipe)
-    job: str = "copy"  # or "check" (both ends are read) or "hash" (the source is): no writes
+    job: str = "copy"  # or "check" (both ends are read), "hash" (the source is) or "delete": no
+    # writes
     algos: tuple[str, ...] = ()  # hash: the digests to make
     restore: tuple[int, str] = (0, "")  # restore: days readable, and the tier
     map: MapJob | None = None  # map, apply and lambda: what each file is given to
@@ -184,6 +188,9 @@ def op_cost(op: Op, route: Route, model: Model) -> OpCost:
         return t, c, moved, 0, ((src_r, 1), (dst_w, 1))
     if op.kind in BATCHED:
         return delete_cost(op, route, model)
+    if op.kind is OpKind.MAP and op.check:  # one look at the destination
+        t, c = model.predict(route.dst_ep, "m", "head", 0)
+        return t, c, 0, 0, ((f"{route.dst_ep}|r", 1),)
     if op.kind is OpKind.MAP:
         n, ahead = (len(op.members), READERS) if op.members else (
             1 if op.end or meta is None else map_ranges(meta), HASH_AHEAD)
@@ -287,23 +294,26 @@ def map_cost(size: int, tkey: str, route: Route, model: Model, n: int = 1,
              ahead: int = READERS) -> OpCost:
     """A file given to a map's function: read whole, the function run on it in the thread, and
     what it returns written. Its n reads, a group's files or a file's ranges, are `ahead` at a
-    time, and an archive's files written READERS at a time. A Lambda function is one request,
-    and moves nothing here."""
+    time, and an archive's files written READERS at a time. A Lambda function, or its handler
+    here, is one request, and moves nothing itself: what a handler reads and writes, it times."""
     job = route.map
     assert job is not None
-    if job.remote:
+    if job.invoked:
         t, c = model.predict(job.endpoint, "w", tkey, size)
         return t, c, 0, 0, ((f"{job.endpoint}|w", 1),)
-    out, held = model.map_ratios(job.endpoint, min(queue_of(size), len(LIMITS) - 1))
+    out, ratio = model.map_ratios(job.endpoint, min(queue_of(size), len(LIMITS) - 1))
+    held = int(size * ratio)
+    if job.unpacks:  # streamed: a window of the archive, and its files being written
+        held = min(held, STREAM_CHUNK + MAP_MOST)
     tr, cr = model.predict(route.src_ep, "r", tkey, size // n)
     tf, cf = model.predict(job.endpoint, "f", tkey, size)
     reqs: Requests = ((f"{route.src_ep}|r", n),)
     tr, cr = tr * n / min(n, ahead), cr * n
     if not job.writes:
-        return tr + tf, cr + cf, size, int(size * held), reqs
+        return tr + tf, cr + cf, size, held, reqs
     k = max(1, size // UNPACKED) if job.unpacks else 1
     tw, cw = model.predict(route.dst_ep, "w", tkey, int(size * out) // k)
-    return (tr + tf + tw * k / min(k, READERS), cr + cf + cw * k, size, int(size * held),
+    return (tr + tf + tw * k / min(k, READERS), cr + cf + cw * k, size, held,
             (*reqs, (f"{route.dst_ep}|w", k)))
 
 
@@ -312,7 +322,8 @@ def hash_key(tkey: str, algos: tuple[str, ...]) -> str:
     return f"{tkey}#{'+'.join(algos)}"
 
 
-ONE_SIDED = ("hash", "restore", "apply", "lambda")  # jobs that write nothing at the destination
+ONE_SIDED = ("hash", "restore", "apply", "lambda", "delete")  # jobs that write nothing at the
+# destination
 MAPS = ("map", "apply", "lambda")  # rayferry map: to a destination, or results alone, or Lambda
 MAP_MOST = GiB  # a larger file is more than a unit's memory budget holds, read whole
 # A map's larger file is read in ranges of this size, HASH_AHEAD side by side: read whole at a

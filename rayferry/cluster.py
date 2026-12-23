@@ -7,6 +7,7 @@ import logging
 import os
 import uuid
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -17,11 +18,13 @@ from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 import rayferry
 from rayferry.backends.base import GiB
 from rayferry.control import Breaker, Resource, Signal
-from rayferry.meta import Seen, Spec
+from rayferry.meta import WORKER_LOGS, Seen, Spec
 from rayferry.probe import MANY, Counters, NodeProbe, Preflight
 from rayferry.roots import local_root, sample
 
 RATES = ("rx", "tx", "disk_r", "disk_w")
+QUIET_BPS = 1e6  # what a node moves without a unit: Ray, the counters, logs
+QUIET_SHARE = 0.02  # of its own peak: a unit that trickles, where it once ran at its cards' speed
 UNIT_SHARE = 8  # at its estimates a node runs at least this many units: fine grain to pack
 # Units a node runs at most, for each CPU: each is a worker process, and 160 of them starting at
 # once on a node overran EC2's credential service. One a CPU left a function in Python on 8 nodes
@@ -39,12 +42,13 @@ def connect() -> str:
         return "existing"
     # A Ray Job ships its own code (working_dir); elsewhere, ship this package to the workers.
     env = None if "RAY_JOB_CONFIG_JSON_ENV_VAR" in os.environ else {"py_modules": [rayferry]}
+    shown = os.environ.get(WORKER_LOGS) == "1"  # off by default: a million files, a million lines
     try:
-        ray.init(address="auto", runtime_env=env, log_to_driver=False)
+        ray.init(address="auto", runtime_env=env, log_to_driver=shown)
         return "cluster"
     except ConnectionError:
         log.info("no Ray cluster found; starting Ray on this machine")
-        ray.init(log_to_driver=False)
+        ray.init(log_to_driver=shown)
         return "local"
 
 
@@ -69,8 +73,29 @@ def alive_nodes(only: str = "") -> dict[str, NodeInfo]:
 
 
 def start_probe(node_id: str) -> Any:
+    # Two calls at a time: one node's probe lists the first page while it checks the node.
     return NodeProbe.options(
-        scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False)).remote()
+        scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False),
+        max_concurrency=2).remote()
+
+
+@ray.remote(num_cpus=0)
+def _ready() -> None:
+    """Load what a unit runs with, in a worker process that then waits for the node's first
+    unit. On one machine that unit had waited 0.8 s for a process of its own."""
+    import rayferry.worker  # noqa: F401
+
+
+def warm(node_id: str) -> None:
+    _ready.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False)).remote()
+
+
+def stop(probes: Iterable[Any]) -> None:
+    """End probes a run started, as it ends with an error. Ray ends an actor once nothing refers
+    to it, but the error's traceback refers to these, and a notebook keeps the last one."""
+    for probe in probes:
+        with contextlib.suppress(Exception):  # not in place of the error the run ends with
+            ray.kill(probe)
 
 
 def checked(info: NodeInfo, probe: Any, ref: Any) -> Preflight | None:
@@ -142,6 +167,8 @@ class Node:
     carried: dict[str, float] = field(default_factory=dict)  # bytes its units report, this tick
     recent: dict[str, deque[tuple[float, float]]] = field(default_factory=dict)  # per second, in
     # the last ten ticks, by the counters and by the units
+    quiet: float = 0.0  # seconds it has moved next to nothing, by its own clock
+    peak: float = 0.0  # the most its cards and disks have moved in a second, in all
     denied: float = 0.0  # since when every unit has found its credentials not to work
     ops: float = 0.0
     errors: float = 0.0
@@ -199,6 +226,10 @@ class Node:
             self.rates["cpu"] = (c.cpu - p.cpu) / dt
             self.rates["mem"] = float(c.mem)
             self.rates["retrans"] = (c.retrans - p.retrans) / sent if sent > 1000 else 0.0
+            moving = sum(self.rates[dim] for dim in RATES)
+            self.peak = max(self.peak, moving)
+            still = moving < max(QUIET_BPS, QUIET_SHARE * self.peak)
+            self.quiet = self.quiet + dt if still else 0.0
             if sent > 1000:
                 self.losses.append(self.rates["retrans"])
         self.last = c

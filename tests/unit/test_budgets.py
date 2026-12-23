@@ -15,11 +15,11 @@ from ray.exceptions import OutOfMemoryError
 from rayferry import cluster, listing, transfer
 from rayferry.backends.base import Caps, GiB, MiB, TiB
 from rayferry.cluster import Node, NodeInfo, new_node
-from rayferry.dispatch import Dispatcher, Flight
+from rayferry.dispatch import QUIET, Dispatcher, Flight
 from rayferry.meta import FileMeta, OpResult, Outcome, Spec, Stats, UnitResult
 from rayferry.model import Model
 from rayferry.packer import RANGE, STREAM_CHUNK, Route, memory_for, threads_in
-from rayferry.probe import Preflight
+from rayferry.probe import Counters, Preflight
 from rayferry.scan import ScanConfig, Work
 from rayferry.state import State
 
@@ -304,8 +304,9 @@ def test_a_twin_needs_room_too(sim: Sim) -> None:
 @pytest.mark.parametrize("copy", [True, False])
 def test_the_end_begins_once_everything_is_sent(sim: Sim, copy: bool) -> None:
     """Six units of 128 copies each waited 20 s for one hung request, with eight nodes idle:
-    they held 6.6% of the files, and only the last 5% could be sent again. Through the nodes
-    it stays 5%: until then the network is busy with the first try."""
+    they held 6.6% of the files, and only the last 5% could be sent again. Through the nodes a
+    unit merely late waits for the last 5%, as the network is busy with first tries; one that
+    has stalled sends nothing, and on eight machines such units held up the end 5 to 20 s."""
     d, sent = sim(nodes=2, copy=copy)
     d.plan.add(small(10, MiB))
     d._share()
@@ -316,8 +317,11 @@ def test_the_end_begins_once_everything_is_sent(sim: Sim, copy: bool) -> None:
     d._speculate(1e6)
     assert len(sent) == first
     d.plan.queues.take(next(q for q, n in enumerate(d.plan.queues.count) if n), 1)
-    d._speculate(1e6)
+    late = min(f.sent + 2 * f.unit.predicted for f in sent) + 5  # but not STALLED s late
+    d._speculate(late)
     assert (len(sent) > first) is copy
+    d._speculate(1e6)
+    assert len(sent) > first
 
 
 @pytest.mark.parametrize("copy", [True, False])
@@ -333,6 +337,49 @@ def test_one_machine_sends_stuck_copies_again_itself(sim: Sim, copy: bool) -> No
         d._speculate(1e6)
     assert sent == ([late, late] if copy else [late])
     assert d.nodes["0"].running == len(sent)
+
+
+def test_a_node_counts_how_long_it_has_moved_next_to_nothing() -> None:
+    """Next to nothing is under a fiftieth of the most it has moved: the last units of 110 s
+    runs trickled for 8 s rather than stopped. A node that was always slow is not quiet."""
+    node, slow = (new_node(NodeInfo(n, 32, GiB, ""), None, Preflight(ok=True, mem_limit=GiB))
+                  for n in "ns")
+
+    def read(node: Node, t: float, moved: int) -> None:
+        node.absorb(Counters(t, moved, moved, 0, 0, 0.0, 0, 0, GiB, 0, 0))
+
+    read(node, 0, 0)
+    read(node, 1, 10**9)  # 2 GB/s in and out
+    assert node.quiet == 0
+    read(node, 2, 10**9)
+    read(node, 3.5, 10**9 + 1000)
+    read(node, 4.5, 10**9 + 1000 + 10**7)  # 20 MB/s, a hundredth of its peak
+    assert node.quiet == 3.5
+    read(node, 5.5, 10**9 + 1000 + 10**7 + 3 * 10**7)  # 60 MB/s, three hundredths
+    assert node.quiet == 0
+    for t in range(5):
+        read(slow, t, t * 10**7)  # 20 MB/s from the start
+    assert slow.quiet == 0
+
+
+def test_a_unit_on_a_node_that_moves_nothing_has_a_twin_once_all_is_sent(sim: Sim) -> None:
+    """The last unit of a 110 s run, sent while the cards were full, was predicted to take 21 s
+    and stalled: it ran alone for 8 s and never looked late. Its node moved nothing."""
+    d, sent = sim(nodes=2)
+    d.plan.add(small(10, MiB))
+    d._share()
+    d._fill(1.0)
+    for q, n in enumerate(d.plan.queues.count):
+        d.plan.queues.take(q, n)
+    first = len(sent)
+    assert first and d._all_sent() and d.ledger.remaining_fraction() == 1.0
+    soon = max(f.sent for f in sent) + 1.0  # late by no prediction
+    d._speculate(soon)
+    assert len(sent) == first
+    d.nodes["0"].quiet = QUIET
+    d._speculate(soon)
+    on_0 = [f for f in sent[:first] if d.nodes["0"] in f.refs.values()]
+    assert on_0 and sent[first:] == on_0
 
 
 def test_a_twin_waits_while_the_store_is_at_its_limit(sim: Sim) -> None:

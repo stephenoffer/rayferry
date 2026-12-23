@@ -40,11 +40,11 @@ _OBJECT = {
     "d": Params(0.050, 5e-4, 0.002, 3e-5),  # per key: 1,000 in about half a second
 }
 PRIORS: dict[str, dict[str, Params]] = {
-    # S3's DeleteObjects took 0.75 s for 100 keys and 0.9 s for 1,000 on 19 December, and with
-    # each key's ETag, as rayferry deletes, 1.55 s for 250 and for 1,000. Guessed at 0.05 s, the
-    # first units split their batches into requests of 77 keys, each as slow as a thousand, and
-    # ran them on one thread: 100,000 objects were deleted at 650-1,130 a second.
-    "s3": {**_OBJECT, "d": Params(1.5, 2e-5, 0.002, 3e-5)},
+    # On AWS a batch's keys are deleted a request each, 64 at once: on 20 December one process
+    # deleted 950 keys a second so, each answered in 0.06 s at the median. (S3's DeleteObjects,
+    # which undelete and other S3 servers are sent, took 1.55 s for 250 or 1,000 keys with their
+    # ETags: guessed at 0.05 s, the first units split their batches into requests of 77 keys.)
+    "s3": {**_OBJECT, "d": Params(0.06, 1 / 950, 0.002, 3e-5)},
     "gs": _OBJECT,
     "az": _OBJECT,
     "file": {

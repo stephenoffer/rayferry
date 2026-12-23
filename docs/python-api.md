@@ -19,7 +19,7 @@ dict. Every other command has a function of its own, which returns its summary t
 | `undelete(uri)` | `rayferry undelete` | `undeleted` |
 | `delete(uri, max_delete=None)` | `rayferry delete` | `deleted` |
 | `map(src, dst=None, fn=..., args=None, suffix="", replace_extension=False)` | `rayferry map --fn`. `fn` is a function, which is shipped to every node, or `"module:function"`. | `mapped` |
-| `map(src, lambda_function=ARN, args=None)` | `rayferry map --lambda` | `mapped` |
+| `map(src, lambda_function=ARN, args=None)` | `rayferry map --lambda`. `lambda_function` is an ARN, or the function's handler, `handler(event, context)`, as a function or `"module:handler"`, to run it on the cluster. | `mapped` |
 | `convert(src, dst, to=..., compression="", level=None, row_group_size=None, max_side=None, split_size=256 MiB)` | `rayferry convert` | `mapped` |
 | `pack(src, dst, target_size=1 GiB, name="shard")` | `rayferry pack` | `mapped`, and what it wrote as `outputs` |
 | `compact(src, dst, target_size=1 GiB, name="part", compression="", level=None, replace=False)` | `rayferry compact` | `mapped` and `outputs` |
@@ -50,7 +50,7 @@ All are keyword-only. Those with a command-line twin behave [the same way](cli.m
 | `move` | `False` | Delete each source file once its copy is safe. |
 | `mirror` | `False` | What `sync` does. Can't be combined with `move`. |
 | `max_delete` | `None` | With `mirror`, and for `delete`, delete nothing if more files than this would go. |
-| `overwrite` | `"if-different"` | Or `"never"`, `"always"`. |
+| `overwrite` | `"if-different"` | Or `"if-size-differs"`, `"never"`, `"always"`, as `--overwrite`. |
 | `verify` | `"size"` | Or `"checksum"`. |
 | `server_side` | `"auto"` | Or `"never"` or `"always"`, as `--server-side`. |
 | `include`, `exclude` | `()` | Lists of globs, or a single one. |

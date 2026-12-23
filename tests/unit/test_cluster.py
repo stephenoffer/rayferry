@@ -31,6 +31,14 @@ def test_falls_back_to_a_local_ray(fake_ray: list[dict[str, Any]],
     assert "address" not in fake_ray[1]
 
 
+@pytest.mark.parametrize("shown", ["", "1"])
+def test_workers_output_reaches_the_driver_only_if_asked(
+        shown: str, fake_ray: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RAYFERRY_WORKER_LOGS", shown)
+    cluster.connect()
+    assert [call["log_to_driver"] for call in fake_ray] == [shown == "1"] * 2
+
+
 def test_inside_a_ray_job_the_job_ships_the_code(fake_ray: list[dict[str, Any]],
                                                  monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RAY_JOB_CONFIG_JSON_ENV_VAR", "{}")

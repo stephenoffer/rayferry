@@ -128,11 +128,20 @@ class Ledger:
                 self.copied_due += COPIED_ROWS
                 log.warning("could not write the list of copied files: %s", exc)
 
+    def would_copy(self, files: list[FileMeta]) -> None:
+        """A dry run's manifest: the files it would copy, listed as a run lists those it copied."""
+        if self.copied is None:
+            return
+        self.copied += [{"rel": f.rel, "size": f.size, "version": f.version} for f in files]
+        if len(self.copied) >= self.copied_due:
+            self._write_copied()
+
     def _write_copied(self) -> None:
         if self.copied:
-            run = self.state.run
-            self.state.write_table(f"copied-{run['start']:.0f}-{run['attempt']}-"
-                                   f"{self.copied_files:05}.parquet", self.copied)
+            run, kind = self.state.run, "planned" if self.state.readonly else "copied"
+            self.state.write_table(f"{kind}-{run['start']:.0f}-{run['attempt']}-"
+                                   f"{self.copied_files:05}.parquet", self.copied,
+                                   dry=True)  # in a dry run, what it would copy
             self.copied, self.copied_due = [], COPIED_ROWS
             self.copied_files += 1
 

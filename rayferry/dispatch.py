@@ -7,6 +7,7 @@ and the endpoints have left.
 
 from __future__ import annotations
 
+import contextlib
 import heapq
 import logging
 import math
@@ -71,6 +72,8 @@ from rayferry.worker import run_unit
 
 log = logging.getLogger("rayferry")
 TARGET = 5.0  # seconds per unit, shorter at the end: see _target
+STALLED = 10.0  # seconds past twice its prediction: a unit through the nodes has stalled
+QUIET = 3.0  # seconds a node has moved next to nothing while it runs units: they have stalled
 # Requests a second to start from, (reads, writes). S3's are what it documents one key prefix to
 # serve at least; it is asked for less when it answers SlowDown, and for more while it does not.
 # A Lambda function runs 1,000 at once by default: a thousand a second of runs near a second.
@@ -437,11 +440,13 @@ class Dispatcher:
         self.plan.look_up_again(now)
         self.plan.open_uploads(files, max(
             (n.ray_mem for n in self.nodes.values() if n.alive), default=math.inf))
-        # The last deletes, fewer than a batch, go once nothing copied is left to finish: a
-        # move's last 885 waited 13 s on the batches of deletes before them.
+        # The last deletes, fewer than a batch, go once nothing copied is left to finish, which
+        # may add to them: a move's last 885 waited 13 s on the batches of deletes before them.
+        # A delete's are all in once listed.
         copying = any(not f.done and any(op.kind is not OpKind.DELETE for op in f.unit.ops)
                       for f in self.flights.values())
-        idle = not self.listing.busy and not copying and not any(self.plan.queues.count)
+        idle = not self.listing.busy and (self.cfg.purge or not (
+            copying or any(self.plan.queues.count)))
         self.plan.flush_deletes(self.src.caps.delete_batch, idle)
         if not self.listing.busy and not self.claimed:
             self.claimed = True
@@ -505,12 +510,25 @@ class Dispatcher:
         """Near the end, give units running far past their prediction a twin: one, and only if
         doing the work twice gives what doing it once does. Parts may have one where the store
         copies them: it puts the same bytes in the same place of the same upload. There a twin
-        costs the nodes next to nothing, so the end begins once everything has been sent."""
+        costs the nodes next to nothing, so the end begins once everything has been sent.
+        Through the nodes a twin takes the network from first tries, so one merely late waits
+        for the last 5%; one stalled STALLED s more sends nothing, and has its twin as soon as
+        everything has been sent. On eight machines units stalled for 50 to 95 s were sent again
+        only at 5%, and the copy ended 5 to 20 s after the rest.
+
+        A unit sent while the cards were full is predicted to take long, and one that stalls
+        then never looks late. Between two network stores the node's own counters say so: once
+        everything has been sent, a unit on nodes that have moved next to nothing for QUIET s,
+        under a fiftieth of what they once moved, has stalled. Such units ran alone for 8 s at
+        the end of 110 s runs, trickling rather than stopped."""
         stores = self.route.copy and not self.cfg.dst_dirs
         alone = len(self.nodes) < 2  # a twin there has its own process, so its own connections
-        if self.listing.busy or (alone and not stores) or self.route.rename or not (
-                self.ledger.remaining_fraction() <= 0.05 or (stores and self._all_sent())):
+        if self.listing.busy or (alone and not stores) or self.route.rename:
             return
+        late = self.ledger.remaining_fraction() <= 0.05 or (stores and self._all_sent())
+        if not (late or self._all_sent()):
+            return
+        slack = 1.0 if late else STALLED
         # Late as its peers are, a unit waits on what they wait on, a store that copies all it
         # can for one: a twin only adds to that. Copies of 600 GB inside S3 ran 7 times as long
         # as predicted, every unit, and twins copied a third of the files twice.
@@ -519,7 +537,10 @@ class Dispatcher:
         lately = sorted(self.ratios) or (out if len(out) > 1 else [])
         usual = max(1.0, lately[(len(lately) - 1) // 2]) if lately else 1.0
         # One that is done is here still because its original hangs, and has been beaten.
-        hung = [f for f in flights if f.done or now - f.sent > 2 * f.unit.predicted * usual + 1]
+        hung = [f for f in flights if f.done or now - f.sent > 2 * f.unit.predicted * usual
+                + slack or (all(n.quiet >= QUIET for n in f.refs.values())
+                            and self.route.src_net and self.route.dst_net
+                            and not self.route.copy and self._all_sent())]
         for flight in hung:
             parts = flight.unit.queue == RANGE and stores
             files = flight.unit.queue < RANGE and not flight.unit.no_clobber
@@ -925,7 +946,10 @@ class Dispatcher:
         """Stop whatever still runs on the cluster, however the run ended."""
         self.cancel()
         for ref in self.listing.running:
-            ray.cancel(ref, force=True)
+            # Ray forces no actor's call to stop: the first page, on a probe that is killed
+            # below, which ends the call with it.
+            with contextlib.suppress(ValueError):
+                ray.cancel(ref, force=True)
         self.listing.running.clear()
         for probe in [*(n.probe for n in self.nodes.values()),
                       *(probe for _, probe, _ in self.joining.values())]:

@@ -18,6 +18,7 @@ from rayferry.backends import open_backend
 from rayferry.backends.base import CHANGED, UNVERSIONED
 from rayferry.cluster import Markers
 from rayferry.ledger import Ledger
+from rayferry.listing import WIDE
 from rayferry.meta import STILL_THERE, FileMeta, Op, OpKind, Outcome, Spec
 from rayferry.roots import RootLost
 from rayferry.scan import ScanConfig, Work, from_table, parent
@@ -307,13 +308,15 @@ def test_a_sync_into_its_own_source_says_why_it_deleted_nothing(
 
 
 def test_half_a_cpu_is_not_enough_for_another_scan(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without a limit, a node runs as many scans as the run's own listing does while nothing
+    waits: nothing else runs meanwhile."""
     ray = FakeRay({N1: "", N2: ""})
     monkeypatch.setattr(sync, "ray", ray)
     nodes = {n: SimpleNamespace(id=n, alive=True) for n in (N1, N2)}
-    for max_cpus, at_once in ((1.5, 1), (2, 2), (None, 4)):
+    for max_cpus, at_once in ((1.5, 1), (2, 2), (None, 2 * WIDE)):
         ray.sent.clear()
         disp = SimpleNamespace(nodes=nodes, max_cpus=max_cpus, tell=lambda: None)
-        next(sync._everywhere(disp, ray, list(range(9)), ()))
+        next(sync._everywhere(disp, ray, list(range(2 * WIDE + 1)), ()))
         assert len(ray.sent) == at_once
 
 

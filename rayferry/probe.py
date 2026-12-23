@@ -17,6 +17,7 @@ import uuid
 from collections.abc import Iterable, Sequence
 from copy import copy
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 import google_crc32c
 import psutil
@@ -234,6 +235,13 @@ def folds_case(root: str | None) -> bool:
 
 @ray.remote(num_cpus=0, max_restarts=-1, max_task_retries=-1)
 class NodeProbe:
+    def scan(self, src: Spec, dst: Spec, work: Any, cfg: Any) -> Any:
+        """The first page of the listing. This process runs already: a task waited up to 3 s
+        on eight machines for one to start, and nothing could be copied until it returned."""
+        from rayferry.scan import scan
+
+        return scan(src, dst, work, cfg)
+
     def counters(self) -> Counters:
         net = psutil.net_io_counters(pernic=True)
         cards = [net[name] for name in counted(net)]
