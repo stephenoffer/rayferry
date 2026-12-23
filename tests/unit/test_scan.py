@@ -103,6 +103,16 @@ def test_overwrite_policy() -> None:
     assert not needs_copy(meta("a", 10, crc=1), meta("a", 10, crc=1), CFG)
 
 
+def test_if_size_differs_compares_sizes_alone() -> None:
+    """As --size-only in aws and rclone: a newer source, or another checksum, at one size is the
+    same file."""
+    sizes = ScanConfig(overwrite="if-size-differs", run_start=1e12)
+    assert needs_copy(meta("a", 10), None, sizes)
+    assert needs_copy(meta("a", 10), meta("a", 11), sizes)
+    assert not needs_copy(meta("a", 10, mtime=500.0), meta("a", 10, mtime=200.0), sizes)
+    assert not needs_copy(meta("a", 10, crc=1), meta("a", 10, crc=2), sizes)
+
+
 def test_only_a_resumed_attempt_trusts_what_the_run_wrote() -> None:
     """The destination's clock was enough: a file that someone else had just written passed
     for this run's, even with --overwrite always, with another checksum or an older source."""

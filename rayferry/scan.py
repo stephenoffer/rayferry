@@ -241,6 +241,8 @@ def needs_copy(src: FileMeta, dst: FileMeta | None, cfg: ScanConfig) -> bool:
             cfg.overwrite != "never" and src.mtime > dst.mtime + 1.0)
     if cfg.overwrite == "never":
         return False
+    if cfg.overwrite == "if-size-differs":  # as aws and rclone --size-only: alike if one size
+        return dst.size != src.size
     crcs = src.crc32c is not None and dst.crc32c is not None
     if dst.size != src.size or (crcs and src.crc32c != dst.crc32c):
         return True
