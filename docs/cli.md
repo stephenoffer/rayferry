@@ -175,7 +175,8 @@ These work with `copy`, `move` and `sync`.
 | `--max-connections N` | no cap | The most connections to copy with, across the cluster. Two things aren't counted. Listing opens up to 16 for each task. Deleting from a store other than AWS, and resuming a `move`, open up to 16 for each connection that is counted. |
 | `--max-delete N` | no cap | `sync` only. If more than N files would be deleted, delete none. |
 | `--state-dir PATH_OR_URI` | `~/.rayferry/<hash>` | Where the run keeps its [state](#state-directory). |
-| `--profile FILE` | | Load what an earlier run learned about speeds from FILE, and save the update there. |
+| `--perf-profile FILE` | | Load what an earlier run learned about speeds from FILE, and save the update there. |
+| `--profile FILE` | | The same as `--perf-profile`, with a warning: a later release makes `--profile` choose the AWS credentials profile, as `aws` and s5cmd do. For credentials now, use `--src-opt` or `--dst-opt profile=NAME`. |
 | `--manifest` | | List every file copied in `copied-*.parquet`, in the state directory. With `--dry-run`, list every file the run would copy, in `planned-*.parquet`, with its size. |
 | `--abort-incomplete` | | If the run stops early, abort open multipart uploads instead of keeping them for resume. |
 | `--dst-opt KEY=VALUE` | | An option for the destination store. |
