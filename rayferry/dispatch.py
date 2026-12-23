@@ -33,7 +33,7 @@ from rayferry.backends.base import POOL, Backend, hush
 from rayferry.control import SHORT, Resource, Signal, step
 from rayferry.ledger import Ledger
 from rayferry.listing import Listing
-from rayferry.meta import WRITES, FileMeta, OpKind, Outcome, StatKey, Unit, UnitResult
+from rayferry.meta import WRITES, FileMeta, OpKind, Outcome, StatKey, Stats, Unit, UnitResult
 from rayferry.model import Model
 from rayferry.packer import (
     COPY_THREADS,
@@ -74,6 +74,9 @@ log = logging.getLogger("rayferry")
 TARGET = 5.0  # seconds per unit, shorter at the end: see _target
 STALLED = 10.0  # seconds past twice its prediction: a unit through the nodes has stalled
 QUIET = 3.0  # seconds a node has moved next to nothing while it runs units: they have stalled
+# Ticks from a request's end to the dispatcher hearing of it: told the node's probe within a
+# second, and read with the counters asked for a tick before.
+HEARD = 2
 # Requests a second to start from, (reads, writes). S3's are what it documents one key prefix to
 # serve at least; it is asked for less when it answers SlowDown, and for more while it does not.
 # A Lambda function runs 1,000 at once by default: a thousand a second of runs near a second.
@@ -411,7 +414,7 @@ class Dispatcher:
         ref = run_unit.options(
             num_cpus=unit.num_cpus, memory=unit.memory, max_retries=0,
             scheduling_strategy=NodeAffinitySchedulingStrategy(node.id, soft=False),
-        ).remote(unit)
+        ).remote(unit, node.probe)
         flight.refs[ref] = node
         self.flights[ref] = flight
         self._hold(flight, node, 1)
@@ -605,17 +608,6 @@ class Dispatcher:
                 flight.scale * flight.cand.slowed), result.duration - result.paced)
         for other in flight.refs:
             ray.cancel(other)  # the twin stops between ops; its writes are atomic
-        inside = sum(st.s for (_, side, _), st in result.stats.items() if side == "c") if (
-            self.route.copy_bytes) else 0.0  # what the kernel copied between two filesystems
-        # A check reads as much at each end, and a hash only reads: neither writes.
-        job, read = self.route.job, result.bytes_read
-        sides = (read,) if job in ONE_SIDED else (read / 2, read / 2) if job == "check" else (
-            read, result.bytes_written)
-        for dim, n in zip(byte_dims(self.route), sides, strict=True):
-            node.carried[dim] = node.carried.get(dim, 0.0) + n + inside
-        for key, n in zip(store_bytes(self.route), sides, strict=True):
-            if key in self.ep_res:
-                self.ep_moved[key] = self.ep_moved.get(key, 0.0) + n + inside
         moved = max(result.bytes_read, result.bytes_written)
         node.peak_unit = max(node.peak_unit, moved / max(result.duration, 1e-3))
         self._learn(result, node, flight.sent)
@@ -656,20 +648,47 @@ class Dispatcher:
 
     def _learn(self, result: UnitResult, node: cluster.Node, sent: float) -> None:
         """Feed the congestion signals, against the model as it was, then the model itself:
-        every unit, since a busy cluster (the aim) runs almost none with headroom to spare."""
+        every unit, since a busy cluster (the aim) runs almost none with headroom to spare.
+        The stores' signals get what no report carried. The node's gets all of the unit at
+        once: a unit's reads and writes load the card's two directions in turn, and judged a
+        second at a time, the reads of a compaction slowed by a full card cut its other
+        direction too, idle then, to under half: the matrix's compact medium 1x32 fell from
+        66% to 62%."""
+        self._heard(node, result.stats if result.fresh is None else result.fresh)
         for key, st in result.stats.items():
-            predicted = self.model.expected(key, st)
-            sig = self.ep_sig.get(self._side(key))
-            served = st.s if key[1] == "d" else st.n  # a store counts each key deleted
-            if sig is not None:
-                sig.add(st.t, predicted, served)
-            node.sig.add(st.t, predicted, st.n)
+            node.sig.add(st.t, self.model.expected(key, st), st.n)
         if "adapt" not in ABLATE:
             self.model.update(result.stats, time.monotonic())
         if sent >= node.breaker.until:
             node.ops += sum(result.requests.values())
             node.errors += result.transient
-        for (e, s), ago in result.throttles.items():
+        self._throttles(result.throttles)
+
+    def _heard(self, node: cluster.Node, stats: dict[StatKey, Stats]) -> None:
+        """What units on a node finished, as they told its probe while they ran or said as they
+        ended: their bytes, to what the node and the stores carried, and their requests, to the
+        stores' congestion signals against the model as it is."""
+        moved = {side: sum(st.s for (_, s, _), st in stats.items() if s == side)
+                 for side in ("r", "w", "c")}
+        # What the kernel copied between two filesystems goes through both.
+        inside = moved["c"] if self.route.copy_bytes else 0.0
+        # A check reads as much at each end, and a hash only reads: neither writes.
+        job, read = self.route.job, moved["r"]
+        sides = (read,) if job in ONE_SIDED else (read / 2, read / 2) if job == "check" else (
+            read, moved["w"])
+        for dim, n in zip(byte_dims(self.route), sides, strict=True):
+            node.carried[dim] = node.carried.get(dim, 0.0) + n + inside
+        for key, n in zip(store_bytes(self.route), sides, strict=True):
+            if key in self.ep_res:
+                self.ep_moved[key] = self.ep_moved.get(key, 0.0) + n + inside
+        for key, st in stats.items():
+            sig = self.ep_sig.get(self._side(key))
+            if sig is not None:  # a store counts each key deleted
+                sig.add(st.t, self.model.expected(key, st), st.s if key[1] == "d" else st.n)
+
+    def _throttles(self, throttles: dict[tuple[str, str], float]) -> None:
+        """Seconds since a store last throttled a unit, at each endpoint and side."""
+        for (e, s), ago in throttles.items():
             ep, side = self._side((e, s, ""))
             # Throttled before the last cut, it was at the old rate: that cut answered it.
             if time.monotonic() - ago > self.cut_at.get(f"{ep}|{side}|ops", -math.inf):
@@ -804,7 +823,7 @@ class Dispatcher:
         against it presses on: set from the same moment, the other would hold back later work of
         the other kind. A disk's request rate, set while a few 64 MiB writes filled it, once held
         a run's small files to one task at a time."""
-        lag = max(1, round(self.wall))  # ticks of ~1 s before what a unit sent is reported
+        lag = max(1, min(round(self.wall), HEARD))
         for (ep, side), sig in self.ep_sig.items():
             sig.tick()
             if "adapt" in ABLATE:
@@ -850,9 +869,12 @@ class Dispatcher:
             node = refs[ref]
             node.pending = None
             try:
-                node.absorb(ray.get(ref))
+                counters = ray.get(ref)
             except RayError:
                 continue
+            node.absorb(counters)
+            self._heard(node, counters.stats)
+            self._throttles(counters.throttles)
         for node in self.nodes.values():
             if node.alive and node.pending is None:
                 node.pending = node.probe.counters.remote()

@@ -2,6 +2,7 @@
 
 import math
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -23,6 +24,7 @@ from rayferry.meta import (
     Outcome,
     Scope,
     Spec,
+    Stats,
 )
 from rayferry.worker import Ctx, Meter, Pace, PhaseError, TokenBucket, patiently
 
@@ -416,3 +418,25 @@ def test_a_throttled_request_does_not_count_against_the_node() -> None:
     assert meter.transient == 0 and list(meter.throttled) == [("s3://b", "c")]
     meter.failed(PhaseError("c", "s3://b", Classified(Kind.TRANSIENT), OSError("reset")))
     assert meter.transient == 1
+
+
+def test_a_running_unit_tells_its_probe_what_it_finished(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Heard only as units ended, what a store served lagged what was sent by as long as a
+    unit ran. Told as it goes, nothing is lost or told twice: the reports and what is left at
+    the end make up all the unit did, and a throttle is told once."""
+    monkeypatch.setattr(worker, "REPORT", 0.01)
+    meter, told = Meter(), []
+    probe = SimpleNamespace(heard=SimpleNamespace(remote=lambda *news: told.append(news)))
+    key, slow = ("s3://src", "r", "binary||"), Classified(Kind.THROTTLED, Scope.ENDPOINT)
+    with worker._reporting(meter, probe):
+        for _ in range(50):
+            meter.record(*key, 4096, 0.03, 0.001)
+            time.sleep(0.002)
+        meter.failed(PhaseError("r", "s3://src", slow, RuntimeError("SlowDown")))
+        deadline = time.monotonic() + 5.0
+        while not any(throttles for _, throttles in told) and time.monotonic() < deadline:
+            time.sleep(0.01)
+    rest = meter.news()[0].get(key, Stats())
+    assert len(told) > 1 and all(stats or throttles for stats, throttles in told)
+    assert sum(stats[key].n for stats, _ in told if key in stats) + rest.n == 50
+    assert [k for _, throttles in told for k in throttles] == [("s3://src", "r")]

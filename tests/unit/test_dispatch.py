@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import time
 from collections import deque
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -14,14 +15,14 @@ from ray.exceptions import NodeDiedError, RayTaskError, TaskCancelledError, Work
 
 from rayferry import _list_first, _preflight, _start_probes, cluster, dispatch, scan, transfer
 from rayferry.cluster import Node
-from rayferry.control import Resource, Signal
+from rayferry.control import SHORT, Resource, Signal
 from rayferry.dispatch import Dispatcher, Flight
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, OpKind, OpResult, Outcome, Spec, Stats
 from rayferry.model import Model
 from rayferry.packer import Route, alignment
 from rayferry.plan import Plan
-from rayferry.probe import Preflight
+from rayferry.probe import Counters, Preflight
 from rayferry.roots import RootLost
 from rayferry.scan import ScanConfig
 from rayferry.state import State
@@ -68,6 +69,36 @@ def test_the_signal_compares_ops_with_the_model_before_it_learns_them() -> None:
     d._learn(result({("s3://src", "r", "binary||"): ops(0.06)}), node, 0.0)
     sig.tick()
     assert sig.short > 1.5  # 60 ms against the prior's ~30 ms
+
+
+def test_what_running_units_told_is_heard_before_they_end(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """Heard only as units of 5 s ended, a store's served requests lagged what had been sent
+    by those 5 s. What units told their node's probe comes with its counters; what is left
+    comes as a unit ends, and only that: counted again, a store would seem to serve more than
+    it did. The model learns from all of it, and the node's signal hears the whole unit as it
+    ends: a second of a compaction's reads alone cut its card's idle direction."""
+    d, node = learner()
+    key, ep = ("s3://src", "r", "binary||"), ("s3://src", "r")
+    d.ep_sig[ep] = sig = Signal()
+    d.ep_res, d.nodes = {"s3://src|r|bytes": Resource(1e9)}, {"n": node}
+    told = Counters(1.0, 0, 0, 0, 0, 0.0, 0, 0, 1 << 30, 0, 0, {key: ops(0.03, 50)}, {ep: 0.5})
+    node.pending, node.probe = "asked", SimpleNamespace(
+        counters=SimpleNamespace(remote=lambda: "asked again"))
+    monkeypatch.setattr(dispatch.ray, "wait", lambda refs, **_: (refs, []))
+    monkeypatch.setattr(dispatch.ray, "get", lambda ref: told)
+    d._read_counters()
+    sig.tick()
+    node.sig.tick()
+    assert sig.recent == 50 and d.throttled == {ep} and node.pending == "asked again"
+    assert node.sig.recent == 0
+    assert d.ep_moved["s3://src|r|bytes"] == node.carried["rx"] == 50 * 4096
+    d._learn(result({key: ops(0.03, 80)}, fresh={key: ops(0.03, 30)}), node, 0.0)
+    sig.tick()
+    node.sig.tick()
+    assert sig.recent == pytest.approx(50 * (1 - SHORT) + 30) and node.sig.recent == 80
+    assert d.ep_moved["s3://src|r|bytes"] == 80 * 4096
+    assert d.model.stats[key].n == 80
 
 
 def test_throttles_from_before_the_last_cut_are_ignored() -> None:
@@ -405,8 +436,8 @@ def test_the_last_units_sent_are_shorter(unsent: float, target: float, parts: fl
 def learner() -> tuple[Any, Node]:
     d = cast(Any, object.__new__(Dispatcher))
     d.model, d.ep_sig, d.throttled, d.cut_at = Model(), {}, set(), {}
-    d.ep_moved, d.ep_rates = {}, {}
-    d.route = SimpleNamespace(dst_ep="s3://dst")
+    d.ep_moved, d.ep_rates, d.ep_res = {}, {}, {}
+    d.route = replace(ROUTE, src_ep="s3://src", dst_ep="s3://dst")
     d.nodes, d.max_cpus, d.max_connections, d.capped = {}, None, None, ""
     d.listing, d.flights, d.wall, d.ratios = SimpleNamespace(running={}), {}, 2.0, deque()
     return d, Node(id="n", cpu=8, ray_mem=1e9, probe=None, res={}, limit=8)
@@ -419,8 +450,10 @@ def ops(seconds: float, n: int = 100) -> Stats:
     return st
 
 
-def result(stats: dict[Any, Stats], throttles: dict[Any, float] | None = None) -> Any:
-    return SimpleNamespace(stats=stats, requests={}, transient=0, throttles=throttles or {})
+def result(stats: dict[Any, Stats], throttles: dict[Any, float] | None = None,
+           fresh: dict[Any, Stats] | None = None) -> Any:
+    return SimpleNamespace(stats=stats, requests={}, transient=0, throttles=throttles or {},
+                           fresh=fresh)
 
 
 def flying(monkeypatch: pytest.MonkeyPatch, rename: bool = False, no_clobber: bool = False,

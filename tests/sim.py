@@ -65,7 +65,7 @@ from rayferry.pipe import HELD
 from rayferry.probe import Counters, Preflight
 from rayferry.scan import ScanConfig
 from rayferry.state import State
-from rayferry.worker import ATTEMPTS, BACKOFF_BASE, BACKOFF_CAP
+from rayferry.worker import ATTEMPTS, BACKOFF_BASE, BACKOFF_CAP, REPORT
 from tests.unit.test_pack import POSIX, S3
 
 START = 100.0  # the clock's first reading
@@ -245,6 +245,8 @@ class Running:
         self.requests: dict[tuple[str, str], int] = {}
         self.throttled: dict[tuple[str, str], float] = {}
         self.read = self.written = 0
+        self.new: dict[tuple[str, str, str], Stats] = {}  # what it has not told its node yet
+        self.told = begins
         self.burst = max(unit.ops_rate, unit.threads, 1.0)
         self.tokens, self.stamp = self.burst, begins  # full, as a worker's bucket starts
         self.result: UnitResult | None = None
@@ -303,12 +305,16 @@ class World:
         # second, all S3 takes, looked overloaded half of the time.
         self.batches: list[tuple[tuple[str, str], float, float, float]] = []
         self.load: dict[tuple[str, str], float] = {}  # requests a second, over about a second
+        # What units told each node's probe since the dispatcher last looked, and when a store
+        # last throttled one there.
+        self.heard: dict[str, dict[tuple[str, str, str], Stats]] = {}
+        self.heard_throttled: dict[str, dict[tuple[str, str], float]] = {}
         self.throttles = 0
         self.level: dict[str, float] = {}  # a thread's share of a node's cores, where they are full
 
     # -- what Ray and the probes see ----------------------------------------------------------
 
-    def launch(self, unit: Unit) -> Ref:
+    def launch(self, unit: Unit, _probe: Any) -> Ref:
         here = sum(1 for r in self.units if r.unit.node == unit.node)
         cold = here >= self.workers[unit.node]
         self.workers[unit.node] += cold
@@ -325,8 +331,10 @@ class World:
     def counters(self, node: str) -> Counters:
         c, m = self.counted[node], self.machines[node]
         mem = sum(r.unit.memory for r in self.units if r.unit.node == node)
+        ends = self.heard_throttled.pop(node, {})
         return Counters(self.t, int(c["rx"]), int(c["tx"]), int(c["disk_r"]), int(c["disk_w"]),
-                        c["cpu"], 0, int(mem), int(m.memory), 0, int((c["rx"] + c["tx"]) / 1448))
+                        c["cpu"], 0, int(mem), int(m.memory), 0, int((c["rx"] + c["tx"]) / 1448),
+                        self.heard.pop(node, {}), {k: self.t - t for k, t in ends.items()})
 
     def held(self) -> float:
         return sum(r.unit.num_cpus for r in self.units)
@@ -378,13 +386,26 @@ class World:
         for r in live:
             if all(th.state == DONE for th in r.threads):
                 self._finish(r)
+            elif self.t >= r.told + REPORT:
+                self._report(r)
+
+    def _report(self, r: Running) -> None:
+        """What the unit finished since it last told its node's probe, as its worker does."""
+        heard = self.heard.setdefault(r.unit.node, {})
+        for key, st in r.new.items():
+            heard.setdefault(key, Stats()).merge(st)
+        ends = self.heard_throttled.setdefault(r.unit.node, {})
+        for key, t in r.throttled.items():
+            if t > r.told:
+                ends[key] = max(ends.get(key, t), t)
+        r.new, r.told = {}, r.told + REPORT
 
     def _finish(self, r: Running) -> None:
         end = max(th.finished for th in r.threads)
         r.result = UnitResult(
             r.unit.uid, end - r.begins, sorted(r.results, key=lambda x: x.index), r.stats,
             r.read, r.written, r.requests, {k: end - t for k, t in r.throttled.items()},
-            peak=self.peak(r.unit))
+            peak=self.peak(r.unit), fresh=r.new)
         self.units.remove(r)
 
     def cpu_of(self, req: Req) -> float:
@@ -575,8 +596,9 @@ class World:
         for one, seconds in timed:
             cpu = self.cpu_of(one)  # spent while its bytes moved: see _advance
             for size in one.parts or (one.size,):  # a group's files each timed by itself
-                r.stats.setdefault((one.ep, one.side, one.tkey), Stats()).add(
-                    size, seconds, cpu * size / one.size if one.parts else cpu)
+                for into in (r.stats, r.new):
+                    into.setdefault((one.ep, one.side, one.tkey), Stats()).add(
+                        size, seconds, cpu * size / one.size if one.parts else cpu)
             if one.side == "r":
                 r.read += one.size
             elif one.side == "w":

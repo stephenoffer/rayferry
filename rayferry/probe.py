@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import contextlib
 import glob
+import math
 import os
 import posixpath
 import resource
 import shutil
+import threading
 import time
 import uuid
 from collections.abc import Iterable, Sequence
@@ -26,7 +28,7 @@ import ray
 from rayferry import maps
 from rayferry.backends import open_backend
 from rayferry.backends.base import Backend, MiB, redact
-from rayferry.meta import FileMeta, Kind, Scope, Spec
+from rayferry.meta import FileMeta, Kind, Scope, Spec, StatKey, Stats
 from rayferry.roots import local_root, may_be_one, paths_overlap, sees, within
 from rayferry.worker import patiently
 
@@ -130,6 +132,9 @@ class Counters:
     mem_limit: int
     retrans: int
     segments: int
+    # What units here finished since the last look, and seconds since each store throttled one.
+    stats: dict[StatKey, Stats] = field(default_factory=dict)
+    throttles: dict[tuple[str, str], float] = field(default_factory=dict)
 
 
 @dataclass
@@ -235,6 +240,20 @@ def folds_case(root: str | None) -> bool:
 
 @ray.remote(num_cpus=0, max_restarts=-1, max_task_retries=-1)
 class NodeProbe:
+    def __init__(self) -> None:
+        self.lock = threading.Lock()  # two calls run at a time
+        self.stats: dict[StatKey, Stats] = {}
+        self.throttled: dict[tuple[str, str], float] = {}  # when, by this node's clock
+
+    def heard(self, stats: dict[StatKey, Stats], throttles: dict[tuple[str, str], float]) -> None:
+        """What a unit running here finished since it last said, for the next look."""
+        now = time.monotonic()
+        with self.lock:
+            for key, st in stats.items():
+                self.stats.setdefault(key, Stats()).merge(st)
+            for key, ago in throttles.items():
+                self.throttled[key] = max(self.throttled.get(key, -math.inf), now - ago)
+
     def scan(self, src: Spec, dst: Spec, work: Any, cfg: Any) -> Any:
         """The first page of the listing. This process runs already: a task waited up to 3 s
         on eight machines for one to start, and nothing could be copied until it returned."""
@@ -250,9 +269,12 @@ class NodeProbe:
         cpu, throttled = _cpu_seconds()
         mem, mem_limit = _memory()
         retrans, segments = _retransmits()
-        return Counters(time.monotonic(), rx, tx, disk.read_bytes if disk else 0,
+        with self.lock:
+            stats, self.stats, ends, self.throttled = self.stats, {}, self.throttled, {}
+        now = time.monotonic()
+        return Counters(now, rx, tx, disk.read_bytes if disk else 0,
                         disk.write_bytes if disk else 0, cpu, throttled, mem, mem_limit,
-                        retrans, segments)
+                        retrans, segments, stats, {k: now - t for k, t in ends.items()})
 
     def preflight(self, src: Spec, dst: Spec, write: bool,
                   samples: Sequence[FileMeta] = (), deletes: bool = False, gone: bool = False,

@@ -136,7 +136,7 @@ class World:
     def execute(self, ops: list[Op]) -> list[OpResult]:
         unit = Unit(0, 0, ops, 1, *self.specs, self.verify, no_clobber=False,
                     ops_rate=float("inf"), predicted=1.0, move=self.move)
-        return cast(Any, worker.run_unit)._function(unit).results
+        return cast(Any, worker.run_unit)._function(unit, None).results
 
     def send(self, pick: Pick) -> None:
         if ops := self.take(pick):

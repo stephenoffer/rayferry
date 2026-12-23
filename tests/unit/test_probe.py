@@ -13,7 +13,7 @@ from rayferry.backends import open_backend
 from rayferry.backends.fsspec_ import Fsspec
 from rayferry.backends.s3 import S3
 from rayferry.cluster import Node
-from rayferry.meta import Classified, FileMeta, Kind, Spec
+from rayferry.meta import Classified, FileMeta, Kind, Spec, Stats
 from rayferry.probe import counted, overlap, readable
 from rayferry.scan import ScanConfig
 
@@ -260,3 +260,20 @@ def test_samples_are_files_the_run_would_copy_from_all_over_the_page() -> None:
     assert _samples(src, ScanConfig("always", 0, include=("none",))) == ()
     one = cast(Any, SimpleNamespace(head=lambda rel: FileMeta(rel, 3)))
     assert [f.rel for f in _samples(one, ScanConfig("always", 0, single="only"))] == ["only"]
+
+
+def test_a_probe_hands_on_what_its_units_told_it_once() -> None:
+    """Units tell their node's probe what they finish as they go, for the dispatcher to hear
+    with the node's counters: from all of them at once, and not again at its next look."""
+    p = cast(Any, probe.NodeProbe).__ray_metadata__.modified_class()
+    key, one, two = ("s3://src", "r", "binary||"), Stats(), Stats()
+    one.add(4096, 0.03, 0.001)
+    two.add(8192, 0.05, 0.002)
+    p.heard({key: one}, {})
+    p.heard({key: two}, {("s3://src", "r"): 2.0})
+    p.heard({}, {("s3://src", "r"): 30.0})  # an earlier throttle, told later
+    c = p.counters()
+    assert (c.stats[key].n, c.stats[key].s) == (2, 12288)
+    assert 2.0 <= c.throttles[("s3://src", "r")] < 3.0  # the latest
+    again = p.counters()
+    assert again.stats == {} and again.throttles == {}

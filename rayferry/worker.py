@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol, TypeVar, cast
@@ -79,6 +79,7 @@ RETRY_WINDOW = 600.0  # no new attempt this long after an op first started
 # connection that has gone silent, not one that delivers a few bytes now and then.
 PATIENCE, CRAWL = 300.0, 10_000
 LOOK = 5.0  # seconds between looks for reads that have taken longer
+REPORT = 1.0  # seconds between what a running unit tells its node's probe
 T = TypeVar("T")
 
 
@@ -177,6 +178,8 @@ class Meter:
         self.requests: dict[tuple[str, str], int] = {}
         self.throttled: dict[tuple[str, str], float] = {}  # when, the last time
         self.read = self.written = self.transient = 0
+        self.new: dict[StatKey, Stats] = {}  # what no report has carried yet
+        self.told = -math.inf  # when it last reported
 
     def timed(self, backend: Timed, side: str, tkey: str, size: int,
               fn: Callable[..., T], *args: Any, requests: int = 1) -> T:
@@ -200,7 +203,8 @@ class Meter:
                cpu: float) -> None:
         """A timing taken outside timed(): an archive's unpacking, between its reads."""
         with self.lock:
-            self.stats.setdefault((endpoint, side, tkey), Stats()).add(size, seconds, cpu)
+            for into in (self.stats, self.new):
+                into.setdefault((endpoint, side, tkey), Stats()).add(size, seconds, cpu)
             if side == "r":
                 self.read += size
             elif side == "w":
@@ -210,9 +214,10 @@ class Meter:
         """CPU spent on what a timed request read, after it: a digest made in order. Counted
         with the request, as if spent in it, so the model learns what such reads cost."""
         with self.lock:
-            st = self.stats.setdefault((backend.endpoint, side, tkey), Stats())
-            st.c += cpu
-            st.sc += size * cpu
+            for into in (self.stats, self.new):
+                st = into.setdefault((backend.endpoint, side, tkey), Stats())
+                st.c += cpu
+                st.sc += size * cpu
 
     def failed(self, err: PhaseError) -> None:
         """A throttle is the store's answer to the whole cluster, which slows down for it. It
@@ -222,6 +227,38 @@ class Meter:
                 self.throttled[err.endpoint, err.side] = time.monotonic()
             else:
                 self.transient += 1
+
+    def news(self) -> tuple[dict[StatKey, Stats], dict[tuple[str, str], float]]:
+        """What finished since it was last asked, and how long ago each store last throttled
+        the unit, if it did since then."""
+        now = time.monotonic()
+        with self.lock:
+            new, self.new, told, self.told = self.new, {}, self.told, now
+            return new, {k: now - t for k, t in self.throttled.items() if t > told}
+
+
+@contextlib.contextmanager
+def _reporting(meter: Meter, probe: Any) -> Iterator[None]:
+    """Tell the node's probe what the unit has finished, each REPORT s while it runs, for the
+    dispatcher to hear with the node's counters, rather than all of it as the unit ends."""
+    if probe is None:
+        yield
+        return
+    done = threading.Event()
+
+    def report() -> None:
+        while not done.wait(REPORT):
+            stats, throttles = meter.news()
+            if stats or throttles:
+                probe.heard.remote(stats, throttles)
+
+    thread = threading.Thread(target=report, name="rayferry-report", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        done.set()
+        thread.join()
 
 
 class GivenUp(Exception):
@@ -1113,8 +1150,9 @@ def _peak_memory(reset: bool = False) -> int:
 
 
 @ray.remote
-def run_unit(unit: Unit) -> UnitResult:
-    """Execute a unit. Resources, placement and system retries are set by the dispatcher."""
+def run_unit(unit: Unit, probe: Any) -> UnitResult:
+    """Execute a unit. Resources, placement and system retries are set by the dispatcher.
+    probe: its node's, told as the unit goes what it has finished; None tells nothing."""
     started = time.monotonic()
     _peak_memory(reset=True)
     confirm(unit.src, unit.dst)
@@ -1128,7 +1166,8 @@ def run_unit(unit: Unit) -> UnitResult:
     ctx = Ctx(unit, src, dst, meter, pace, put=put_on_write(unit.dst),
               keep=getattr(dst, "keep_mtime", False))
 
-    results = _results(unit.ops, ctx, lambda i, op: _run_op(i, op, ctx, bucket, stop))
+    with _reporting(meter, probe):
+        results = _results(unit.ops, ctx, lambda i, op: _run_op(i, op, ctx, bucket, stop))
     paced = pace.waited / unit.threads  # on average, as they waited side by side
     paced += pace.settle()
     _settle(dst, unit.ops, results)
@@ -1142,4 +1181,5 @@ def run_unit(unit: Unit) -> UnitResult:
         bytes_read=meter.read, bytes_written=meter.written, requests=meter.requests,
         throttles={k: time.monotonic() - t for k, t in meter.throttled.items()},
         transient=meter.transient, paced=paced, peak=_peak_memory(),
+        fresh=meter.news()[0] if probe is not None else None,
     )
