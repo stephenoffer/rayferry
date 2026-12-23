@@ -236,11 +236,13 @@ def test_bash_completion_completes_commands_options_and_their_choices(
 
     assert {"copy", "compact", "convert"} <= set(complete("co"))
     assert complete("copy", "--overw") == ["--overwrite"]
-    assert complete("copy", "--overwrite", "") == ["never", "if-different", "always"]
+    assert complete("copy", "--overwrite", "") == ["never", "if-different", "if-size-differs",
+                                                    "always"]
     assert complete("sync", "--max-del") == ["--max-delete"]
     # --overwrite=<TAB>: bash splits the word at "="
-    assert complete("copy", "--overwrite", "=") == ["never", "if-different", "always"]
-    assert complete("copy", "--overwrite", "=", "if") == ["if-different"]
+    assert complete("copy", "--overwrite", "=") == ["never", "if-different",
+                                                     "if-size-differs", "always"]
+    assert complete("copy", "--overwrite", "=", "if") == ["if-different", "if-size-differs"]
     assert complete("completion", "") == ["bash", "zsh", "fish"]
 
 
@@ -250,7 +252,7 @@ def test_zsh_and_fish_completion(capfd: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["completion", "fish"]) == 0
     fish = capfd.readouterr().out
     assert ("complete -c rayferry -n '__fish_seen_subcommand_from copy' -l overwrite -xa "
-            "'never if-different always'") in fish
+            "'never if-different if-size-differs always'") in fish
     assert "complete -c rayferry -n __fish_use_subcommand -a 'scan copy move sync" in fish
     assert ("complete -c rayferry -n '__fish_seen_subcommand_from completion' -xa "
             "'bash zsh fish'") in fish
@@ -293,3 +295,17 @@ def test_only_a_configured_name_followed_by_a_path_is_a_store() -> None:
     assert config.resolve("s3://b/p", named) == ("s3://b/p", {})
     assert config.resolve("ocean:x", named) == ("ocean:x", {})
     assert config.resolve("/data/lake:x", named) == ("/data/lake:x", {})
+
+
+def test_overwrite_if_size_differs_reaches_the_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    got: dict[str, Any] = {}
+
+    def fake(src: str, dst: str, **kw: Any) -> dict[str, Any]:
+        got.update(kw)
+        return {"files": 0, "bytes": 0, "seconds": 1.0, "bytes_per_s": 0.0, "failed": 0,
+                "files_planned": 0, "bytes_planned": 0, "state_dir": "/tmp/st",
+                "status": "complete"}
+
+    monkeypatch.setattr(cli, "transfer", fake)
+    assert cli.main(["copy", "/a", "/b", "-q", "--overwrite", "if-size-differs"]) == 0
+    assert got["overwrite"] == "if-size-differs"

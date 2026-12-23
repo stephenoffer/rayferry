@@ -475,3 +475,15 @@ def test_the_map_command_and_its_summary(monkeypatch: pytest.MonkeyPatch) -> Non
     assert cli.describe(s, "map") == ("rayferry: mapped 2 files (4.0 GB read) in 3 s; see "
                                       "/st/results.parquet; 1 done already, 1 failed; "
                                       "failures.parquet says why")
+
+
+@pytest.mark.parametrize("run", [
+    lambda: rayferry.map("/a", "/b", fn="json:dumps", overwrite="if-size-differs"),
+    lambda: rayferry.convert("/a", "/b", to="parquet", overwrite="if-size-differs"),
+    lambda: rayferry.compact("/a", "/b", overwrite="if-size-differs"),
+])
+def test_outputs_are_not_compared_by_size(run: Any) -> None:
+    """An output's size says nothing of its source's: if-size-differs would have redone outputs
+    by time, as if-different does, without a word."""
+    with pytest.raises(ValueError, match="not 'if-size-differs'"):
+        run()

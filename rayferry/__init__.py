@@ -135,7 +135,8 @@ def transfer(
     seconds ago, and (with files_from) at the paths listed relative to src are copied.
     max_cpus caps the Ray CPUs held across the cluster, to leave the rest to other work, and
     max_connections the threads that copy, each with a connection to a store.
-    manifest writes every file copied to copied-*.parquet in the state directory.
+    manifest writes every file copied to copied-*.parquet in the state directory, or in a dry
+    run every file it would copy, to planned-*.parquet.
     progress is called about once a second, and once more at the end.
     The summary's status is complete, or partial if files failed or could not be copied.
     Re-running the same command resumes: the paired listing skips finished files and open
@@ -873,6 +874,9 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
            {"max_cpus": max_cpus, "max_connections": max_connections, "max_gbps": max_gbps,
             "max_delete": max_delete, "min_size": min_size, "max_size": max_size,
             "min_age": min_age, "max_age": max_age})
+    if mapping and overwrite == "if-size-differs":  # an output's size says nothing of its source
+        raise ValueError(f"{command} redoes an output by its source's time: overwrite must be "
+                         "if-different, never or always, not 'if-size-differs'")
     if move and str((dst_options or {}).get("fsync", "true")).lower() == "false":
         raise ValueError("fsync=false leaves what is written in the page cache, and this run "
                          "deletes each source once it is copied: a crash could lose both. Use "
@@ -1054,8 +1058,9 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     return summary
 
 
-MODES = {"overwrite": ("if-different", "never", "always"), "verify": ("size", "checksum"),
-         "server_side": ("auto", "never", "always"), "symlinks": ("follow", "skip")}
+MODES = {"overwrite": ("if-different", "if-size-differs", "never", "always"),
+         "verify": ("size", "checksum"), "server_side": ("auto", "never", "always"),
+         "symlinks": ("follow", "skip")}
 
 
 def _check(move: bool, mirror: bool, modes: dict[str, str],
