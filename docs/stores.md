@@ -46,6 +46,7 @@ rayferry copy /mnt/data az://container/data \
 | `fips`, `dualstack` | `true` uses those AWS endpoints |
 | `requester_pays` | `true` accepts the charges on a requester-pays bucket |
 | `storage_class`, `acl` | Set on each object written |
+| `keep_mtime` | `true` keeps each file's modification time in the object's `mtime` metadata, and gives it back on the way down ([how](#keeping-files-times)) |
 | `tags` | `true` at the source keeps object tags when files pass through the cluster, for one more request per file. Copies made inside S3 keep them anyway, except for files over 1 GiB. |
 | `sse`, `kms_key_id` | Server-side encryption, and the KMS key for it |
 | `bucket_key` | `true` uses an S3 Bucket Key, which saves KMS requests |
@@ -67,6 +68,7 @@ rayferry copy /mnt/data az://container/data \
 | `ca_bundle` | Path to a certificate bundle |
 | `checksums` | `false` sends no CRC32C with each write. With `--overwrite never`, a large file that was copied can then be reported as skipped, if Google's reply was lost. |
 | `kms_key_name`, `storage_class` | Set on each object written |
+| `keep_mtime` | `true` keeps each file's modification time in the object's `mtime` metadata, and gives it back on the way down ([how](#keeping-files-times)) |
 
 ## Azure Blob Storage
 
@@ -76,6 +78,7 @@ rayferry copy /mnt/data az://container/data \
 | `account_url` | Full address of the account, such as a private one or an emulator |
 | `ca_bundle` | Path to a certificate bundle |
 | `tier` | Access tier for each blob written: `Hot`, `Cool`, `Cold` or `Archive` |
+| `keep_mtime` | `true` keeps each file's modification time in the object's `mtime` metadata, and gives it back on the way down ([how](#keeping-files-times)) |
 | `account_key_env`, `sas_token_env`, `connection_string_env` | Variables holding a key, a SAS token or a connection string |
 
 Azure support is tested against the Azurite emulator, not yet against Azure itself.
