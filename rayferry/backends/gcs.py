@@ -69,7 +69,8 @@ def _attrs(blob: storage.Blob) -> tuple[tuple[str, str], ...]:
 
 
 OPTIONS = frozenset({
-    "anonymous", "ca_bundle", "checksums", "endpoint", "impersonate", "kms_key_name", "project",
+    "anonymous", "ca_bundle", "checksums", "endpoint", "impersonate", "keep_mtime",
+    "kms_key_name", "project",
     "storage_class", "user_project",
 })
 
@@ -77,6 +78,8 @@ OPTIONS = frozenset({
 class GCS:
     def __init__(self, spec: Spec) -> None:
         check_options(spec, OPTIONS, headers=True)
+        self.keep_mtime = flag(spec, "keep_mtime")  # files' times kept in meta:mtime
+        self.mtime_rfc3339 = True  # rclone's form for it here
         _, self.bucket_name, self.prefix = split_uri(spec.uri)
         self.spec = spec
         emulator, project = os.environ.get("STORAGE_EMULATOR_HOST"), "rayferry"

@@ -199,13 +199,14 @@ OPTIONS = frozenset({
     "acl", "addressing_style", "anonymous", "bucket_key", "bucket_owner", "ca_bundle", "checksums",
     "conditional", "dualstack", "endpoint_url", "external_id", "fips", "kms_key_id", "max_object",
     "max_pool", "profile", "read_timeout", "region", "requester_pays", "role_arn", "sse",
-    "sse_c_key_env", "storage_class", "tags",
+    "keep_mtime", "sse_c_key_env", "storage_class", "tags",
 })
 
 
 class S3:
     def __init__(self, spec: Spec) -> None:
         check_options(spec, OPTIONS, headers=True)
+        self.keep_mtime = flag(spec, "keep_mtime")  # files' times kept in meta:mtime
         _, netloc, self.prefix = split_uri(spec.uri)
         user, _, self.bucket = netloc.rpartition("@")  # s3://anonymous@bucket, as in pyarrow
         if self.bucket.startswith("arn:"):

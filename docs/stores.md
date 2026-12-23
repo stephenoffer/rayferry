@@ -46,6 +46,7 @@ rayferry copy /mnt/data az://container/data \
 | `fips`, `dualstack` | `true` uses those AWS endpoints |
 | `requester_pays` | `true` accepts the charges on a requester-pays bucket |
 | `storage_class`, `acl` | Set on each object written |
+| `keep_mtime` | `true` keeps each file's modification time in the object's `mtime` metadata, and gives it back on the way down ([how](#keeping-files-times)) |
 | `tags` | `true` at the source keeps object tags when files pass through the cluster, for one more request per file. Copies made inside S3 keep them anyway, except for files over 1 GiB. |
 | `sse`, `kms_key_id` | Server-side encryption, and the KMS key for it |
 | `bucket_key` | `true` uses an S3 Bucket Key, which saves KMS requests |
@@ -67,6 +68,7 @@ rayferry copy /mnt/data az://container/data \
 | `ca_bundle` | Path to a certificate bundle |
 | `checksums` | `false` sends no CRC32C with each write. With `--overwrite never`, a large file that was copied can then be reported as skipped, if Google's reply was lost. |
 | `kms_key_name`, `storage_class` | Set on each object written |
+| `keep_mtime` | `true` keeps each file's modification time in the object's `mtime` metadata, and gives it back on the way down ([how](#keeping-files-times)) |
 
 ## Azure Blob Storage
 
@@ -76,6 +78,7 @@ rayferry copy /mnt/data az://container/data \
 | `account_url` | Full address of the account, such as a private one or an emulator |
 | `ca_bundle` | Path to a certificate bundle |
 | `tier` | Access tier for each blob written: `Hot`, `Cool`, `Cold` or `Archive` |
+| `keep_mtime` | `true` keeps each file's modification time in the object's `mtime` metadata, and gives it back on the way down ([how](#keeping-files-times)) |
 | `account_key_env`, `sas_token_env`, `connection_string_env` | Variables holding a key, a SAS token or a connection string |
 
 Azure support is tested against the Azurite emulator, not yet against Azure itself.
@@ -131,6 +134,31 @@ options.
 
 They're set on what a run writes. A rerun with other values leaves files that are already there
 and unchanged as they are; `--overwrite always` writes them again, with the new headers.
+
+## Keeping files' times
+
+An object store keeps the time an object was written, not the time its file was last changed. So
+by default a file uploaded and downloaded again has the time of its download. With
+`--dst-opt keep_mtime=true`, as with rclone:
+
+- Uploading to S3, Google Cloud Storage or Azure, each object keeps its file's modification time in
+  the user metadata `mtime`, in the form rclone writes there: Unix seconds with nanoseconds on S3
+  (`1600000000.123456789`), RFC 3339 with nanoseconds in UTC on Google Cloud Storage and Azure
+  (`2020-09-13T12:26:40.123456789Z`). A copy between object stores keeps the time the source kept, in the destination's form. With the
+  option, Rayferry owns the `mtime` key: a value there that isn't a time is replaced.
+- Downloading to a disk, each file gets the time its object keeps, where it keeps one. Either form
+  is read, and so is Google Cloud Storage's `goog-reserved-file-mtime`, so objects rclone wrote keep
+  their times too. On S3, a time before 1970 isn't kept.
+
+```bash
+rayferry sync /data s3://backup/data --dst-opt keep_mtime=true
+rayferry sync s3://backup/data /restore --dst-opt keep_mtime=true
+```
+
+The cost is on later syncs down to the disk. A listing gives an object's write time, which is newer
+than the time its file was given, so for each file of the same size whose object looks newer,
+Rayferry asks the object for the time it keeps: one request each, and then the file counts as the
+same.
 
 ## Deleting
 

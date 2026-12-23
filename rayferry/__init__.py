@@ -978,6 +978,7 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
             keep_class=(dst_options or {}).get("storage_class", "").lower() if (
                 command == "rewrite" and set(dst_options or {}) == {"storage_class"}) else "",
             dst_dirs=target.caps.dirs, max_key=target.caps.key_limit,
+            kept_times=target.caps.dirs and bool(getattr(target, "keep_mtime", False)),
             dst_prefix_bytes=len(key_prefix.encode("utf-8", "surrogateescape")) + 1,
             max_object=target.caps.max_object,
             **filters)

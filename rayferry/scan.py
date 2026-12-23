@@ -22,7 +22,7 @@ import pyarrow as pa
 import ray
 
 from rayferry.backends import open_backend
-from rayferry.backends.base import Backend, ours, shown, unsafe
+from rayferry.backends.base import Backend, kept_ns, ours, shown, unsafe
 from rayferry.maps import kind_of, outputs
 from rayferry.meta import FileMeta, Spec, past
 from rayferry.packer import LIMITS, queue_of
@@ -79,6 +79,7 @@ class ScanConfig:
     alone: bool = False  # rayferry pack, compact and unpack: what dst has has no bearing
     case_insensitive: bool = False
     dst_dirs: bool = False  # the destination's names are paths through directories
+    kept_times: bool = False  # keep_mtime on a disk: its files have the times objects keep
     max_key: int = 1024
     dst_prefix_bytes: int = 0
     max_object: int = 1 << 62
@@ -655,6 +656,26 @@ def _look(dst: Backend, rels: list[str]) -> list[FileMeta]:
     return out
 
 
+def _kept_times(src: Backend, files: list[FileMeta], there: list[FileMeta]) -> list[FileMeta]:
+    """keep_mtime: a file on the disk has the time its object kept, older than the object's own,
+    so the object looks newer. Those that look newer at the same size are asked for the time they
+    keep, one request each, and compared by it."""
+    at = {f.rel: f for f in there}
+    ask = [f for f in files if (d := at.get(f.rel)) is not None and d.size == f.size
+           and f.mtime > d.mtime + 1.0]
+    if not ask:
+        return files
+    with ThreadPoolExecutor(16) as pool:
+        heads = dict(zip((f.rel for f in ask), pool.map(
+            lambda f: patiently(src, src.head, f.rel), ask), strict=True))
+    out = []
+    for f in files:
+        head = heads.get(f.rel)
+        ns = kept_ns(head.attrs) if head is not None else None
+        out.append(f if ns is None else replace(f, mtime=ns / 1e9, mtime_ns=ns))
+    return out
+
+
 def scan(src: Spec, dst: Spec, work: Work, cfg: ScanConfig) -> tuple[pa.Table, ScanInfo]:
     """List a piece of work and decide what to do with each file: what scan_task runs on a
     node, and a node's probe for the first page."""
@@ -670,7 +691,10 @@ def scan(src: Spec, dst: Spec, work: Work, cfg: ScanConfig) -> tuple[pa.Table, S
         if cfg.move and root is not None:  # moving its target away would break the link
             files = [replace(f, special="link-into-source") if (
                 f.link and leads_inside(root, f.rel)) else f for f in files]
-        out.decide(files, _beside(d, page, work, cfg), cfg, tuple(page.dirs))
+        there = _beside(d, page, work, cfg)
+        if cfg.kept_times:
+            files = _kept_times(s, files, there)
+        out.decide(files, there, cfg, tuple(page.dirs))
     confirm(src, dst)
     return out.result(d, cfg)
 

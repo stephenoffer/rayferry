@@ -27,6 +27,8 @@ from rayferry.backends.base import (
     Backend,
     Pipes,
     SourceChanged,
+    kept_ns,
+    mtime_text,
     named_type,
     put_on_write,
     typed,
@@ -235,6 +237,7 @@ class Ctx:
     pace: Pace
     due: dict[int, Watch] = field(default_factory=dict)  # by op thread, its read under way
     put: dict[str, str] = field(default_factory=dict)  # set on every write: put_on_write
+    keep: bool = False  # keep_mtime at the destination
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -719,13 +722,26 @@ def _pipes(op: Op, size: int, x: Ctx) -> bool:
     return size >= PIPED_FROM and pipes(op, size, x.src.caps.pipe_from and x.dst.caps.pipe_to)
 
 
+def _with_time(f: FileMeta, attrs: dict[str, str], x: Ctx) -> tuple[dict[str, str], FileMeta]:
+    """keep_mtime: an object keeps its file's time in meta:mtime, or the time its source kept,
+    in the form rclone writes on that store; and a disk gives a file the time its object kept."""
+    if not x.keep:
+        return attrs, f
+    if x.dst.caps.dirs:
+        ns = kept_ns(attrs)
+        return attrs, f if ns is None else replace(f, mtime=ns / 1e9, mtime_ns=ns)
+    ns = kept_ns(attrs)  # a time the source kept, in whatever form, goes in this store's form
+    kept = f if ns is None else replace(f, mtime=ns / 1e9, mtime_ns=ns)
+    return {**attrs, "meta:mtime": mtime_text(kept, getattr(x.dst, "mtime_rfc3339", False))}, f
+
+
 def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     tkey = f.type_key
     if _pipes(op, f.size, x):
         known = f.crc32c if x.unit.verify and f.version else None  # for the store to check
         _, crc = _piped(x, f, 0, None, lambda body, attrs: x.meter.timed(
             x.dst, "w", tkey, f.size, cast(Pipes, x.dst).write_from, f.rel, body,
-            typed(f.rel, f.attrs, attrs, x.put, named=x.src.caps.dirs), f,
+            *_with_time(f, typed(f.rel, f.attrs, attrs, x.put, named=x.src.caps.dirs), x),
             x.unit.no_clobber, known))
         return OpResult(i, Outcome.DONE, crc32c=crc)
     # Nothing to read in an empty file, unless its attributes are still to come, as from S3.
@@ -735,7 +751,7 @@ def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     _compare(f, crc, x)
     _unchanged(f, x)
     x.meter.timed(x.dst, "w", tkey, len(data), x.dst.write, f.rel, data,
-                  typed(f.rel, f.attrs, attrs, x.put, named=x.src.caps.dirs), f,
+                  *_with_time(f, typed(f.rel, f.attrs, attrs, x.put, named=x.src.caps.dirs), x),
                   x.unit.no_clobber, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc)
 
@@ -792,8 +808,8 @@ def _start(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     if fresh.size < LIMITS[-1]:  # it shrank, and is copied whole
         return OpResult(i, Outcome.DONE, meta=fresh)
     # Kept for the end too: Azure sets them as it commits the blocks.
-    attrs = tuple(sorted(typed(f.rel, fresh.attrs or f.attrs, x.put,
-                               named=x.src.caps.dirs).items()))
+    attrs = tuple(sorted(_with_time(fresh, typed(f.rel, fresh.attrs or f.attrs, x.put,
+                                                 named=x.src.caps.dirs), x)[0].items()))
     upload = x.meter.timed(x.dst, "u", "start", 0, x.dst.mpu_start, f.rel, dict(attrs), fresh,
                            x.unit.verify)
     return OpResult(i, Outcome.DONE, etag=upload, meta=fresh, attrs=attrs)
@@ -803,7 +819,7 @@ def _finalize(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     _unchanged(f, x)
     x.meter.timed(x.dst, "u", "finalize", len(op.parts), x.dst.mpu_complete, f.rel, op.upload_id,
                   op.parts,
-                  dict(op.attrs), f, op.crc32c, x.unit.no_clobber)
+                  *_with_time(f, dict(op.attrs), x), op.crc32c, x.unit.no_clobber)
     return OpResult(i, Outcome.DONE)
 
 
@@ -891,7 +907,7 @@ def _stream(f: FileMeta, x: Ctx) -> int | None:
     """Sequential ranges into a destination that has no multipart upload."""
     dst, meter = x.dst, x.meter
     writer = meter.timed(dst, "u", "open", 0, dst.open_write, f.rel,
-                         typed(f.rel, f.attrs, x.put, named=x.src.caps.dirs), f)
+                         *_with_time(f, typed(f.rel, f.attrs, x.put, named=x.src.caps.dirs), x))
     crc: int | None = 0 if x.unit.verify else None
     try:
         for off in range(0, f.size, STREAM_CHUNK):
@@ -1031,7 +1047,8 @@ def run_unit(unit: Unit) -> UnitResult:
         still_there(src, dst)
     meter, bucket, stop = Meter(), TokenBucket(unit.ops_rate, unit.threads), threading.Event()
     pace = Pace(unit.bytes_rate)
-    ctx = Ctx(unit, src, dst, meter, pace, put=put_on_write(unit.dst))
+    ctx = Ctx(unit, src, dst, meter, pace, put=put_on_write(unit.dst),
+              keep=getattr(dst, "keep_mtime", False))
 
     results = _results(unit.ops, ctx, lambda i, op: _run_op(i, op, ctx, bucket, stop))
     paced = pace.waited / unit.threads  # on average, as they waited side by side

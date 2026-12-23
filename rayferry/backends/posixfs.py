@@ -219,13 +219,15 @@ def _ranges(names: list[str], limit: int) -> list[tuple[str, ...]]:
 
 class Posix:
     def __init__(self, spec: Spec) -> None:
-        check_options(spec, frozenset({"fsync"}))
+        check_options(spec, frozenset({"fsync", "keep_mtime"}))
         scheme, netloc, path = split_uri(spec.uri)
         self.spec = spec
         # fsync=false: no waiting for the disk, as JuiceFS and the page cache do. A power loss or
         # a kernel crash can then leave a file of the right size without its bytes, which a
         # rerun takes for done: after one, run again with --overwrite always.
         self.durable = flag(spec, "fsync", default=True)
+        # keep_mtime: a file from an object store gets the time the object keeps in meta:mtime
+        self.keep_mtime = flag(spec, "keep_mtime")
         self.root = os.path.abspath(path if scheme == "" else "/" + join(netloc, path))
         self.endpoint, self.prefix = f"file://{self.root}", self.root
         self.symlinks = option(spec, "symlinks", "follow")

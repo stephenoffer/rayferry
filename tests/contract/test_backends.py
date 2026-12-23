@@ -280,6 +280,30 @@ def test_headers_set_with_dst_opt_are_on_every_object(store: Backend, tmp_path: 
                  dst_options=there, server_side="always", state_dir=str(tmp_path / "s3"))
 
 
+@every("multipart")  # a copy's preflight tries a multipart upload
+def test_keep_mtime_carries_a_files_time_through_a_store(store: Backend, tmp_path: Path) -> None:
+    """Uploaded, a file's time was the upload's; downloaded, the object's. rclone keeps it in the
+    object's mtime metadata and gives it back on the way down, and so does keep_mtime: a sync
+    back down then compares by the kept time and copies nothing."""
+    src, down = tmp_path / "src", tmp_path / "down"
+    src.mkdir()
+    (src / "a.txt").write_text("hello")
+    ns = 1_600_000_000_123_456_789
+    os.utime(src / "a.txt", ns=(ns, ns))
+    plain = dict(store.spec.options)
+    transfer(str(src), store.spec.uri, dst_options={**plain, "keep_mtime": "true"},
+             state_dir=str(tmp_path / "s1"))
+    if not store.caps.dirs:  # a filesystem keeps the time as it is
+        got = store.read("a.txt", 0, None, None)[1]
+        assert got.get("meta:mtime") == ("2020-09-13T12:26:40.123456789Z" if getattr(
+            store, "mtime_rfc3339", False) else "1600000000.123456789")  # each as rclone does
+    for attempt in ("s2", "s3"):
+        s = transfer(store.spec.uri, str(down), src_options=plain,
+                     dst_options={"keep_mtime": "true"}, state_dir=str(tmp_path / attempt))
+        assert os.stat(down / "a.txt").st_mtime_ns == ns
+        assert (s["files"], s["same"]) == ((1, 0) if attempt == "s2" else (0, 1))
+
+
 @every()
 def test_empty_file(store: Backend) -> None:
     meta = put(store, "empty", b"")
