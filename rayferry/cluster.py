@@ -7,6 +7,7 @@ import logging
 import os
 import uuid
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -81,6 +82,14 @@ def _ready() -> None:
 
 def warm(node_id: str) -> None:
     _ready.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False)).remote()
+
+
+def stop(probes: Iterable[Any]) -> None:
+    """End probes a run started, as it ends with an error. Ray ends an actor once nothing refers
+    to it, but the error's traceback refers to these, and a notebook keeps the last one."""
+    for probe in probes:
+        with contextlib.suppress(Exception):  # not in place of the error the run ends with
+            ray.kill(probe)
 
 
 def checked(info: NodeInfo, probe: Any, ref: Any) -> Preflight | None:

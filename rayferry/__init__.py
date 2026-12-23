@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import IO, Any
 
 __version__ = "0.1.0"
 __all__ = ["TransferError", "TryAgain", "check", "compact", "convert", "delete", "hashes", "map",
@@ -914,33 +914,35 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
             (source, src_opts), (target, dst_opts))]
         mode = cluster.connect()
     started = _start_probes(only)
-    for node_id in started[0]:  # a worker process each, for the node's first unit
-        cluster.warm(node_id)
-    if mapping and callable(map_job.fn):  # once, for every unit to fetch
-        import ray
-
-        map_job = replace(map_job, fn=ray.put(map_job.fn), run=os.urandom(8).hex())
-    elif mapping:
-        map_job = replace(map_job, run=os.urandom(8).hex())
-    given = dst_opts  # what shapes an upload: a region found here does not, so none is redone
-    src_opts, dst_opts = (found.result() for found in told)
-    src_spec, dst_spec = Spec(roots.src, src_opts), Spec(roots.dst, dst_opts)
-    source, target = open_backend(src_spec), open_backend(dst_spec)
-    where = Spec(_normalize(state_dir) if state_dir else default_dir(src_spec, dst_spec) + (
-        "-check" if check else ""))
-    own = {"state directory": open_backend(where)}
-    if profile:
-        own["profile"] = open_backend(Spec(_normalize(profile)))
-    skip, reserved = _overlaps(source, target, own, mirror, itself=command == "rewrite")
-    if dry_run and (move or mirror) and may_be_one(source, target):
-        log.warning("source and destination may be one bucket under two names. A real run checks "
-                    "that first, but a dry run writes nothing, so it cannot")
-    if not (dry_run or reads):
-        target.mkdir("")
-    held, markers = None if dry_run else hold(where), cluster.Markers(
-        write=not (dry_run or reads))
+    held: IO[str] | None = None
+    markers: cluster.Markers | None = None
     leaving: SystemExit | None = None
     try:
+        for node_id in started[0]:  # a worker process each, for the node's first unit
+            cluster.warm(node_id)
+        if mapping and callable(map_job.fn):  # once, for every unit to fetch
+            import ray
+
+            map_job = replace(map_job, fn=ray.put(map_job.fn), run=os.urandom(8).hex())
+        elif mapping:
+            map_job = replace(map_job, run=os.urandom(8).hex())
+        given = dst_opts  # what shapes an upload: a region found here does not, so none is redone
+        src_opts, dst_opts = (found.result() for found in told)
+        src_spec, dst_spec = Spec(roots.src, src_opts), Spec(roots.dst, dst_opts)
+        source, target = open_backend(src_spec), open_backend(dst_spec)
+        where = Spec(_normalize(state_dir) if state_dir else default_dir(src_spec, dst_spec) + (
+            "-check" if check else ""))
+        own = {"state directory": open_backend(where)}
+        if profile:
+            own["profile"] = open_backend(Spec(_normalize(profile)))
+        skip, reserved = _overlaps(source, target, own, mirror, itself=command == "rewrite")
+        if dry_run and (move or mirror) and may_be_one(source, target):
+            log.warning("source and destination may be one bucket under two names. A real run "
+                        "checks that first, but a dry run writes nothing, so it cannot")
+        if not (dry_run or reads):
+            target.mkdir("")
+        held, markers = None if dry_run else hold(where), cluster.Markers(
+            write=not (dry_run or reads))
         # A map's run is resumed only by the same job: another would take what it did for done.
         job = {"job": repr((command, map_job.fn if isinstance(map_job.fn, str) else (
             map_job.endpoint), map_job.args, map_job.suffix, map_job.swap, map_job.split,
@@ -1044,8 +1046,12 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
                       FileMeta("index.parquet", len(index)), False, None)
         summary = _finish(disp, state, model, target, profile, abort_incomplete, dry_run,
                           ray=mode, route=route.name if command == "copy" else command)
+    except BaseException:  # before a dispatcher had them, nothing else stops the probes
+        cluster.stop(started[1].values())
+        raise
     finally:
-        markers.close()
+        if markers is not None:
+            markers.close()
         if held is not None:
             held.close()
     if disp.stopping:

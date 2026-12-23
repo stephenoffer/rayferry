@@ -11,7 +11,7 @@ from typing import Any, cast
 import pytest
 from ray.exceptions import NodeDiedError, RayTaskError, TaskCancelledError, WorkerCrashedError
 
-from rayferry import _list_first, _preflight, _start_probes, cluster, dispatch, scan
+from rayferry import _list_first, _preflight, _start_probes, cluster, dispatch, scan, transfer
 from rayferry.cluster import Node
 from rayferry.control import Resource, Signal
 from rayferry.dispatch import Dispatcher, Flight
@@ -538,6 +538,20 @@ def test_preflight_asks_the_probes_started_before_it(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(cluster, "start_probe", lambda node: pytest.fail("a second probe"))
     assert list(_preflight(None, None, True, started=started)) == ["a", "b"]
     assert len(nodes.asked) == 2
+
+
+def test_a_run_refused_after_its_probes_started_stops_them(monkeypatch: pytest.MonkeyPatch,
+                                                          tmp_path: Path) -> None:
+    """They start as Ray connects, before the roots are checked. Refused then, a run left a
+    probe on every node for as long as its error's traceback was kept."""
+    nodes = Nodes(monkeypatch, {"a": OK, "b": OK})
+    monkeypatch.setattr(cluster, "connect", lambda: "local")
+    monkeypatch.setattr(cluster, "warm", lambda node: None)
+    (tmp_path / "r" / "child").mkdir(parents=True)
+    with pytest.raises(ValueError, match="inside"):
+        transfer(str(tmp_path / "r" / "child"), str(tmp_path / "r"), mirror=True,
+                 state_dir=str(tmp_path / "state"))
+    assert sorted(nodes.killed) == ["a", "b"]
 
 
 def test_the_first_page_is_listed_by_a_probe(monkeypatch: pytest.MonkeyPatch) -> None:
