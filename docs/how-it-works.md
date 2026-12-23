@@ -137,7 +137,7 @@ goes up while requests keep their speed, and a store's only while it finishes ab
 as it is sent. It comes down when requests slow, when a store throttles, or when the network starts
 resending packets. TCP finds the speed of a link in much the same way.
 
-What was learned is saved, so the next run between the same two places starts from it. `--profile`
+What was learned is saved, so the next run between the same two places starts from it. `--perf-profile`
 carries it to other places too.
 
 ## Finish cleanly

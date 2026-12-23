@@ -309,3 +309,30 @@ def test_overwrite_if_size_differs_reaches_the_run(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(cli, "transfer", fake)
     assert cli.main(["copy", "/a", "/b", "-q", "--overwrite", "if-size-differs"]) == 0
     assert got["overwrite"] == "if-size-differs"
+
+
+@pytest.mark.parametrize(("flags", "warned"), [(["--perf-profile", "learned.json"], False),
+                                               (["--profile", "learned.json"], True)])
+def test_perf_profile_and_the_old_profile_flag(flags: list[str], warned: bool,
+                                               monkeypatch: pytest.MonkeyPatch,
+                                               capfd: pytest.CaptureFixture[str]) -> None:
+    """aws and s5cmd read --profile as credentials: `--profile prod` loaded a speed profile from
+    a file named prod, with the default credentials. --perf-profile is that now; --profile still
+    is, and says what it will become."""
+    got: dict[str, Any] = {}
+
+    def fake(src: str, dst: str, **kw: Any) -> dict[str, Any]:
+        got.update(kw)
+        return {"files": 0, "bytes": 0, "seconds": 1.0, "bytes_per_s": 0.0, "failed": 0,
+                "files_planned": 0, "bytes_planned": 0, "state_dir": "/tmp/st",
+                "status": "complete"}
+
+    monkeypatch.setattr(cli, "transfer", fake)
+    assert cli.main(["copy", "/a", "/b", "-q", *flags]) == 0
+    assert got["profile"] == "learned.json"
+    assert ("AWS credentials profile in a later release" in capfd.readouterr().err) == warned
+
+
+def test_perf_profile_and_profile_together_are_refused(capfd: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["copy", "/a", "/b", "--perf-profile", "a", "--profile", "b"]) == 2
+    assert "--perf-profile alone" in capfd.readouterr().err

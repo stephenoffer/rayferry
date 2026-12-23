@@ -90,7 +90,12 @@ def _parser() -> argparse.ArgumentParser:
                        "is faster), always, or never (default: %(default)s)")
         c.add_argument("--max-gbps", type=float, help="cap on total bandwidth, Gbit/s")
         c.add_argument("--state-dir", help="where run state goes (a path or URI)")
-        c.add_argument("--profile", help="learned performance profile to load and save")
+        c.add_argument("--perf-profile", metavar="FILE",
+                       help="load what an earlier run learned about speeds from FILE, and save "
+                       "the update there")
+        c.add_argument("--profile", metavar="FILE",
+                       help="the same as --perf-profile for now; a later release makes it choose "
+                       "the AWS credentials profile, as aws and s5cmd do")
         c.add_argument("--dry-run", action="store_true", help="scan and report, copy nothing")
         c.add_argument("--abort-incomplete", action="store_true",
                        help="abort open multipart uploads if the run stops early")
@@ -329,6 +334,13 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
         logging.getLogger().addHandler(to_file)
     if args.verbose > 1:
         os.environ[WORKER_LOGS] = "1"
+    if getattr(args, "profile", None):  # aws and s5cmd take --profile for credentials
+        if args.perf_profile:
+            print("rayferry: give --perf-profile alone, not --profile with it", file=sys.stderr)
+            return 2
+        print("rayferry: --profile will choose the AWS credentials profile in a later release. "
+              "For a speed profile use --perf-profile FILE, and for credentials --src-opt or "
+              "--dst-opt profile=NAME", file=sys.stderr)
     try:  # NAME:PATH, a store named in the config file: before any option is read
         named = config.stores()
     except ValueError as exc:
@@ -429,7 +441,7 @@ def _main(argv: list[str] | None, out: IO[str]) -> int:
                 args.src, args.dst, move=args.command == "move", overwrite=args.overwrite,
                 verify=args.verify, server_side=args.server_side, max_gbps=args.max_gbps,
                 dst_options=dict(args.dst_opt), state_dir=args.state_dir,
-                profile=args.profile, dry_run=args.dry_run,
+                profile=args.perf_profile or args.profile, dry_run=args.dry_run,
                 abort_incomplete=args.abort_incomplete, max_cpus=args.max_cpus,
                 max_connections=args.max_connections, manifest=args.manifest,
                 mirror=args.command == "sync", max_delete=getattr(args, "max_delete", None),
