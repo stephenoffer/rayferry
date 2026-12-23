@@ -1,18 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="-4 0 804 178" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial,sans-serif" role="img">
-<title>When every byte passes through the machines, JuiceFS is faster</title>
+<title>When every byte passes through the machines, Rayferry and JuiceFS tie</title>
 <defs>
 <pattern id="partFF6F33" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="3" height="6" fill="#FF6F33"/></pattern>
 <pattern id="part6B7482" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="3" height="6" fill="#6B7482"/></pattern>
 </defs>
-<text x="0" y="22" font-size="19" font-weight="600" fill="#F2F4F7">When every byte passes through the machines, JuiceFS is faster</text>
+<text x="0" y="22" font-size="19" font-weight="600" fill="#F2F4F7">When every byte passes through the machines, Rayferry and JuiceFS tie</text>
 <text x="0" y="46" font-size="14" fill="#9AA3B2">1.1 TB, 11,651 Parquet files, on eight machines. Shorter is better.</text>
-<text x="316" y="87" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="400">JuiceFS 1.4.2 sync</text>
-<text x="316" y="104" font-size="12" text-anchor="end" fill="#9AA3B2">cluster mode, 256 threads a machine</text>
-<path fill="#6B7482" d="M330 81h364.8a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-364.8z"/>
-<text x="706.8" y="95" font-size="14" fill="#F2F4F7" font-weight="400">109 s</text>
-<text x="316" y="133" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="600">Rayferry, told to stream</text>
-<text x="316" y="150" font-size="12" text-anchor="end" fill="#9AA3B2">every byte through the machines</text>
-<path fill="#FF6F33" d="M330 127h402.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-402.0z"/>
-<text x="744.0" y="141" font-size="14" fill="#F2F4F7" font-weight="600">120 s</text>
+<text x="316" y="87" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="600">Rayferry, told to stream</text>
+<text x="316" y="104" font-size="12" text-anchor="end" fill="#9AA3B2">every byte through the machines</text>
+<path fill="#FF6F33" d="M330 81h402.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-402.0z"/>
+<text x="744.0" y="95" font-size="14" fill="#F2F4F7" font-weight="600">102 s</text>
+<text x="316" y="133" font-size="14" text-anchor="end" fill="#F2F4F7" font-weight="400">JuiceFS 1.4.2 sync</text>
+<text x="316" y="150" font-size="12" text-anchor="end" fill="#9AA3B2">cluster mode, 256 threads a machine</text>
+<path fill="#6B7482" d="M330 127h402.0a4.0 4.0 0 0 1 4.0 4.0v10.0a4.0 4.0 0 0 1 -4.0 4.0h-402.0z"/>
+<text x="744.0" y="141" font-size="14" fill="#F2F4F7" font-weight="400">102 s</text>
 <path stroke="#3A414D" d="M329.5 74V170"/>
 </svg>
