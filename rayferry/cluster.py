@@ -153,6 +153,7 @@ class Node:
     res: dict[str, Resource]
     limit: float  # num_cpus rayferry may hold here; shrinks if others use the node
     threads: int = MANY  # most that a unit may have here
+    cores: float = 0.0  # CPUs its counter can show: its container's, if fewer; 0, cpu
     sig: Signal = field(default_factory=Signal)
     breaker: Breaker = field(default_factory=Breaker)
     held: float = 0.0
@@ -212,10 +213,14 @@ class Node:
         """The estimates that hold the work back when every unit slot is taken, one a CPU: a
         unit may be sized for a share of each, and from one below the hardware it is too
         small to fill it, with no slot for another. Eight units of 8 CPUs filled a node at 80%
-        of an estimate a quarter of its card's speed, and it never grew."""
+        of an estimate a quarter of its card's speed, and it never grew. And the CPU estimate
+        when its CPUs are all held, by units that each asked for their share of it: eight
+        units of tiny files held all 8 CPUs of a node and used 6.8, and with no unit turned
+        away the estimate stayed put for 12 s."""
+        cpus = {"cpu"} if self.held >= self.limit - 1e-9 else set()
         if self.running < self.slots():
-            return set()
-        return {d for d in dims if self.res[d].cap / self.shares() < self.res["proc"].cap}
+            return cpus
+        return cpus | {d for d in dims if self.res[d].cap / self.shares() < self.res["proc"].cap}
 
     def absorb(self, c: Counters) -> None:
         """Turn the probe's cumulative counters into per-second rates."""
@@ -282,4 +287,4 @@ def new_node(info: NodeInfo, probe: Any, pf: Preflight) -> Node:
     # Containers can allow few threads in all. Half are for Ray, which has dozens a worker.
     threads = min(pf.threads / 2 / max(info.cpu, 1), pf.files - 100)
     return Node(info.id, info.cpu, info.memory, probe, res, limit=info.cpu,
-                threads=max(1, int(threads)))
+                threads=max(1, int(threads)), cores=cpu)
