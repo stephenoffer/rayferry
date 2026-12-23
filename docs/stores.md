@@ -144,7 +144,7 @@ by default a file uploaded and downloaded again has the time of its download. Wi
 - Uploading to S3, Google Cloud Storage or Azure, each object keeps its file's modification time in
   the user metadata `mtime`, in the form rclone writes there: Unix seconds with nanoseconds on S3
   (`1600000000.123456789`), RFC 3339 with nanoseconds in UTC on Google Cloud Storage and Azure
-  (`2020-09-13T12:26:40.123456789Z`). A copy between object stores keeps the source's `mtime`.
+  (`2020-09-13T12:26:40.123456789Z`). A copy between object stores keeps the time the source kept, in the destination's form.
 - Downloading to a disk, each file gets the time its object keeps, where it keeps one. Either form
   is read, and so is Google Cloud Storage's `goog-reserved-file-mtime`, so objects rclone wrote keep
   their times too. On S3, a time before 1970 isn't kept.

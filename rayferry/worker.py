@@ -723,14 +723,16 @@ def _pipes(op: Op, size: int, x: Ctx) -> bool:
 
 
 def _with_time(f: FileMeta, attrs: dict[str, str], x: Ctx) -> tuple[dict[str, str], FileMeta]:
-    """keep_mtime: an object keeps its file's time in meta:mtime, unless its source kept one
-    already, and a disk gives a file the time its object kept."""
+    """keep_mtime: an object keeps its file's time in meta:mtime, or the time its source kept,
+    in the form rclone writes on that store; and a disk gives a file the time its object kept."""
     if not x.keep:
         return attrs, f
     if x.dst.caps.dirs:
         ns = kept_ns(attrs)
         return attrs, f if ns is None else replace(f, mtime=ns / 1e9, mtime_ns=ns)
-    return {"meta:mtime": mtime_text(f, getattr(x.dst, "mtime_rfc3339", False)), **attrs}, f
+    ns = kept_ns(attrs)  # a time the source kept, in whatever form, goes in this store's form
+    kept = f if ns is None else replace(f, mtime=ns / 1e9, mtime_ns=ns)
+    return {**attrs, "meta:mtime": mtime_text(kept, getattr(x.dst, "mtime_rfc3339", False))}, f
 
 
 def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
