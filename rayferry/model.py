@@ -174,6 +174,15 @@ class Model:
             self._cache[key] = _shrink(self.stats.get(key), parent, self.n0, prior)
         return self._cache[key]
 
+    def byte_time(self, endpoint: str, side: str, tkey: str) -> float:
+        """Seconds a byte takes, to size parts moved through a node by: the slope, but no less
+        than half of what a byte took on the mean. Parts grew from 30 to 40 MiB as fewer ran at
+        once, all about as slow: their slope, just above none, sized a part of a 2.4 GB file at
+        the most there is, 512 MiB, which one connection on a card shared with 400 others
+        carried in 37 s, the end of a copy that had taken 28 s until then."""
+        beta, st = self.params(endpoint, side, tkey).beta, self.stats.get((endpoint, side, tkey))
+        return max(beta, 0.5 * st.t / st.s) if st is not None and st.s > 0 else beta
+
     def predict(self, endpoint: str, side: str, tkey: str, size: float) -> tuple[float, float]:
         p = self.params(endpoint, side, tkey)
         return p.time(size), p.cpu(size)

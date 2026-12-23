@@ -621,11 +621,10 @@ def range_candidate(queues: Queues, kind: OpKind, route: Route, model: Model, ta
     if large is None:
         return None
     tkey = large.meta.type_key
-    if kind is OpKind.COPY_PART:
+    if kind is OpKind.COPY_PART:  # the store's own copies: no card shared with other units
         beta = model.params(route.dst_ep, "c", tkey).beta
     else:
-        beta = model.params(route.src_ep, "r", tkey).beta + model.params(
-            route.dst_ep, "w", tkey).beta
+        beta = model.byte_time(route.src_ep, "r", tkey) + model.byte_time(route.dst_ep, "w", tkey)
     size = int(min(max(target / max(beta * model.unit_scale(RANGE), 1e-12), MIN_PART), MAX_PART))
     size = large.next_size(size, route.caps)
     one = op_cost(Op(kind, large.meta, 0, size), route, model)

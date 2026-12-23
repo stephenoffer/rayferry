@@ -60,6 +60,21 @@ def test_a_slope_swayed_by_the_load_keeps_the_prior_slope() -> None:
     assert p.time(32 * 2**20) == pytest.approx(0.65, rel=0.05)  # what they took, on the mean
 
 
+def test_parts_are_sized_by_no_less_than_half_the_mean_time_a_byte() -> None:
+    """Parts grew from 24 to 40 MiB as fewer ran at once, all about as slow: their slope was
+    just above none, and the next part was the largest there is, 512 MiB."""
+    m = Model(n0=1.0)
+    st = Stats()
+    for i in range(100):
+        size = (24 + 16 * i / 100) * 2**20
+        st.add(size, 0.65 + 0.001 * i / 100, 0.001)
+    m.update({KEY: st}, 0.0)
+    assert m.params(*KEY).beta < 0.1 * 0.65 / (32 * 2**20)  # the fit
+    assert m.byte_time(*KEY) == pytest.approx(0.5 * 0.65 / (32 * 2**20), rel=0.05)
+    m.update({KEY: fitted(0.02, 50e6, range(0, 200_000_000, 1_000_000))}, 1e6)  # much later
+    assert m.byte_time(*KEY) == pytest.approx(m.params(*KEY).beta)  # a true slope stands
+
+
 def test_old_data_fades_with_time() -> None:
     """The model is the last half minute or so: how an endpoint behaves under today's load,
     however many or few ops that took."""

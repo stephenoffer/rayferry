@@ -6,7 +6,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from rayferry.backends.base import Caps, GiB, MiB, TiB
-from rayferry.meta import FileMeta, Op, OpKind
+from rayferry.meta import FileMeta, Op, OpKind, Stats
 from rayferry.model import Model
 from rayferry.packer import (
     LADDER,
@@ -30,6 +30,7 @@ from rayferry.packer import (
     num_cpus,
     op_cost,
     queue_of,
+    range_candidate,
     short_of,
     take_files,
     take_meta,
@@ -147,6 +148,31 @@ def test_copies_inside_a_store_run_whole_waves_on_many_threads() -> None:
     cand = files_candidate(queues, 3, route, Model(), 5.0, 1 << 30, 5e8)
     assert cand.threads == 128
     assert cand.n % 128 == 0
+
+
+@pytest.mark.parametrize("kind", [OpKind.PART, OpKind.COPY_PART])
+def test_a_part_through_a_node_is_sized_by_half_the_mean_time_a_byte_at_least(
+        kind: OpKind) -> None:
+    """Parts of 2.4 GB files grew from 24 to 40 MiB as fewer ran at once, all about as slow:
+    the slope of their time on size was just above none, and the next part was the largest
+    there is, 512 MiB, which one connection on a shared card carried in 37 s. A store's own
+    copies share no card, and are sized by the slope."""
+    copy = kind is OpKind.COPY_PART
+    route = Route("s3://a", "s3://b", True, True, copy, False, False, S3)
+    model = Model(n0=1.0)
+    for ep, side in (("s3://a", "r"), ("s3://b", "w"), ("s3://b", "c")):
+        st = Stats()
+        for i in range(100):
+            st.add((24 + 16 * i / 100) * MiB, 0.65 + 0.001 * i / 100, 0.001)
+        model.update({(ep, side, "binary||"): st}, 0.0)
+    queues = Queues()
+    queues.open["big"] = Large(FileMeta("big", 2_400_000_000), upload_id="u")
+    queues.reheap("big")
+    cand = range_candidate(queues, kind, route, model, 5.0, 1 << 30, 5e8)
+    assert cand is not None
+    sides = 1 if copy else 2
+    floored = 5.0 / (sides * 0.5 * 0.65 / (32 * MiB) * model.unit_scale(RANGE))
+    assert cand.part == MAX_PART if copy else cand.part <= floored + MiB
 
 
 def test_a_piped_file_takes_as_long_as_its_slower_side_and_holds_little() -> None:
