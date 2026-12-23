@@ -76,11 +76,12 @@ def _parser() -> argparse.ArgumentParser:
         c = sub.add_parser(name, help=text)
         c.add_argument("src")
         c.add_argument("dst")
-        c.add_argument("--overwrite", choices=("never", "if-different", "always"),
+        c.add_argument("--overwrite",
+                       choices=("never", "if-different", "if-size-differs", "always"),
                        default="if-different",
                        help="replace a file DST has: if-different (its size or checksum "
-                       "differs, or, without checksums, SRC is newer), never, or always "
-                       "(default: %(default)s)")
+                       "differs, or, without checksums, SRC is newer), if-size-differs (only "
+                       "its size), never, or always (default: %(default)s)")
         c.add_argument("--verify", choices=("size", "checksum"), default="size",
                        help="check each file by size, or also by a CRC32C of every byte read "
                        "(default: %(default)s)")
@@ -105,7 +106,8 @@ def _parser() -> argparse.ArgumentParser:
         c.add_argument("--max-connections", type=int, metavar="N",
                        help="most connections to copy with across the cluster")
         c.add_argument("--manifest", action="store_true",
-                       help="list every file copied in copied-*.parquet in the state directory")
+                       help="list every file copied in copied-*.parquet in the state directory, "
+                       "or with --dry-run every file it would copy, in planned-*.parquet")
         if name == "sync":
             c.add_argument("--max-delete", type=int, metavar="N",
                            help="delete nothing if the mirror would delete more than N files")
@@ -215,7 +217,8 @@ def _parser() -> argparse.ArgumentParser:
                         "node, each onto its own disk")
     st.add_argument("src")
     st.add_argument("dst")
-    st.add_argument("--overwrite", choices=("never", "if-different", "always"),
+    st.add_argument("--overwrite",
+                    choices=("never", "if-different", "if-size-differs", "always"),
                     default="if-different", help="as for copy (default: %(default)s)")
     st.add_argument("--verify", choices=("size", "checksum"), default="size",
                     help="as for copy (default: %(default)s)")
