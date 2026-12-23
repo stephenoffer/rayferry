@@ -13,6 +13,8 @@ import os
 import posixpath
 import resource
 import shutil
+import stat
+import sys
 import threading
 import time
 import uuid
@@ -148,6 +150,7 @@ class Preflight:
     nic_bps: float = 0.0
     free: int | None = None
     disk_w_bps: float | None = None  # measured write speed of a local destination
+    disk_r_bps: float | None = None  # measured read speed of a local source
     case_insensitive: bool = False
     overlaps: bool = False  # with the source, under another name
     notes: list[str] = field(default_factory=list)  # worth a warning, not exclusion
@@ -169,6 +172,42 @@ def write_speed(root: str) -> float:
         with contextlib.suppress(OSError):
             os.unlink(path)
     return 64 * MiB / max(time.monotonic() - started, 1e-3)
+
+
+def read_speed(root: str, looked: int = 1000) -> float | None:
+    """Bytes/s one sequential read of up to 64 MiB of a file under root reaches, its cached
+    pages dropped first: where the disk's read estimate starts, as write_speed's does for
+    writes. From a guess of 500 MB/s a node's card was full 12 s into an upload of 35 GB from
+    a disk that read 2.5 GB/s, in tests/sim.py. Of the largest of the first `looked` files
+    found, if one is 16 MiB or more: a smaller one times its opening more than the disk.
+    None if there is none, or it cannot be read."""
+    best, size, seen = "", 0, 0
+    for top, _, names in os.walk(root):
+        for name in names[:max(0, looked - seen)]:
+            path = os.path.join(top, name)
+            with contextlib.suppress(OSError):
+                st = os.stat(path, follow_symlinks=False)  # a link's target may be elsewhere
+                if stat.S_ISREG(st.st_mode) and st.st_size > size:
+                    best, size = path, st.st_size
+        seen += len(names) + 1  # and the folder: a tree of empty ones takes as long to walk
+        if seen >= looked:
+            break
+    if size < 16 * MiB:
+        return None
+    n = min(size, 64 * MiB)
+    try:
+        fd = os.open(best, os.O_RDONLY)
+        try:
+            if sys.platform == "linux":  # pages read earlier would time memory, not the disk
+                os.posix_fadvise(fd, 0, n, os.POSIX_FADV_DONTNEED)
+            started, got = time.monotonic(), 0
+            while got < n and (block := os.read(fd, min(MiB, n - got))):
+                got += len(block)
+            return got / max(time.monotonic() - started, 1e-3) if got >= 16 * MiB else None
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
 
 
 def readable(s: Backend, samples: Sequence[FileMeta]) -> None:
@@ -299,6 +338,8 @@ class NodeProbe:
             elif kind == "dir":
                 patiently(s, s.peek)
                 readable(s, samples)
+                if (root := local_root(src)) is not None:
+                    out.disk_r_bps = read_speed(root)
             if not sees(src):
                 out.errors.append("source directory is not shared with this node")
         except Exception as exc:

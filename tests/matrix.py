@@ -38,10 +38,15 @@ START = 2.0  # seconds to start: a worker process, and the first requests' round
 # What preflight's one synced write of 64 MiB measured on an m6id.8xlarge's NVMe disk, which
 # writes 1.8 GB/s: where a local disk's estimate starts.
 PROBED = 1.16e9
+# And its read of 64 MiB of a file, pages dropped: 1.83 GB/s on a disk that read 3.5 GB/s with 8
+# readers (December 2026), in proportion to the 2.5 GB/s a machine's disk reads here.
+PROBED_R = 1.3e9
 CLUSTERS: dict[str, Callable[[], dict[str, Machine]]] = {
-    "1x32": lambda: {node_id(0): Machine(probed_disk_w=PROBED)},
-    "8x32": lambda: {node_id(i): Machine(probed_disk_w=PROBED) for i in range(8)},
-    "1x8": lambda: {node_id(0): Machine(cpus=8, memory=32e9, probed_disk_w=PROBED)},
+    "1x32": lambda: {node_id(0): Machine(probed_disk_w=PROBED, probed_disk_r=PROBED_R)},
+    "8x32": lambda: {node_id(i): Machine(probed_disk_w=PROBED, probed_disk_r=PROBED_R)
+                      for i in range(8)},
+    "1x8": lambda: {node_id(0): Machine(cpus=8, memory=32e9, probed_disk_w=PROBED,
+                                    probed_disk_r=PROBED_R)},
 }
 SIZES: dict[str, list[tuple[float, int, int]]] = {  # (share of files, smallest, largest)
     "tiny": [(1.0, 4 * KiB, 64 * KiB)],

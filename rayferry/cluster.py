@@ -277,7 +277,7 @@ def new_node(info: NodeInfo, probe: Any, pf: Preflight) -> Node:
     cpu = min(pf.cpu_limit, info.cpu)
     res = {
         "rx": Resource(nic, floor=1e6), "tx": Resource(nic, floor=1e6),
-        "disk_r": Resource(500e6, floor=1e6),
+        "disk_r": Resource(pf.disk_r_bps or 500e6, floor=1e6),
         "disk_w": Resource(pf.disk_w_bps or 500e6, floor=1e6),
         "cpu": Resource(0.9 * cpu, floor=0.25, ceiling=2 * cpu),  # past them: Resource.tick
         "mem": Resource(0.6 * pf.mem_limit, floor=min(GiB, 0.2 * pf.mem_limit),

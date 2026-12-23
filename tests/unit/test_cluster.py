@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from typing import Any
 
@@ -5,7 +6,7 @@ import pytest
 
 import rayferry
 from rayferry import cluster, probe
-from rayferry.probe import write_speed
+from rayferry.probe import read_speed, write_speed
 
 
 @pytest.fixture
@@ -151,3 +152,21 @@ def test_a_local_destinations_write_speed_is_measured(tmp_path: Path) -> None:
     node = cluster.new_node(cluster.NodeInfo("n", 32, 1e11, ""), None,
                             cluster.Preflight(ok=True, disk_w_bps=measured, mem_limit=10**11))
     assert node.res["disk_w"].cap == measured
+
+
+def test_a_local_sources_read_speed_is_measured_from_its_largest_file(tmp_path: Path) -> None:
+    """The disk's read estimate starts from a read of a source file, not a 500 MB/s guess: from
+    that, a node's card was full 12 s into an upload from a disk that read 2.5 GB/s. Files of
+    under 16 MiB time their opening more than the disk, and give no measure."""
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "small").write_bytes(b"x" * 1000)
+    assert read_speed(str(tmp_path)) is None
+    (tmp_path / "a" / "big").write_bytes(os.urandom(20 * 1024 * 1024))
+    measured = read_speed(str(tmp_path))
+    assert measured is not None and measured > 0
+    node = cluster.new_node(cluster.NodeInfo("n", 32, 1e11, ""), None,
+                            cluster.Preflight(ok=True, disk_r_bps=measured, mem_limit=10**11))
+    assert node.res["disk_r"].cap == measured
+    plain = cluster.new_node(cluster.NodeInfo("n", 32, 1e11, ""), None,
+                             cluster.Preflight(ok=True, mem_limit=10**11))
+    assert plain.res["disk_r"].cap == 500e6
