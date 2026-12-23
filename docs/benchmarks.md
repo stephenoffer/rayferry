@@ -153,8 +153,8 @@ machines received about 99 Gbit/s in all with either one. JuiceFS starts sooner:
 within two seconds, where Rayferry sends its first copies about 3 seconds in, after checking every
 machine. Run for run, Rayferry was a second faster twice and a second slower once. That day, in six
 jobs that tried versions of these changes, JuiceFS copied this set 18 times and Rayferry 20: 3 of
-JuiceFS's copies ended with a file wrong or missing, and none of Rayferry's. On the mixed set, streaming took Rayferry 297 seconds (295-300), against 272 when S3
-made the copy.
+JuiceFS's copies ended with a file wrong or missing, and none of Rayferry's. On the mixed set,
+streaming took Rayferry 297 seconds (295-300), against 272 when S3 made the copy.
 
 ## From S3 to a local disk
 
