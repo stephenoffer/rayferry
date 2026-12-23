@@ -405,19 +405,73 @@ def _gather(i: int, op: Op, out: FileMeta, x: Ctx, job: MapJob) -> OpResult:
                 there.mtime + 1.0 >= out.mtime and (job.gather != "pack" or there.size == (
                     shards.tar_size(op.members))))):
             return OpResult(i, Outcome.SKIPPED)
-    with ThreadPoolExecutor(min(READERS, len(op.members))) as pool:
-        datas = list(pool.map(lambda m: _member(x, m), op.members))
-    fn = maps.Function(job)
-    got = x.meter.timed(fn, "f", out.type_key, out.size, fn, datas, list(op.members))
-    body = bytes(got)
-    crc = _crc(body, x.unit.verify)
-    _folders(x, [out.rel])
-    made = replace(out, size=len(body), crc32c=crc, version=None, sparse=False)
-    x.meter.timed(x.dst, "w", out.type_key, len(body), x.dst.write, out.rel, body, {}, made,
-                  False, crc)
+    if job.gather == "pack" and x.dst.caps.pipe_to:
+        crc = _tar_piped(x, op, out, job)
+    else:
+        with ThreadPoolExecutor(min(READERS, len(op.members))) as pool:
+            datas = list(pool.map(lambda m: _member(x, m), op.members))
+        fn = maps.Function(job)
+        got = x.meter.timed(fn, "f", out.type_key, out.size, fn, datas, list(op.members))
+        body = bytes(got)
+        crc = _crc(body, x.unit.verify)
+        _folders(x, [out.rel])
+        made = replace(out, size=len(body), crc32c=crc, version=None, sparse=False)
+        x.meter.timed(x.dst, "w", out.type_key, len(body), x.dst.write, out.rel, body, {},
+                      made, False, crc)
     if numbered is not None:
         return _replaced(i, Outcome.DONE, out, x, found, last, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", out.rel),))
+
+
+def _tar_piped(x: Ctx, op: Op, out: FileMeta, job: MapJob) -> int | None:
+    """rayferry pack's shard, as _gather makes it, written as its files are read: READERS at a
+    time, in order, on a thread of their own. Read whole and only then written, a node's card
+    carried the reads and the writes in turn, the units side by side reading together and then
+    writing together: a pack of 300 kB files took 50 s in tests/sim.py where the card allowed
+    30, and 38 s written as read. The packer still costs a shard as read, made, then written;
+    the queue's unit scale learns what the overlap saves. Costed as the slower of its reads and
+    its write, the pack took 34 s, but one of 22 kB files, each shard a run's length of
+    requests, started 10 of its 17 at once where it had started all, and took twice as long.
+    Returns the shard's CRC32C, if the unit keeps them."""
+    members, size = op.members, shards.tar_size(op.members)
+    _folders(x, [out.rel])
+    pipe = Pipe(size, x.unit.verify)
+
+    def pump() -> None:
+        pool = ThreadPoolExecutor(min(READERS, len(members)))
+        try:
+            ahead = deque(pool.submit(_member, x, m) for m in members[:READERS])
+            for k, m in enumerate(members):
+                data = ahead.popleft().result()
+                if k + READERS < len(members):
+                    ahead.append(pool.submit(_member, x, members[k + READERS]))
+                try:
+                    pieces = shards.entry(data, m)
+                except ValueError as exc:  # as tar's own failure, read whole
+                    raise PhaseError("f", job.endpoint, maps.Function.classify(exc),
+                                     exc) from exc
+                for piece in pieces:
+                    pipe.put(piece)
+            pipe.put(bytes(shards.END))
+        except BaseException as exc:
+            pipe.end(exc)
+        else:
+            pipe.end()
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    threading.Thread(target=pump, name="rayferry-pack", daemon=True).start()
+    made = replace(out, size=size, crc32c=None, version=None, sparse=False)
+    try:
+        x.meter.timed(x.dst, "w", out.type_key, size, cast(Pipes, x.dst).write_from, out.rel,
+                      pipe, {}, made, False, None)
+    except BaseException as exc:
+        if pipe.error is not None and pipe.error is not exc:  # a read failed first
+            raise pipe.error from exc
+        raise
+    finally:
+        pipe.stop()
+    return pipe.crc
 
 
 def _beginning(x: Ctx, prefix: str) -> list[FileMeta]:

@@ -118,6 +118,13 @@ class Req:
     parts: tuple[int, ...] = ()  # a group's files, read side by side: each timed by itself
 
 
+def halves(req: Req, dst: str) -> list[Req]:
+    """A piped request as the worker makes it: a read, and a write from its first byte on. A
+    write under way already, a pack's shard after its first files, is no new request (keys 0)."""
+    return [Req(req.ep, "r", "r", req.tkey, req.size, parts=req.parts),
+            Req(dst, "w", "w", req.tkey, req.size, keys=req.keys)]
+
+
 @dataclass(frozen=True)
 class Work:
     """What a job does with each file, and what that really costs, for rayferry to learn."""
@@ -159,6 +166,10 @@ def requests(op: Op, src: str, dst: str, piped: bool = False, work: Work = Work(
     if k is OpKind.MAP:  # read, the function in the thread, and what it returns written
         if op.members:
             sizes = [m.size for m in op.members]
+            if piped and work.job == "pack":  # its shard written as they are read: one write
+                return [Req(src, "p", "r", op.members[0].type_key, sum(sizes[i:i + READERS]),
+                            keys=int(i == 0), parts=tuple(sizes[i:i + READERS]))
+                        for i in range(0, len(sizes), READERS)]
             reads = [Req(src, "r", "r", op.members[0].type_key, sum(sizes[i:i + READERS]),
                          parts=tuple(sizes[i:i + READERS])) for i in range(0, len(sizes), READERS)]
         elif op.end or f is None or map_ranges(f) == 1:
@@ -389,8 +400,7 @@ class World:
         if req.side == "f":
             return 0.001 + req.size * self.work.fn_cpu, 0.0
         if req.side == "p":
-            r = self.cpu_split(Req(req.ep, "r", "r", req.tkey, req.size))
-            w = self.cpu_split(Req(self.dst, "w", "w", req.tkey, req.size))
+            r, w = (self.cpu_split(one) for one in halves(req, self.dst))
             return r[0] + w[0], r[1] + w[1]
         p = PRIORS[endpoint_kind(req.ep)][req.side]
         return max(1, len(req.parts)) * p.c0, p.c1 + (self.work.digest if "#" in req.tkey else 0)
@@ -479,14 +489,15 @@ class World:
             return [], math.inf
         store, node = self.stores[req.ep], r.unit.node
         # Connections differ in speed; a group's files are read on a connection each.
-        spread = self.rng.uniform(0.7, 1.3) * max(1, len(req.parts))
-        if req.side == "p":  # through the read's side and the write's, at the slower's speed
-            dst = self.stores[self.dst]
+        jitter = self.rng.uniform(0.7, 1.3)
+        spread = jitter * max(1, len(req.parts))
+        if req.side == "p":  # through the read's side and the write's, at the slower's speed:
+            dst = self.stores[self.dst]  # the write on one connection
             dims = [("proc", node, str(r.unit.uid)), ("disk_r" if store.local else "rx", node),
                     ("disk_w" if dst.local else "tx", node)]
             dims += [("out", req.ep)] if math.isfinite(store.bandwidth) else []
             dims += [("in", self.dst)] if math.isfinite(dst.bandwidth) else []
-            return dims, min(store.stream, dst.stream) * spread
+            return dims, min(store.stream * spread, dst.stream * jitter)
         if req.side == "c":
             return ([("copy", req.ep)] if math.isfinite(store.copy_bandwidth) else []), (
                 store.copy_stream * spread)
@@ -515,8 +526,8 @@ class World:
             r.requests[(req.ep, req.side)] = r.requests.get((req.ep, req.side), 0) + 1
             th.state, th.left, th.since = LATENCY, 0.0, now
             return
-        sent = [req] if req.side != "p" else [Req(req.ep, "r", "r", req.tkey, req.size),
-                                              Req(self.dst, "w", "w", req.tkey, req.size)]
+        sent = [req] if req.side != "p" else [
+            one for one in halves(req, self.dst) if one.keys]
         latency, throttled = 0.0, False
         for one in sent:  # a piped read's write starts after its first byte
             store, key = self.stores[one.ep], (one.ep, one.cls)
@@ -556,9 +567,8 @@ class World:
         req = th.reqs[th.at]
         # As the worker times them: a piped read until its last byte, and its write from the
         # read's first byte on.
-        timed = [(req, now - th.since)] if req.side != "p" else [
-            (Req(req.ep, "r", "r", req.tkey, req.size), now - th.since),
-            (Req(self.dst, "w", "w", req.tkey, req.size), now - th.since - th.first)]
+        timed = [(req, now - th.since)] if req.side != "p" else list(zip(
+            halves(req, self.dst), (now - th.since, now - th.since - th.first), strict=True))
         for one, seconds in timed:
             cpu = self.cpu_of(one)  # spent while its bytes moved: see _advance
             for size in one.parts or (one.size,):  # a group's files each timed by itself

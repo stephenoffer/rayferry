@@ -106,7 +106,7 @@ def ops_of(sc: Scenario) -> list[Op]:
 def bound(sc: Scenario) -> tuple[float, str]:
     """The least time the hardware allows the run, and the resource that allows no less."""
     world = sim.World(sc.machines, sc.stores, sc.src, sc.dst, work=sc.work)
-    piped = not sc.copy and sc.work.job == "copy"
+    piped = not sc.copy and sc.work.job in ("copy", "pack")
     load: dict[str, float] = {}
     cap: dict[str, float] = {}
 
@@ -121,13 +121,12 @@ def bound(sc: Scenario) -> tuple[float, str]:
     for op in ops_of(sc):
         for req in sim.requests(op, sc.src, sc.dst, piped, sc.work):
             add("cores", world.cpu_of(req), cores)
-            sent = [req] if req.side != "p" else [sim.Req(req.ep, "r", "r", req.tkey, req.size),
-                                                  sim.Req(sc.dst, "w", "w", req.tkey, req.size)]
+            sent = [req] if req.side != "p" else sim.halves(req, sc.dst)
             for one in sent:
                 if one.side == "f":
                     continue
                 store = sc.stores[one.ep]
-                n = one.keys if one.side == "d" else max(1, len(one.parts))
+                n = one.keys if one.side in ("d", "w") else max(1, len(one.parts))
                 add(f"{one.ep} {'reads' if one.cls == 'r' else 'writes'}", n,
                     store.reads if one.cls == "r" else store.writes)
                 if one.side == "c":
