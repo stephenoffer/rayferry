@@ -42,7 +42,12 @@ jobs:
           uv venv --python 3.11 &&
           uv pip install --resolution lowest-direct -e ".[all,test]" "numpy>=1.26,<2" "pandas>=2.1"
       - run: uv pip list
-      - run: .venv/bin/python -m pytest -q -rs tests/unit tests/e2e
+      - run: .venv/bin/python -u -m pytest -v -rs tests/unit tests/e2e
+      - if: failure()
+        run: |
+          free -m; sudo dmesg | tail -40 || true
+          for f in /tmp/ray/session_latest/logs/raylet.out /tmp/ray/session_latest/logs/gcs_server.out; do echo "== $f"; tail -60 "$f"; done
+          grep -l -iE "error|fatal|check failed" /tmp/ray/session_latest/logs/* | head -20
 
   examples:
     runs-on: ubuntu-latest
