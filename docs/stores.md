@@ -132,6 +132,27 @@ options.
 They're set on what a run writes. A rerun with other values leaves files that are already there
 and unchanged as they are; `--overwrite always` writes them again, with the new headers.
 
+## Keeping files' times
+
+An object store keeps the time an object was written, not the time its file was last changed. So
+by default a file uploaded and downloaded again has the time of its download. With
+`--dst-opt keep_mtime=true`, as with rclone:
+
+- Uploading to S3, Google Cloud Storage or Azure, each object keeps its file's modification time in
+  the user metadata `mtime`, as Unix seconds with nanoseconds. A copy between object stores keeps
+  the source's `mtime`.
+- Downloading to a disk, each file gets the time its object keeps, where it keeps one.
+
+```bash
+rayferry sync /data s3://backup/data --dst-opt keep_mtime=true
+rayferry sync s3://backup/data /restore --dst-opt keep_mtime=true
+```
+
+The cost is on later syncs down to the disk. A listing gives an object's write time, which is newer
+than the time its file was given, so for each file of the same size whose object looks newer,
+Rayferry asks the object for the time it keeps: one request each, and then the file counts as the
+same.
+
 ## Deleting
 
 `move` deletes the version of a file that it copied, and `sync` the version that it listed. If the

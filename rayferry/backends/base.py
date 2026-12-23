@@ -225,6 +225,22 @@ HEADERS = ("content_type", "content_encoding", "cache_control", "content_disposi
            "content_language")  # a store's attributes, and options that set them on every write
 
 
+def mtime_text(meta: FileMeta) -> str:
+    """A file's modification time as user metadata keeps it (meta:mtime): Unix seconds with
+    nanoseconds, as rclone writes them."""
+    ns = int(meta.mtime * 1e9) if meta.mtime_ns is None else meta.mtime_ns
+    return f"{ns // 10**9}.{ns % 10**9:09d}"
+
+
+def kept_ns(attrs: Mapping[str, str] | Iterable[tuple[str, str]]) -> int | None:
+    """The modification time an object keeps in meta:mtime, in nanoseconds; None without one,
+    or with one that isn't a number."""
+    seconds, _, fraction = dict(attrs).get("meta:mtime", "").strip().partition(".")
+    if not seconds.isdigit() or (fraction and not fraction.isdigit()):
+        return None
+    return int(seconds) * 10**9 + int((fraction + "0" * 9)[:9])
+
+
 def put_on_write(spec: Spec) -> dict[str, str]:
     """What --dst-opt sets on every object written, as attributes: cache_control=..., and
     meta.KEY=VALUE as user metadata (meta:KEY)."""
