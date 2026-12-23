@@ -126,6 +126,7 @@ class Azure:
     def __init__(self, spec: Spec) -> None:
         check_options(spec, OPTIONS, headers=True)
         self.keep_mtime = flag(spec, "keep_mtime")  # files' times kept in meta:mtime
+        self.mtime_rfc3339 = True  # rclone's form for it here
         scheme, netloc, path = split_uri(spec.uri)
         self.spec = spec
         if redact(spec.uri) != spec.uri:  # it would be in every name, in logs and in the state

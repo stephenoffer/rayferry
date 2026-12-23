@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import calendar
 import contextlib
 import errno
 import hashlib
@@ -225,17 +226,35 @@ HEADERS = ("content_type", "content_encoding", "cache_control", "content_disposi
            "content_language")  # a store's attributes, and options that set them on every write
 
 
-def mtime_text(meta: FileMeta) -> str:
-    """A file's modification time as user metadata keeps it (meta:mtime): Unix seconds with
-    nanoseconds, as rclone writes them."""
+_RFC3339 = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d{1,9}))?"
+                      r"(Z|[+-]\d\d:\d\d)")
+
+
+def mtime_text(meta: FileMeta, rfc3339: bool = False) -> str:
+    """A file's modification time as user metadata keeps it (meta:mtime), in the form rclone
+    writes on that store: Unix seconds with nanoseconds on S3, and RFC 3339 with nanoseconds,
+    in UTC, on Google Cloud Storage and Azure."""
     ns = int(meta.mtime * 1e9) if meta.mtime_ns is None else meta.mtime_ns
-    return f"{ns // 10**9}.{ns % 10**9:09d}"
+    seconds, fraction = divmod(ns, 10**9)
+    if rfc3339:
+        return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(seconds)) + f".{fraction:09d}Z"
+    return f"{seconds}.{fraction:09d}"
 
 
 def kept_ns(attrs: Mapping[str, str] | Iterable[tuple[str, str]]) -> int | None:
-    """The modification time an object keeps in meta:mtime, in nanoseconds; None without one,
-    or with one that isn't a number."""
-    seconds, _, fraction = dict(attrs).get("meta:mtime", "").strip().partition(".")
+    """The modification time an object keeps, in nanoseconds: meta:mtime in either of rclone's
+    forms, else GCS's goog-reserved-file-mtime (Unix seconds). None without one, or with one
+    that can't be read."""
+    kept = dict(attrs)
+    text = kept.get("meta:mtime", "").strip()
+    if found := _RFC3339.fullmatch(text):
+        year, month, day, hour, minute, second, fraction, zone = found.groups()
+        at = calendar.timegm((int(year), int(month), int(day), int(hour), int(minute),
+                              int(second)))
+        if zone != "Z":
+            at -= (1 if zone[0] == "+" else -1) * (int(zone[1:3]) * 3600 + int(zone[4:6]) * 60)
+        return at * 10**9 + int(((fraction or "") + "0" * 9)[:9])
+    seconds, _, fraction = (text or kept.get("meta:goog-reserved-file-mtime", "")).partition(".")
     if not seconds.isdigit() or (fraction and not fraction.isdigit()):
         return None
     return int(seconds) * 10**9 + int((fraction + "0" * 9)[:9])

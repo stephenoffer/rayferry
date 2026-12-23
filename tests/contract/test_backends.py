@@ -295,7 +295,8 @@ def test_keep_mtime_carries_a_files_time_through_a_store(store: Backend, tmp_pat
              state_dir=str(tmp_path / "s1"))
     if not store.caps.dirs:  # a filesystem keeps the time as it is
         got = store.read("a.txt", 0, None, None)[1]
-        assert got.get("meta:mtime") == "1600000000.123456789"
+        assert got.get("meta:mtime") == ("2020-09-13T12:26:40.123456789Z" if getattr(
+            store, "mtime_rfc3339", False) else "1600000000.123456789")  # each as rclone does
     for attempt in ("s2", "s3"):
         s = transfer(store.spec.uri, str(down), src_options=plain,
                      dst_options={"keep_mtime": "true"}, state_dir=str(tmp_path / attempt))

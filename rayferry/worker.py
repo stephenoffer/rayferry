@@ -730,7 +730,7 @@ def _with_time(f: FileMeta, attrs: dict[str, str], x: Ctx) -> tuple[dict[str, st
     if x.dst.caps.dirs:
         ns = kept_ns(attrs)
         return attrs, f if ns is None else replace(f, mtime=ns / 1e9, mtime_ns=ns)
-    return {"meta:mtime": mtime_text(f), **attrs}, f
+    return {"meta:mtime": mtime_text(f, getattr(x.dst, "mtime_rfc3339", False)), **attrs}, f
 
 
 def _file(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
