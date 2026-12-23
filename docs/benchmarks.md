@@ -15,8 +15,9 @@ took turns on the same machines, and we compared every copy with its source afte
 that left files behind shows it. The slowest tools ran once each, in a later job on the same kind
 of machine, and were stopped if they hadn't finished in 30 or 60 minutes. Rayferry's times are for
 commit `9116e57`, for `d67d719` in most of the races added on 18 December, for `de797cc` from S3
-to a local disk, and for `f2ccb64` when every byte passed through the machine inside Google Cloud
-Storage. The other bulk jobs ran on 19 December. [How we measured](#how-we-measured) has the
+to a local disk, for `f2ccb64` when every byte passed through the machine inside Google Cloud
+Storage, and for `f0ffd64`, on 21 December, when every byte passed through eight machines. The
+other bulk jobs ran on 19 December. [How we measured](#how-we-measured) has the
 versions, settings and machines.
 
 ## At a glance
@@ -135,20 +136,25 @@ and one machine took about as long as eight, 268 seconds against 272.
 
 ## When the data passes through the machines
 
-<!-- chart streamed: When every byte passes through the machines, JuiceFS is faster | 1.1 TB, 11,651 Parquet files, on eight machines. Shorter is better. -->
+<!-- chart streamed: When every byte passes through the machines, Rayferry and JuiceFS tie | 1.1 TB, 11,651 Parquet files, on eight machines. Shorter is better. -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="../assets/bench-streamed-dark.svg">
-  <img src="../assets/bench-streamed-light.svg" width="800" alt="Seconds to copy 1.1 TB on eight machines with every byte passing through them. JuiceFS 109, Rayferry 120.">
+  <img src="../assets/bench-streamed-light.svg" width="800" alt="Seconds to copy 1.1 TB on eight machines with every byte passing through them. Rayferry 102, JuiceFS 102.">
 </picture>
 
 | Tool | How | Seconds | Rayferry is |
 |---|---|---|---|
-| JuiceFS 1.4.2 sync | cluster mode, 256 threads a machine | 109 (105-118) | 10% slower |
-| **Rayferry, told to stream** | every byte through the machines | 120 (118-124) | |
+| **Rayferry, told to stream** | every byte through the machines | 102 (101-102) | |
+| JuiceFS 1.4.2 sync | cluster mode, 256 threads a machine | 102 (101-103) | as fast |
 
-This is what a copy between two clouds has to do. JuiceFS keeps the network full from start to
-finish, and Rayferry starts and ends more slowly. On the mixed set, streaming took Rayferry 297
-seconds (295-300), against 272 when S3 made the copy.
+This is what a copy between two clouds has to do. Both tools kept the eight network cards full for
+most of the copy: in the samples taken each second during the first race on 21 December, the eight
+machines received about 99 Gbit/s in all with either one. JuiceFS starts sooner: it moves data
+within two seconds, where Rayferry sends its first copies about 3 seconds in, after checking every
+machine. Run for run, Rayferry was a second faster twice and a second slower once. That day, in six
+jobs that tried versions of these changes, JuiceFS copied this set 18 times and Rayferry 20: 3 of
+JuiceFS's copies ended with a file wrong or missing, and none of Rayferry's. On the mixed set,
+streaming took Rayferry 297 seconds (295-300), against 272 when S3 made the copy.
 
 ## From S3 to a local disk
 
@@ -482,10 +488,10 @@ job and $1 per million files.
 
 ## When to use something else
 
-When every byte has to pass through eight machines, JuiceFS was faster. From S3 to a local disk on
-one machine, JuiceFS was, though it doesn't wait for the disk, and from a local disk to S3, s3sync
-was. For a few small files the other tools were all quicker, and for a sync that finds nothing to
-copy s3sync, JuiceFS and s5cmd were, with s3sync among the quickest in both.
+From S3 to a local disk on one machine, JuiceFS was faster, though it doesn't wait for the disk,
+and from a local disk to S3, s3sync was. When every byte has to pass through eight machines,
+JuiceFS was as fast. For a few small files the other tools were all quicker, and for a sync that
+finds nothing to copy s3sync, JuiceFS and s5cmd were, with s3sync among the quickest in both.
 
 Among the other jobs, s5cmd on every machine put files on their disks faster than `rayferry stage`:
 4.4 times as fast for 10,000 small files on each, and 1.3 times for 168 GB on each. rclone deleted
@@ -528,7 +534,10 @@ the main branch with #30. Rayferry streamed between regions in a second job, at 
 `--server-side never`, which is what it now does there by default. The Google Cloud machines were an
 n2-standard-32 with an n2-standard-8 driver, in us-central1, and the small copies and syncs ran on
 the m6id.8xlarge, like the local disk. The copy from S3 to a local disk was timed again on 18
-December, at commit `de797cc`, which adds #25 to the code of `d67d719`.
+December, at commit `de797cc`, which adds #25 to the code of `d67d719`. The race with every byte
+through eight machines ran again on 21 December, with Rayferry at `f0ffd64`: that day's main branch
+(`f627313`) with the changes of #36, #38, #46 and #47, now on the main branch too, and timing marks
+that print only when `RAYFERRY_MARKS` is set.
 
 The other bulk jobs ran on 19 December on m6id.8xlarge machines, one or eight. The eight had an
 m6i.2xlarge head that ran no work, and every tool ran on all eight. Rayferry was at commit `26f70b2`
