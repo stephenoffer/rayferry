@@ -408,9 +408,10 @@ to end, then group the files in sorted order, so a rerun makes the same outputs 
 files. Each output is made of files read 16 at a time, in order: up to `--target-size` (1 GiB
 at most) or 10,000 files, whichever comes first. A file over 1 GiB fails. Where the destination
 allows, an output is written as its files are read: a shard into S3 or a local disk, and a
-compacted file into S3, Google Cloud Storage or Azure, in parts of 8 MiB or more once there is
-more than one. A compacted Parquet file goes out a row group of 1,048,576 rows at a time.
-Elsewhere an output is made in memory first.
+compacted file into S3, Google Cloud Storage or Azure, in parts of 8 MiB or more once it holds
+that much. A compacted Parquet file goes out a row group of 1,048,576 rows at a time. Elsewhere,
+and for line files compressed with zstd, lz4 or brotli at a `--level`, an output is made in
+memory first.
 
 `rayferry pack SRC DST` writes tar shards that WebDataset reads, `shard-000000.tar` and on. The
 files of one sample, those whose paths match up to the first dot of the name (`a/x.jpg`,

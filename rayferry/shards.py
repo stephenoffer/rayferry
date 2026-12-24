@@ -197,6 +197,7 @@ class Joining:
         self.schema: pa.Schema | None = None
         self.held: list[pa.Table] = []  # rows not yet written: fewer than a row group
         self.rows = 0
+        self.written = False  # a row group
         self.head = b""  # a CSV's or TSV's first line
         self.squeeze = _squeezer(CODEC_OF.get(self.codec, "none"), self.level)
 
@@ -221,6 +222,9 @@ class Joining:
             return self.squeeze.flush()
         made = self._groups(1)  # the last rows' row group, then the footer
         if self.writer is not None:
+            if not self.written:  # files of no rows: one empty row group, as joined whole
+                assert self.schema is not None
+                self.writer.write_table(self.schema.empty_table(), row_group_size=ROW_GROUP)
             self.writer.close()
         return made + self.out.take()
 
@@ -260,6 +264,7 @@ class Joining:
             table = pa.concat_tables(self.held)
             n = min(ROW_GROUP, self.rows)
             self.writer.write_table(table.slice(0, n), row_group_size=ROW_GROUP)
+            self.written = True
             rest = table.slice(n)
             self.held, self.rows = ([rest] if rest.num_rows else []), rest.num_rows
         return self.out.take()
@@ -311,9 +316,25 @@ class _Taken(io.RawIOBase):
         return out
 
 
+class _Streamed:
+    """One of Arrow's codecs (zstd, lz4, brotli) at its own level, a piece at a time."""
+
+    def __init__(self, codec: str) -> None:
+        self.out = _Taken()
+        self.stream = pa.CompressedOutputStream(self.out, codec)
+
+    def compress(self, data: bytes) -> bytes:
+        self.stream.write(data)
+        return self.out.take()
+
+    def flush(self) -> bytes:
+        self.stream.close()
+        return self.out.take()
+
+
 class _Kept:
-    """No compression, as it comes; or one with no compressor a piece at a time here (Arrow's:
-    zstd, lz4, brotli), all of it at the end."""
+    """No compression, as it comes; or one of Arrow's codecs at a level asked for, which its
+    stream doesn't take, all of it at the end."""
 
     def __init__(self, codec: str, level: int | None) -> None:
         self.codec, self.level, self.parts = codec, level, list[bytes]()
@@ -338,6 +359,8 @@ def _squeezer(codec: str, level: int | None) -> Any:
         return bz2.BZ2Compressor(9 if level is None else level)
     if codec == "xz":
         return lzma.LZMACompressor(preset=6 if level is None else level)
+    if codec != "none" and level is None:
+        return _Streamed(codec)
     return _Kept(codec, level)
 
 

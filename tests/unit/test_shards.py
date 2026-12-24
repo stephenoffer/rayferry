@@ -193,6 +193,9 @@ def test_parquet_joined_a_file_at_a_time_is_as_joined_whole(
         assert pq.read_table(pa.BufferReader(out)).equals(pq.read_table(pa.BufferReader(whole)))
         want = [5, 5, 3] if tables[1] is b else [5, 5, 5, 5, 1]
         assert row_groups(out) == row_groups(whole) == want
+    empty = [parquet(a.slice(0, 0)), parquet(a.slice(0, 0))]
+    assert row_groups(join(empty, metas[:2])) == row_groups(shards._tables(empty, metas[:2], "",
+                                                                         "")) == [0]
     nulls = pa.table({"x": [1], "y": pa.nulls(1)})
     held = pa.table({"x": pa.array([1], pa.int64()), "y": ["s"]}).cast(
         pa.schema([pa.field("x", pa.int64(), nullable=False), pa.field("y", pa.string())]))
@@ -219,6 +222,9 @@ def test_line_files_joined_a_file_at_a_time_decompress_to_their_lines(codec: str
     joining = shards.Joining(metas[0])
     made = [joining.add(_pack(t, name, None), m) for t, m in zip(texts, metas, strict=True)]
     assert _unpack(b"".join([*made, joining.end()]), codec) == _unpack(out, codec)
+    if codec in (".gz", ".zst"):  # at a level asked for
+        leveled = join([_pack(t, name, None) for t in texts], metas, level="3")
+        assert _unpack(leveled, codec) == _unpack(out, codec)
 
 
 def big(i: int, n: int = MiB) -> bytes:
@@ -263,6 +269,45 @@ def test_a_compact_output_that_fails_part_way_is_given_up() -> None:
     [r] = run(COMPACT, [op], src, dst)
     assert r.outcome is Outcome.FAILED and "has other columns than" in r.detail
     assert dst.data == {} and len(dst.aborted) == 1 and dst.aborted[0]
+
+
+def test_a_group_joined_whole_after_parts_went_is_sent_in_parts_again(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A later Parquet file that lets a column hold nulls, after parts of the output went: the
+    upload is given up, and the output joined whole goes in parts too, as on Azure a blob with
+    blocks of ours takes only blocks named as ours are. A level kept for the end, zstd's, gives
+    one write of many parts, cut from it in one pass."""
+    monkeypatch.setattr(shards, "ROW_GROUP", 1000)
+    held = pa.schema([pa.field("x", pa.int64(), nullable=False), pa.field("t", pa.string())])
+    tables = [pa.table({"x": range(i * 1000, (i + 1) * 1000),
+                        "t": [big(i * 1000 + k, 1200)[:1000].decode() for k in range(1000)]},
+                       schema=held) for i in range(12)]
+    tables.append(tables[0].cast(pa.schema([pa.field("x", pa.int64()), held.field("t")])))
+    found = files(*((f"d/{i:03d}.parquet", 0) for i in range(len(tables))))
+    datas = {m.rel: parquet(t) for m, t in zip(found, tables, strict=True)}
+    found = [replace(m, size=len(datas[m.rel])) for m in found]
+    src, dst = Store(datas), Store({})
+    [g] = compact_groups(found, GiB, "part")
+    op = Op(OpKind.MAP, FileMeta(g.rel, sum(m.size for m in found), mtime=1000.0),
+            members=g.members)
+    [r] = run(COMPACT, [op], src, dst, verify=True)
+    want = join([datas[m.rel] for m in g.members], g.members)
+    assert r.outcome is Outcome.DONE and dst.data == {g.rel: want} and len(want) > 8 * MiB
+    assert len(dst.aborted) == 1 and dst.aborted[0] and src.reads == 2 * len(found)
+    assert r.crc32c == google_crc32c.value(want) and not dst.uploads
+    lines = files(*((f"e/{i:03d}.jsonl.zst", 0) for i in range(40)))
+    zst = {m.rel: pa.Codec("zstd").compress(big(i), asbytes=True) for i, m in enumerate(lines)}
+    lines = [replace(m, size=len(zst[m.rel])) for m in lines]
+    src, dst = Store(zst), Store({})
+    dst.src = src
+    [g] = compact_groups(lines, GiB, "part")
+    op = Op(OpKind.MAP, FileMeta(g.rel, sum(m.size for m in lines), mtime=1000.0),
+            members=g.members)
+    leveled = replace(COMPACT, args=(("level", "3"),))
+    [r] = run(leveled, [op], src, dst)
+    want = join([zst[m.rel] for m in g.members], g.members, level="3")
+    assert r.outcome is Outcome.DONE and dst.data == {g.rel: want} and len(want) > 2 * MiB * 8
+    assert dst.began == len(lines)  # all read before any part: kept, then packed at the end
 
 
 def test_parquet_a_group_cant_join_a_file_at_a_time_is_read_again_and_joined_whole() -> None:

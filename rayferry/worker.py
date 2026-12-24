@@ -478,14 +478,18 @@ def _gather(i: int, op: Op, out: FileMeta, x: Ctx, job: MapJob) -> OpResult:
     return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", out.rel),))
 
 
-def _gathered(x: Ctx, op: Op, out: FileMeta, job: MapJob) -> int | None:
-    """A group's output made from all its files, read READERS at a time, then written whole.
-    Returns its CRC32C, if the unit keeps them."""
+def _made(x: Ctx, op: Op, out: FileMeta, job: MapJob) -> bytes:
+    """A group's output made from all its files, read READERS at a time."""
     with ThreadPoolExecutor(min(READERS, len(op.members))) as pool:
         datas = list(pool.map(lambda m: _member(x, m), op.members))
     fn = maps.Function(job)
-    got = x.meter.timed(fn, "f", out.type_key, out.size, fn, datas, list(op.members))
-    body = bytes(got)
+    return bytes(x.meter.timed(fn, "f", out.type_key, out.size, fn, datas, list(op.members)))
+
+
+def _gathered(x: Ctx, op: Op, out: FileMeta, job: MapJob) -> int | None:
+    """A group's output made from all its files, then written whole. Returns its CRC32C, if
+    the unit keeps them."""
+    body = _made(x, op, out, job)
     crc = _crc(body, x.unit.verify)
     _folders(x, [out.rel])
     made = replace(out, size=len(body), crc32c=crc, version=None, sparse=False)
@@ -500,11 +504,13 @@ def _compacted(x: Ctx, op: Op, out: FileMeta, job: MapJob) -> int | None:
     multipart upload once there is more than a part of it. Read whole and only then written, a
     node's card carried the reads and the writes in turn, the units side by side reading
     together and then writing together, as rayferry pack's did before _tar_piped. Parquet files
-    that can't be joined a file at a time are joined whole, read again. Returns the output's
-    CRC32C, if the unit keeps them."""
+    that can't be joined a file at a time are joined whole, read again, and sent the same way:
+    on Azure a blob with blocks of ours staged takes only blocks named as ours are, and its
+    client names its own otherwise. Returns the output's CRC32C, if the unit keeps them."""
     members = op.members
     fn = maps.Function(job)  # the join's own failures are the group's, as when joined whole
-    joining = shards.Joining(members[0], **dict(job.args))
+    joining = x.meter.timed(fn, "f", out.type_key, 0, lambda: shards.Joining(
+        members[0], **dict(job.args)))  # a --level the codec refuses, too
     up = _Upload(x, out, sum(m.size for m in members))
     pool = ThreadPoolExecutor(min(READERS, len(members)))
     try:
@@ -525,7 +531,14 @@ def _compacted(x: Ctx, op: Op, out: FileMeta, job: MapJob) -> int | None:
         raise
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
-    return _gathered(x, op, out, job)
+    body = _made(x, op, out, job)
+    up = _Upload(x, out, len(body))
+    try:
+        up.write(body)
+        return up.commit()
+    except BaseException:
+        up.abort()
+        raise
 
 
 class _Upload:
@@ -552,11 +565,15 @@ class _Upload:
             self.crc = google_crc32c.extend(self.crc, data)
         self.held.append(data)
         self.n += len(data)
-        while self.n >= self.part and len(self.parts) + 1 < self.x.dst.caps.max_parts:
-            held = b"".join(self.held)  # the last part takes the rest, past the store's most
-            self._send(held[:self.part])
-            rest = held[self.part:]
-            self.held, self.n = ([rest] if rest else []), len(rest)
+        if self.n < self.part:
+            return
+        held = b"".join(self.held) if len(self.held) > 1 else self.held[0]
+        view, at = memoryview(held), 0
+        while self.n - at >= self.part and len(self.parts) + 1 < self.x.dst.caps.max_parts:
+            self._send(bytes(view[at:at + self.part]))  # the last part takes the rest, past
+            at += self.part  # the store's most
+        rest = held[at:]
+        self.held, self.n = ([rest] if rest else []), len(rest)
 
     def _send(self, data: bytes) -> None:
         x, rel = self.x, self.out.rel
@@ -587,8 +604,10 @@ class _Upload:
 
     def abort(self) -> None:
         if self.upload is not None:
-            with contextlib.suppress(Exception):
+            try:
                 self.x.dst.mpu_abort(self.out.rel, self.upload)
+            except Exception as exc:  # it stays until the bucket's lifecycle rule drops it
+                log.warning("could not abort the upload of %s: %s", self.out.rel, exc)
             self.upload = None
 
 
