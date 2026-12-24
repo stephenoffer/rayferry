@@ -179,32 +179,10 @@ def read_speed(root: str, walks: int = 32) -> float | None:
     """Bytes/s one sequential read of up to 64 MiB of a file under root reaches, its cached
     pages dropped first: where the disk's read estimate starts, as write_speed's does for
     writes. From a guess of 500 MB/s a node's card was full 12 s into an upload of 35 GB from
-    a disk that read 2.5 GB/s, in tests/sim.py. Of the largest file found on `walks` random
-    ways down from root, 16 files looked at in each folder on the way: the first 1,000 files
-    of a walk of the tree can all be in one folder of small ones, such as a tree's tiny/ next
-    to its large/. Only if it is 16 MiB or more: a smaller one times its opening more than the
-    disk. None if there is none, or it cannot be read."""
-    rng, best, size = random.Random(0), "", 0
-    listed: dict[str, tuple[list[os.DirEntry[str]], list[str]]] = {}  # each folder listed once
-    for _ in range(walks):
-        top = root
-        for _ in range(32):  # folders down, at most
-            if top not in listed:
-                try:
-                    with os.scandir(top) as found:  # the first 10,000: a folder can hold millions
-                        entries = list(itertools.islice(found, 10_000))
-                    listed[top] = ([e for e in entries if e.is_file(follow_symlinks=False)],
-                                   [e.path for e in entries if e.is_dir(follow_symlinks=False)])
-                except OSError:
-                    listed[top] = ([], [])
-            files, dirs = listed[top]
-            for e in rng.sample(files, min(16, len(files))):
-                with contextlib.suppress(OSError):  # not a link: its target may be elsewhere
-                    if (n := e.stat(follow_symlinks=False).st_size) > size:
-                        best, size = e.path, n
-            if not dirs:
-                break
-            top = rng.choice(dirs)
+    a disk that read 2.5 GB/s, in tests/sim.py. Of the largest file _largest finds, only if it
+    is 16 MiB or more: a smaller one times its opening more than the disk. None if there is
+    none, or it cannot be read."""
+    best, size = _largest(root, walks)
     if size < 16 * MiB:
         return None
     n = min(size, 64 * MiB)
@@ -221,6 +199,48 @@ def read_speed(root: str, walks: int = 32) -> float | None:
             os.close(fd)
     except OSError:
         return None
+
+
+def _largest(root: str, walks: int) -> tuple[str, int]:
+    """The largest file found on `walks` random ways down from root, and its size: 16 files
+    looked at in each folder on the way, each folder listed once, no more than its first
+    10,000 entries. The first 1,000 files of a walk of the tree can all be in one folder of
+    small ones, such as a tree's tiny/ next to its large/."""
+    rng, best, size = random.Random(0), "", 0
+    listed: dict[str, tuple[list[os.DirEntry[str]], list[str]]] = {}
+    for _ in range(walks):
+        top = root
+        for _ in range(32):  # folders down, at most
+            if top not in listed:
+                listed[top] = _entries(top)
+            files, dirs = listed[top]
+            for e in rng.sample(files, min(16, len(files))):
+                if (n := _size(e)) > size:
+                    best, size = e.path, n
+            if not dirs:
+                break
+            top = rng.choice(dirs)
+    return best, size
+
+
+def _size(e: os.DirEntry[str]) -> int:
+    """A file's size, not its link's target's, which may be elsewhere; 0 if it is gone."""
+    try:
+        return e.stat(follow_symlinks=False).st_size
+    except OSError:
+        return 0
+
+
+def _entries(top: str) -> tuple[list[os.DirEntry[str]], list[str]]:
+    """A folder's files and the paths of its folders, of its first 10,000 entries: a folder can
+    hold millions. None of either if it cannot be listed."""
+    try:
+        with os.scandir(top) as found:
+            entries = list(itertools.islice(found, 10_000))
+        return ([e for e in entries if e.is_file(follow_symlinks=False)],
+                [e.path for e in entries if e.is_dir(follow_symlinks=False)])
+    except OSError:
+        return [], []
 
 
 def readable(s: Backend, samples: Sequence[FileMeta]) -> None:

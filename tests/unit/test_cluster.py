@@ -179,4 +179,6 @@ def test_the_read_probe_finds_a_large_file_past_a_folder_of_small_ones(tmp_path:
         (tmp_path / f"tiny{i:04}").write_bytes(b"x")
     (tmp_path / "large").mkdir()
     (tmp_path / "large" / "big").write_bytes(os.urandom(20 * 1024 * 1024))
-    assert read_speed(str(tmp_path)) is not None
+    assert probe._largest(str(tmp_path), 32) == (str(tmp_path / "large" / "big"), 20 * 1024 * 1024)
+    measured = read_speed(str(tmp_path))
+    assert measured is not None and measured > 0
