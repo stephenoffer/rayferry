@@ -17,7 +17,6 @@ from rayferry.meta import (
     Classified,
     FileMeta,
     Kind,
-    MapJob,
     Op,
     OpKind,
     OpResult,
@@ -557,16 +556,14 @@ def test_a_mirrors_deletes_count_as_removed_and_what_stayed_says_why(setup: Setu
     assert plan.queues.meta.popleft() is op
 
 
-@pytest.mark.parametrize("how", ["copy", "stream", "restore", "check", "pack"])
+@pytest.mark.parametrize("how", ["copy", "stream", "restore", "check"])
 def test_what_waits_is_weighed_as_the_ledger_weighs_what_is_not_done(tmp_path: Path,
                                                                      how: str) -> None:
     """Units grow shorter as less waits to be sent than runs, the ledger's work left less the
-    plan's. Weighed otherwise, a pack's small files, a restore or a stream count as running
-    while they wait."""
-    pack = MapJob("rayferry.shards:tar", "fn://rayferry.shards.tar", writes=True, gather="pack",
-                  target=MiB, name="shard") if how == "pack" else None
-    route = replace(ROUTE, caps=replace(S3, multipart=how != "stream"), map=pack,
-                    job={"restore": "restore", "check": "check", "pack": "map"}.get(how, "copy"))
+    plan's. Weighed otherwise, a restore, a file in pieces or a stream counts as running while
+    it waits. (A pack's groups are weighed otherwise on purpose: packer.weight.)"""
+    route = replace(ROUTE, caps=replace(S3, multipart=how != "stream"),
+                    job={"restore": "restore", "check": "check"}.get(how, "copy"))
     state = State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {})
     ledger = Ledger(state)
     plan = Plan(route, cast(Any, None), state, ledger, move=False, verify=False)

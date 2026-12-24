@@ -60,13 +60,15 @@ def op_size(op: Op) -> int:
 
 def weight(op: Op) -> int:
     """An op's share of the work as the ledger weighs it: its files' bytes, each file OP_BYTES
-    more. A piece of a file weighs its bytes, and the first the file's OP_BYTES too; a group
-    weighs each of its files, and a restore its file, which the ledger holds until it is done.
-    Weighed by bytes read and an OP_BYTES an op, a pack of 4-64 KiB files would count four
-    times as much running as waiting from its start, and its units would be the shortest they
-    may be."""
+    more. A piece of a file weighs its bytes, and the first the file's OP_BYTES too; a restore
+    weighs its file, which the ledger holds until it is done. A group weighs its files' bytes
+    and one OP_BYTES, not one a file: what runs then seems more than it is, and its last units
+    are shorter sooner. A unit of a group reads all its files, then writes the archive, and
+    shorter ones keep the card's two directions busy together. Weighed as the ledger weighs
+    it, pack small fell from 79% to 75% of what the hardware allows, and compact small's first
+    seed from over 67% to 64%."""
     if op.members:
-        return sum(m.size for m in op.members) + OP_BYTES * len(op.members)
+        return sum(m.size for m in op.members) + OP_BYTES
     if op.file is None:
         return 0
     if op.end:
