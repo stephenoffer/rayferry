@@ -404,16 +404,20 @@ class Store(SimpleNamespace):
 
     def mpu_part(self, rel: str, upload: str, number: int, offset: int, data: bytes,
                  crc: int | None) -> str:
-        assert offset == sum(len(d) for _, d in self.uploads[upload])
+        """Parts come side by side, in any order, as a store takes them."""
         assert crc is None or crc == google_crc32c.value(data)
-        self.uploads[upload].append((number, data))
+        with self.lock:
+            self.uploads[upload].append((number, offset, data))
         return f"e{number}"
 
     def mpu_complete(self, rel: str, upload: str, parts: Any, attrs: Any, meta: FileMeta,
                      crc: int | None, no_clobber: bool) -> None:
-        got = self.uploads.pop(upload)
-        assert [(n, f"e{n}", len(d)) for n, d in got] == [p[:3] for p in parts]
-        body = b"".join(d for _, d in got)
+        got = sorted(self.uploads.pop(upload))
+        assert [(n, f"e{n}", len(d)) for n, _, d in got] == [p[:3] for p in parts]
+        assert [n for n, _, _ in got] == list(range(1, len(got) + 1))
+        assert [at for _, at, _ in got] == [sum(len(d) for _, _, d in got[:i])
+                                           for i in range(len(got))]
+        body = b"".join(d for _, _, d in got)
         assert meta.size == len(body) and crc in (None, google_crc32c.value(body))
         self.write(rel, body)
 
