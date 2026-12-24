@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import contextlib
 import glob
+import itertools
 import math
 import os
 import posixpath
+import random
 import resource
 import shutil
-import stat
 import sys
 import threading
 import time
@@ -174,24 +175,36 @@ def write_speed(root: str) -> float:
     return 64 * MiB / max(time.monotonic() - started, 1e-3)
 
 
-def read_speed(root: str, looked: int = 1000) -> float | None:
+def read_speed(root: str, walks: int = 32) -> float | None:
     """Bytes/s one sequential read of up to 64 MiB of a file under root reaches, its cached
     pages dropped first: where the disk's read estimate starts, as write_speed's does for
     writes. From a guess of 500 MB/s a node's card was full 12 s into an upload of 35 GB from
-    a disk that read 2.5 GB/s, in tests/sim.py. Of the largest of the first `looked` files
-    found, if one is 16 MiB or more: a smaller one times its opening more than the disk.
-    None if there is none, or it cannot be read."""
-    best, size, seen = "", 0, 0
-    for top, _, names in os.walk(root):
-        for name in names[:max(0, looked - seen)]:
-            path = os.path.join(top, name)
-            with contextlib.suppress(OSError):
-                st = os.stat(path, follow_symlinks=False)  # a link's target may be elsewhere
-                if stat.S_ISREG(st.st_mode) and st.st_size > size:
-                    best, size = path, st.st_size
-        seen += len(names) + 1  # and the folder: a tree of empty ones takes as long to walk
-        if seen >= looked:
-            break
+    a disk that read 2.5 GB/s, in tests/sim.py. Of the largest file found on `walks` random
+    ways down from root, 16 files looked at in each folder on the way: the first 1,000 files
+    of a walk of the tree can all be in one folder of small ones, such as a tree's tiny/ next
+    to its large/. Only if it is 16 MiB or more: a smaller one times its opening more than the
+    disk. None if there is none, or it cannot be read."""
+    rng, best, size = random.Random(0), "", 0
+    listed: dict[str, tuple[list[os.DirEntry[str]], list[str]]] = {}  # each folder listed once
+    for _ in range(walks):
+        top = root
+        for _ in range(32):  # folders down, at most
+            if top not in listed:
+                try:
+                    with os.scandir(top) as found:  # the first 10,000: a folder can hold millions
+                        entries = list(itertools.islice(found, 10_000))
+                    listed[top] = ([e for e in entries if e.is_file(follow_symlinks=False)],
+                                   [e.path for e in entries if e.is_dir(follow_symlinks=False)])
+                except OSError:
+                    listed[top] = ([], [])
+            files, dirs = listed[top]
+            for e in rng.sample(files, min(16, len(files))):
+                with contextlib.suppress(OSError):  # not a link: its target may be elsewhere
+                    if (n := e.stat(follow_symlinks=False).st_size) > size:
+                        best, size = e.path, n
+            if not dirs:
+                break
+            top = rng.choice(dirs)
     if size < 16 * MiB:
         return None
     n = min(size, 64 * MiB)
