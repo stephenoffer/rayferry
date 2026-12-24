@@ -251,7 +251,8 @@ class Plan:
 
     def unsent(self) -> float:
         """The work not yet sent, weighed as the ledger weighs what is not done: a file's bytes,
-        and OP_BYTES more; a large file open, its share of that left to carve."""
+        and OP_BYTES more; a large file open, its share of that left to carve; a group as
+        packer.weight says."""
         q = self.queues
         return (q.weight + self.waiting_bytes + OP_BYTES * len(self.waiting)
                 + sum(lg.remaining * (1 + OP_BYTES / lg.meta.size) for lg in q.open.values())

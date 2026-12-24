@@ -492,7 +492,7 @@ class Queues:
         self.files: list[deque[Op]] = [deque() for _ in LIMITS]
         self.count = [0] * len(LIMITS)
         self.bytes = [0] * len(LIMITS)
-        self.weight = 0  # of the files' ops, as the ledger weighs work (weight)
+        self.weight = 0  # of the files' ops: the sum of weight(op)
         self.meta: deque[Op] = deque()
         self.open: dict[str, Large] = {}
         self._heap: list[tuple[int, str]] = []

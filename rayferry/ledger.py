@@ -160,7 +160,7 @@ class Ledger:
 
     def remaining_fraction(self) -> float:
         total = self.planned_bytes + OP_BYTES * self.planned_files
-        return 1.0 if total <= 0 else max(0.0, 1.0 - self._done() / total)
+        return 1.0 if total <= 0 else self.remaining() / total
 
     def remaining(self) -> float:
         """The work not yet done, in bytes, a file weighing OP_BYTES more."""
