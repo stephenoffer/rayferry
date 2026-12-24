@@ -26,6 +26,7 @@ RANGE, META = 4, 5
 QUEUE_NAMES = ("<64KiB", "<1MiB", "<16MiB", "<256MiB", "parts", "meta")
 NODE_DIMS = ("rx", "tx", "disk_r", "disk_w", "cpu")
 LADDER = tuple(2 ** (i / 4) for i in range(-24, 17))  # 1/64 ... 16, 19% apart
+OP_BYTES = 256 * 1024  # a file's fixed cost, in bytes, when weighing work left
 MIN_PART, MAX_PART = 8 * MiB, 512 * MiB
 MAX_THREADS = 32
 COPY_THREADS = 128  # an op that moves no bytes here only waits on the store's reply
@@ -55,6 +56,22 @@ def op_size(op: Op) -> int:
             op.kind is OpKind.MAP and op.end):  # a part of a line file that convert splits
         return op.end - op.start
     return op.file.size if op.file else 0
+
+
+def weight(op: Op) -> int:
+    """An op's share of the work as the ledger weighs it: its files' bytes, each file OP_BYTES
+    more. A piece of a file weighs its bytes, and the first the file's OP_BYTES too; a group
+    weighs each of its files, and a restore its file, which the ledger holds until it is done.
+    Weighed by bytes read and an OP_BYTES an op, a pack of 4-64 KiB files would count four
+    times as much running as waiting from its start, and its units would be the shortest they
+    may be."""
+    if op.members:
+        return sum(m.size for m in op.members) + OP_BYTES * len(op.members)
+    if op.file is None:
+        return 0
+    if op.end:
+        return op.end - op.start + (OP_BYTES if op.start == 0 else 0)
+    return op.file.size + OP_BYTES
 
 
 def queue_of(size: int) -> int:
@@ -473,6 +490,7 @@ class Queues:
         self.files: list[deque[Op]] = [deque() for _ in LIMITS]
         self.count = [0] * len(LIMITS)
         self.bytes = [0] * len(LIMITS)
+        self.weight = 0  # of the files' ops, as the ledger weighs work (weight)
         self.meta: deque[Op] = deque()
         self.open: dict[str, Large] = {}
         self._heap: list[tuple[int, str]] = []
@@ -485,6 +503,7 @@ class Queues:
         (self.files[q].appendleft if front else self.files[q].append)(op)
         self.count[q] += 1
         self.bytes[q] += size
+        self.weight += weight(op)
 
     def longest_first(self) -> None:
         """Each size class's largest files to the front: the last units then hold the small
@@ -497,7 +516,23 @@ class Queues:
         ops = [self.files[q].popleft() for _ in range(n)]
         self.count[q] -= n
         self.bytes[q] -= sum(op_size(op) for op in ops)
+        self.weight -= sum(weight(op) for op in ops)
         return ops
+
+    def drop(self, rel: str, sizes: Iterable[int]) -> None:
+        """Take a file's ops of these sizes out of the queues: the file ended without them.
+        Only their size classes are looked through, not those of a million small files. A
+        group, whose output may share a name with a source, is left."""
+        for q in {min(queue_of(size), len(LIMITS) - 1) for size in sizes}:
+            files = self.files[q]
+            keep, gone = deque(), []
+            for op in files:
+                (gone if op.file and op.file.rel == rel and not op.members else keep).append(op)
+            if gone:
+                self.files[q] = keep
+                self.count[q] -= len(gone)
+                self.bytes[q] -= sum(op_size(op) for op in gone)
+                self.weight -= sum(weight(op) for op in gone)
 
     def reheap(self, rel: str) -> None:
         large = self.open.get(rel)

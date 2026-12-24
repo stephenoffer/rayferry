@@ -17,6 +17,7 @@ from rayferry.meta import (
     Classified,
     FileMeta,
     Kind,
+    MapJob,
     Op,
     OpKind,
     OpResult,
@@ -24,7 +25,7 @@ from rayferry.meta import (
     Scope,
     Spec,
 )
-from rayferry.packer import Route, op_size
+from rayferry.packer import CHECK_PIECE, OP_BYTES, Route, op_size
 from rayferry.plan import MAX_LOSSES, MAX_TRIES, Plan
 from rayferry.scan import FILTERED
 from rayferry.state import State
@@ -554,3 +555,38 @@ def test_a_mirrors_deletes_count_as_removed_and_what_stayed_says_why(setup: Setu
         ("c", "at the destination: changed")]
     plan.outcome(op, OpResult(0, Outcome.RETRY, "slow down"))
     assert plan.queues.meta.popleft() is op
+
+
+@pytest.mark.parametrize("how", ["copy", "stream", "restore", "check", "pack"])
+def test_what_waits_is_weighed_as_the_ledger_weighs_what_is_not_done(tmp_path: Path,
+                                                                     how: str) -> None:
+    """Units grow shorter as less waits to be sent than runs, the ledger's work left less the
+    plan's. Weighed otherwise, a pack's small files, a restore or a stream count as running
+    while they wait."""
+    pack = MapJob("rayferry.shards:tar", "fn://rayferry.shards.tar", writes=True, gather="pack",
+                  target=MiB, name="shard") if how == "pack" else None
+    route = replace(ROUTE, caps=replace(S3, multipart=how != "stream"), map=pack,
+                    job={"restore": "restore", "check": "check", "pack": "map"}.get(how, "copy"))
+    state = State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {})
+    ledger = Ledger(state)
+    plan = Plan(route, cast(Any, None), state, ledger, move=False, verify=False)
+    plan.add([FileMeta(f"f{i}", 10_000 * i, mtime=1000.0, version="v") for i in range(64)]
+             + [FileMeta("big", 2 * CHECK_PIECE + 1, mtime=1000.0, version="v")])
+    plan.all_listed()
+    assert ledger.remaining() > 0 and plan.unsent() == pytest.approx(ledger.remaining())
+
+
+def test_a_file_in_pieces_that_fails_takes_back_what_they_read_and_sends_no_more(
+        tmp_path: Path) -> None:
+    """Else what it read stays done, what is left of it waits, and the work that runs, the
+    ledger's work left less the plan's, falls by about the whole file."""
+    state = State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {})
+    ledger = Ledger(state)
+    plan = Plan(replace(ROUTE, job="check"), cast(Any, None), state, ledger, move=False,
+                verify=False)
+    plan.add([FileMeta("f", 2 * CHECK_PIECE + 5), FileMeta("g", 5)])  # f's last piece is g's size
+    first, second = plan.queues.take(3, 2)
+    plan.outcome(first, OpResult(0, Outcome.DONE))
+    plan.outcome(second, OpResult(0, Outcome.CHANGED, "it grew"))
+    assert ledger.counts["failed"] == 1 and [op.file.rel for op in queued(plan) if op.file] == ["g"]
+    assert ledger.done_bytes == 0 and ledger.remaining() == plan.unsent() == 5 + OP_BYTES

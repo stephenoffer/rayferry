@@ -13,11 +13,11 @@ import pyarrow.parquet as pq
 
 from rayferry.backends.base import hush, shown
 from rayferry.meta import FileMeta
+from rayferry.packer import OP_BYTES
 from rayferry.scan import FILTERED, ScanInfo
 from rayferry.state import State
 
 log = logging.getLogger("rayferry")
-OP_BYTES = 256 * 1024  # a file's fixed cost, in bytes, when weighing work left
 # Why something was left out that is no loss: it holds no data, or was not asked for.
 NO_DATA = {"symlink", "dir-symlink", "broken-symlink", "fifo", "socket", "device", FILTERED}
 MAX_ROWS = 100_000  # of the timeline: past this, it keeps every other moment
@@ -159,7 +159,8 @@ class Ledger:
 
     def remaining_fraction(self) -> float:
         total = self.planned_bytes + OP_BYTES * self.planned_files
-        return 1.0 if total <= 0 else self.remaining() / total
+        done = self.done_bytes + self.resumed_bytes + OP_BYTES * self.done_files
+        return 1.0 if total <= 0 else max(0.0, 1.0 - done / total)
 
     def remaining(self) -> float:
         """The work not yet done, in bytes, a file weighing OP_BYTES more."""
