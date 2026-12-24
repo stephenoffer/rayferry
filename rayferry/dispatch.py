@@ -745,7 +745,7 @@ class Dispatcher:
                       hard=retrans if dim == "tx" else None,  # what a node resends, it sent
                       blocked=dim in node.blocked, measured=measured.get(dim, 0.0),
                       units=node.users.get(dim, 0), lag=1,
-                      owns=float(node.cpu) if dim == "cpu" else 0.0,
+                      owns=float(node.cores or node.cpu) if dim == "cpu" else 0.0,
                       running=started.get(node.id, {}).get(dim, 0.0))
                 # Past its CPUs only while nothing else of the node's limits the work: with
                 # its card full, more units on 8 CPUs were of tiny files, in slots that units

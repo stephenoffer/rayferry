@@ -381,3 +381,18 @@ def test_a_nodes_cpus_estimate_grows_past_them_while_they_are_not_busy() -> None
     for _ in range(5):
         cpus.tick(grown, sig, measured=31.5, owns=32.0, units=8)
     assert cpus.cap < grown
+
+
+def test_a_nodes_cpus_are_busy_by_how_many_there_are_not_by_the_estimate() -> None:
+    """An 8-CPU node's estimate starts at 90% of them, 7.2. Units that held every CPU and used
+    6.9 used 96% of it: judged against the estimate the CPUs were busy, and it never grew."""
+    sig = Signal()
+    ticks(sig, [1.0] * 12)
+    cpus = Resource(7.2, ceiling=16.0)
+    for _ in range(3):
+        cpus.tick(6.0, sig, measured=6.9, owns=8.0, blocked=True)
+    assert cpus.cap > 8.0
+    full = Resource(7.2, ceiling=16.0)
+    for _ in range(3):
+        full.tick(6.0, sig, measured=7.8, owns=8.0, blocked=True)
+    assert full.cap == 7.2

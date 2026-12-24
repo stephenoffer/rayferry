@@ -174,12 +174,13 @@ class Resource:
                 expected = min(expected, running)
             delivering = max(measured, sum(recent) / len(recent)) >= BINDING * min(old, expected)
         # owns: the most its counter can show, a node's CPUs. A slowdown is this estimate's
-        # only where its counter shows it busy: a pack's ops slowed by a full card had its
+        # only where its counter shows them busy: a pack's ops slowed by a full card had its
         # CPUs' estimate cut from 28.8 to the 12 they used. Under that, units use less than
         # they said, waiting on reads and writes, and it may grow past the CPUs there are, for
         # their shares of it to be smaller: units of a function on 1-16 MB files held all 32
-        # CPUs of a node and used 23 to 29.
-        busy = not owns or sum(recent) / len(recent) >= FULL * min(old, owns)
+        # CPUs of a node and used 23 to 29. Busy by the CPUs, not the estimate: one that
+        # starts at 90% of them held tiny files' copies on 8 CPUs to 6.8 for 13 s.
+        busy = not owns or sum(recent) / len(recent) >= FULL * owns
         cut = sig.congested and not self.cooldown and units > 1 and busy
         if owns:
             delivering = not busy

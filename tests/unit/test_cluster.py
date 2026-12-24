@@ -111,6 +111,18 @@ def test_a_node_with_every_unit_slot_taken_is_held_back_by_estimates_too_low_to_
     assert node.held_back(("rx", "disk_w")) == {"disk_w"}
 
 
+def test_a_node_whose_cpus_are_all_held_is_held_back_by_its_cpu_estimate() -> None:
+    """Eight units of tiny files each asked for their share of an 8-CPU node's estimate, held
+    all 8 CPUs and used 6.8 of them. With no CPU left to hold, no unit was refused for want of
+    one, and the estimate, which sets those shares, stayed put for 12 s."""
+    node = cluster.new_node(cluster.NodeInfo("n", 8, 1e11, ""), None,
+                            cluster.Preflight(ok=True, cpu_limit=8.0, mem_limit=10**11))
+    node.running, node.held = 7, 7.0
+    assert node.held_back(("rx",)) == set()
+    node.running, node.held = 8, 8.0
+    assert node.held_back(("rx",)) == {"cpu"}
+
+
 @pytest.mark.parametrize(("limits", "most"), [
     ({"threads": 4096}, 64), ({"files": 1024}, 924), ({"threads": 8, "files": 64}, 1)])
 def test_a_unit_keeps_to_the_nodes_limits_on_threads_and_files(limits: dict[str, Any],
