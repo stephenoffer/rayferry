@@ -590,3 +590,18 @@ def test_a_file_in_pieces_that_fails_takes_back_what_they_read_and_sends_no_more
     plan.outcome(second, OpResult(0, Outcome.CHANGED, "it grew"))
     assert ledger.counts["failed"] == 1 and [op.file.rel for op in queued(plan) if op.file] == ["g"]
     assert ledger.done_bytes == 0 and ledger.remaining() == plan.unsent() == 5 + OP_BYTES
+
+
+def test_a_file_checked_and_found_different_is_no_longer_work_left(tmp_path: Path) -> None:
+    """Its bytes stay in what was read, but not in what of the plan is done: else a check of
+    files that all differ seems done halfway, and sends its slow units twice from then on."""
+    state = State(Spec(str(tmp_path / "state")), "s3://a", "s3://b", {})
+    ledger = Ledger(state)
+    plan = Plan(replace(ROUTE, job="check"), cast(Any, None), state, ledger, move=False,
+                verify=False)
+    plan.add([FileMeta(rel, 5) for rel in "abc"])
+    [op] = plan.queues.take(0, 1)
+    plan.outcome(op, OpResult(0, Outcome.DONE, "bytes differ"))
+    assert ledger.counts["different"] == 1 and ledger.done_bytes == 5
+    assert ledger.remaining() == plan.unsent() == 2 * (5 + OP_BYTES)
+    assert ledger.remaining_fraction() == 1.0

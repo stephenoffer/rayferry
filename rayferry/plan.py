@@ -516,7 +516,7 @@ class Plan:
     def _checked(self, f: FileMeta, done: list[tuple[int, int, OpResult]]) -> None:
         """The same if all its pieces are; else different, as the first that is says."""
         if why := next((r.detail for _, _, r in done if r.detail), ""):
-            self.ledger.settled(f, "different", why)
+            self.ledger.differs(f, why)
         else:
             self.ledger.counts["same"] += 1
             self.ledger.finished(f)
