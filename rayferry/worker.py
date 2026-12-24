@@ -513,13 +513,18 @@ def _compacted(x: Ctx, op: Op, out: FileMeta, job: MapJob) -> int | None:
         members[0], **dict(job.args)))  # a --level the codec refuses, too
     up = _Upload(x, out, sum(m.size for m in members))
     pool = ThreadPoolExecutor(min(READERS, len(members)))
+
+    def parsed(m: FileMeta) -> Any:  # decoded on its reader's thread, side by side
+        data = _member(x, m)
+        return x.meter.timed(fn, "f", out.type_key, len(data), joining.parse, data, m)
+
     try:
-        ahead = deque(pool.submit(_member, x, m) for m in members[:READERS])
+        ahead = deque(pool.submit(parsed, m) for m in members[:READERS])
         for k, m in enumerate(members):
-            data = ahead.popleft().result()
+            got = ahead.popleft().result()
             if k + READERS < len(members):
-                ahead.append(pool.submit(_member, x, members[k + READERS]))
-            up.write(x.meter.timed(fn, "f", out.type_key, len(data), joining.add, data, m))
+                ahead.append(pool.submit(parsed, members[k + READERS]))
+            up.write(x.meter.timed(fn, "f", out.type_key, 0, joining.put, got, m))
         up.write(x.meter.timed(fn, "f", out.type_key, 0, joining.end))
         return up.commit()
     except PhaseError as err:
@@ -541,9 +546,14 @@ def _compacted(x: Ctx, op: Op, out: FileMeta, job: MapJob) -> int | None:
         raise
 
 
+UPLOADS = 4  # parts of one output sent at once, while the output goes on being made
+
+
 class _Upload:
     """A file whose length is known only once it is made, written as it is made: in parts of a
-    multipart upload once there is more than a part of it, else whole at the end."""
+    multipart upload once there is a part of it, UPLOADS at once behind the making, else whole
+    at the end. Sent one at a time by the thread that joined them, a group of 2,000 Parquet
+    files waited on 36 parts in turn, and took as long as joined whole and written at once."""
 
     def __init__(self, x: Ctx, out: FileMeta, about: int) -> None:
         caps = x.dst.caps
@@ -555,6 +565,8 @@ class _Upload:
         self.held: list[bytes] = []  # made, not yet sent
         self.n = self.sent = 0  # bytes held; bytes sent in parts
         self.parts: list[tuple[int, str, int, int | None]] = []
+        self.sending: deque[Future[tuple[int, str, int, int | None]]] = deque()
+        self.pool: ThreadPoolExecutor | None = None
         self.upload: str | None = None
         self.crc: int | None = 0 if x.unit.verify else None
 
@@ -569,11 +581,14 @@ class _Upload:
             return
         held = b"".join(self.held) if len(self.held) > 1 else self.held[0]
         view, at = memoryview(held), 0
-        while self.n - at >= self.part and len(self.parts) + 1 < self.x.dst.caps.max_parts:
+        while self.n - at >= self.part and self._count() + 1 < self.x.dst.caps.max_parts:
             self._send(bytes(view[at:at + self.part]))  # the last part takes the rest, past
             at += self.part  # the store's most
         rest = held[at:]
         self.held, self.n = ([rest] if rest else []), len(rest)
+
+    def _count(self) -> int:
+        return len(self.parts) + len(self.sending)
 
     def _send(self, data: bytes) -> None:
         x, rel = self.x, self.out.rel
@@ -581,11 +596,20 @@ class _Upload:
             _folders(x, [rel])
             self.upload = x.meter.timed(x.dst, "u", "start", 0, x.dst.mpu_start, rel, self.attrs,
                                         self.out, x.unit.verify)
-        number, crc = len(self.parts) + 1, _crc(data, x.unit.verify)
-        etag = x.meter.timed(x.dst, "w", self.out.type_key, len(data), x.dst.mpu_part, rel,
-                             self.upload, number, self.sent, data, crc)
-        self.parts.append((number, etag, len(data), crc))
+            self.pool = ThreadPoolExecutor(UPLOADS)
+        while len(self.sending) >= UPLOADS:  # what is held waits for a part to go
+            self.parts.append(self.sending.popleft().result())
+        assert self.pool is not None
+        self.sending.append(self.pool.submit(self._part, self.upload, self._count() + 1,
+                                             self.sent, data))
         self.sent += len(data)
+
+    def _part(self, upload: str, number: int, offset: int, data: bytes,
+              ) -> tuple[int, str, int, int | None]:
+        x, crc = self.x, _crc(data, self.x.unit.verify)
+        etag = x.meter.timed(x.dst, "w", self.out.type_key, len(data), x.dst.mpu_part,
+                             self.out.rel, upload, number, offset, data, crc)
+        return number, etag, len(data), crc
 
     def commit(self) -> int | None:
         x, rel, rest = self.x, self.out.rel, b"".join(self.held)
@@ -598,11 +622,23 @@ class _Upload:
             return self.crc
         if rest:
             self._send(rest)
+        while self.sending:
+            self.parts.append(self.sending.popleft().result())
+        self._stop()
         x.meter.timed(x.dst, "u", "finalize", len(self.parts), x.dst.mpu_complete, rel,
                       self.upload, tuple(self.parts), self.attrs, made, self.crc, False)
         return self.crc
 
+    def _stop(self) -> None:
+        if self.pool is not None:
+            self.pool.shutdown(wait=True)
+            self.pool = None
+
     def abort(self) -> None:
+        for sending in self.sending:  # those not begun never are; the rest end, then it goes
+            sending.cancel()
+        self.sending.clear()
+        self._stop()
         if self.upload is not None:
             try:
                 self.x.dst.mpu_abort(self.out.rel, self.upload)

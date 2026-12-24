@@ -149,7 +149,8 @@ def map_job(work: Work) -> MapJob | None:
                   name="part" if gather else "")
 
 
-def requests(op: Op, src: str, dst: str, piped: bool = False, work: Work = Work()) -> list[Req]:
+def requests(op: Op, src: str, dst: str, piped: bool = False, work: Work = Work(),
+             streams: bool = False) -> list[Req]:
     """The requests a worker makes for an op, in order."""
     f, k = op.file, op.kind
     tkey = f.type_key if f else ""
@@ -167,8 +168,8 @@ def requests(op: Op, src: str, dst: str, piped: bool = False, work: Work = Work(
     if k is OpKind.MAP:  # read, the function in the thread, and what it returns written
         if op.members:
             sizes = [m.size for m in op.members]
-            if piped and work.job in ("pack", "compact"):  # its output written as they are
-                # read: a shard's tar, or compact's join, a file at a time
+            if streams:  # its output written as they are read: a shard's tar, or compact's
+                # join, a file at a time
                 return [Req(src, "p", "r", op.members[0].type_key, sum(sizes[i:i + READERS]),
                             keys=int(i == 0), parts=tuple(sizes[i:i + READERS]))
                         for i in range(0, len(sizes), READERS)]
@@ -290,9 +291,10 @@ class Overtime(Exception):
 class World:
     def __init__(self, machines: dict[str, Machine], stores: dict[str, Store], src: str,
                  dst: str, dt: float = 0.02, seed: int = 1, limit: float = 900.0,
-                 piped: bool = False, work: Work = Work()) -> None:
+                 piped: bool = False, work: Work = Work(), streams: bool = False) -> None:
         self.machines, self.stores, self.src, self.dst = machines, stores, src, dst
         self.piped = piped  # reads go to their writes as they arrive, as the route says
+        self.streams = streams  # a group's output is written as its files are read
         self.work = work
         self.t, self.dt, self.deadline = START, dt, START + limit
         self.rng = random.Random(seed)
@@ -635,7 +637,8 @@ class World:
                     th.state, th.finished = DONE, now
                     return
                 th.index, th.op, th.attempt = r.next, r.unit.ops[r.next], 0
-                th.reqs = requests(th.op, self.src, self.dst, self.piped, self.work)
+                th.reqs = requests(th.op, self.src, self.dst, self.piped, self.work,
+                                   self.streams)
                 r.next += 1
                 th.state = TOKEN
             elif s == TOKEN:
@@ -829,8 +832,12 @@ def run(sc: Scenario, state_dir: str, dt: float = 0.02, piped: bool = True,
     route = Route(sc.src, sc.dst, src.network, dst.network, sc.copy, False, False, dst.caps,
                   piped and not sc.copy, job="delete" if sc.purge else job, algos=work.algos,
                   restore=(1, "Standard") if job == "restore" else (0, ""), map=map_job(work))
+    # as worker._gather decides: piped stands for the destination's pipe_to here, and a local
+    # store for one with directories
+    streams = (work.job == "pack" and route.piped) or (
+        work.job == "compact" and dst.caps.multipart and not local)
     world = World(sc.machines, sc.stores, sc.src, sc.dst, dt=dt, limit=sc.limit,
-                  piped=route.piped, work=work, seed=seed)
+                  piped=route.piped, work=work, seed=seed, streams=bool(streams))
     cfg = ScanConfig(overwrite="if-different", run_start=0.0, dst_dirs=local, purge=sc.purge,
                      check=job == "check")
     handler = _Cuts(world)

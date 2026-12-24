@@ -202,9 +202,21 @@ class Joining:
         self.squeeze = _squeezer(CODEC_OF.get(self.codec, "none"), self.level)
 
     def add(self, data: bytes, meta: FileMeta) -> bytes:
+        return self.put(self.parse(data, meta), meta)
+
+    def parse(self, data: bytes, meta: FileMeta) -> Any:
+        """A file's table, or its text without its compression: on any thread, as it is read."""
         if self.ext == ".parquet":
-            return self._table(data, meta)
-        text, parts = _unpack(data, self.codec), []
+            import pyarrow.parquet as pq
+
+            return pq.read_table(pa.BufferReader(data))
+        return _unpack(data, self.codec)
+
+    def put(self, parsed: Any, meta: FileMeta) -> bytes:
+        """What parse() made of a file, joined after those before it."""
+        if self.ext == ".parquet":
+            return self._table(parsed, meta)
+        text, parts = parsed, []
         if self.ext in HEADED:  # each starts with its column names: keep the first file's
             head, _, text = text.partition(b"\n")
             if not self.head:
@@ -228,10 +240,9 @@ class Joining:
             self.writer.close()
         return made + self.out.take()
 
-    def _table(self, data: bytes, meta: FileMeta) -> bytes:
+    def _table(self, t: pa.Table, meta: FileMeta) -> bytes:
         import pyarrow.parquet as pq
 
-        t = pq.read_table(pa.BufferReader(data))
         if self.schema is None:
             if any(pa.types.is_null(f.type) for f in t.schema):
                 raise Whole(f"{meta.rel} has a column of nulls alone")
