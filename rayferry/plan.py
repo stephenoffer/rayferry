@@ -16,7 +16,7 @@ import pyarrow as pa
 
 from rayferry.backends.base import CHANGED, MISREAD, UNVERSIONED, Backend, GiB, put_on_write
 from rayferry.crc import crc32c_combine
-from rayferry.ledger import OP_BYTES, Ledger, Rows
+from rayferry.ledger import Ledger, Rows
 from rayferry.maps import parts
 from rayferry.meta import (
     AGAIN,
@@ -36,11 +36,13 @@ from rayferry.packer import (
     LIMITS,
     MAP_MOST,
     MAPS,
+    OP_BYTES,
     Large,
     Queues,
     Route,
     footprint,
     part_size,
+    weight,
 )
 from rayferry.roots import local_root
 from rayferry.shards import Group, compact_groups, pack_groups
@@ -248,10 +250,13 @@ class Plan:
             self.ordered = True
 
     def unsent(self) -> float:
-        """The work not yet sent, weighed as the ledger weighs what is not done."""
+        """The work not yet sent, weighed as the ledger weighs what is not done: a file's bytes,
+        and OP_BYTES more; a large file open, its share of that left to carve; a group as
+        packer.weight says."""
         q = self.queues
-        return sum(q.bytes) + OP_BYTES * sum(q.count) + self.waiting_bytes + sum(
-            large.remaining for large in q.open.values())
+        return (q.weight + self.waiting_bytes + OP_BYTES * len(self.waiting)
+                + sum(lg.remaining * (1 + OP_BYTES / lg.meta.size) for lg in q.open.values())
+                + sum(map(weight, self.streams)) + sum(f.size + OP_BYTES for *_, f in self.lookups))
 
     def _add_large(self, f: FileMeta) -> None:
         old = self.state.uploads.get(f.rel)
@@ -407,11 +412,25 @@ class Plan:
             if self._again(f, r.detail, op.part if mapping else op.start // CHECK_PIECE, o):
                 self.queues.push(op, front=not mapping)
             else:
-                del self.pieces[f.rel]
+                self._unpiece(op, done)
         else:
-            del self.pieces[f.rel]
+            self._unpiece(op, done)
             why = "changed as it was read" if o is Outcome.CHANGED else r.detail
             self.ledger.settled(f, "failed" if o is Outcome.CHANGED else o.value, why)
+
+    def _unpiece(self, op: Op, done: list[tuple[int, int, OpResult]]) -> None:
+        """A file that ends without all its pieces: what they read no longer counts as done,
+        and those still queued are not sent. Settled, it leaves the ledger's work; were its
+        pieces done left in what was, and the rest in what waits, a hash of 20 GiB files, one
+        of which changed halfway, would take 20 GiB from what runs, and its last units would
+        not be shorter."""
+        f = op.file
+        assert f is not None
+        del self.pieces[f.rel]
+        self.ledger.moved(-sum(end - start for start, end, _ in done))
+        step = self.route.map.split if op.kind is OpKind.MAP and self.route.map else CHECK_PIECE
+        if f.size > step:  # others may wait: of a piece's size, or of the last one's
+            self.queues.drop(f.rel, {step, f.size - (f.size - 1) // step * step})
 
     def _restored(self, op: Op, r: OpResult) -> None:
         """Asked for now, or already; or tried again, or failed."""
@@ -498,7 +517,7 @@ class Plan:
     def _checked(self, f: FileMeta, done: list[tuple[int, int, OpResult]]) -> None:
         """The same if all its pieces are; else different, as the first that is says."""
         if why := next((r.detail for _, _, r in done if r.detail), ""):
-            self.ledger.settled(f, "different", why)
+            self.ledger.differs(f, why)
         else:
             self.ledger.counts["same"] += 1
             self.ledger.finished(f)

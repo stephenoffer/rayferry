@@ -13,11 +13,11 @@ import pyarrow.parquet as pq
 
 from rayferry.backends.base import hush, shown
 from rayferry.meta import FileMeta
+from rayferry.packer import OP_BYTES
 from rayferry.scan import FILTERED, ScanInfo
 from rayferry.state import State
 
 log = logging.getLogger("rayferry")
-OP_BYTES = 256 * 1024  # a file's fixed cost, in bytes, when weighing work left
 # Why something was left out that is no loss: it holds no data, or was not asked for.
 NO_DATA = {"symlink", "dir-symlink", "broken-symlink", "fifo", "socket", "device", FILTERED}
 MAX_ROWS = 100_000  # of the timeline: past this, it keeps every other moment
@@ -68,6 +68,7 @@ class Ledger:
         self.done_files = self.done_bytes = 0
         self.verified = 0  # files done that the destination compared with a CRC32C
         self.resumed_bytes = 0  # sent by earlier attempts, in uploads this one goes on with
+        self.read_out = 0  # done bytes of files read that then left the plan: different
         self.selected = 0  # files found that the filters select, copied or not
         self.counts: dict[str, int] = {"same": 0, "skipped": 0, "vanished": 0, "failed": 0,
                                        "special": 0, "listed": 0, "deleted": 0, "removed": 0,
@@ -163,9 +164,18 @@ class Ledger:
 
     def remaining(self) -> float:
         """The work not yet done, in bytes, a file weighing OP_BYTES more."""
-        total = self.planned_bytes + OP_BYTES * self.planned_files
-        done = self.done_bytes + self.resumed_bytes + OP_BYTES * self.done_files
-        return max(0.0, total - done)
+        return max(0.0, self.planned_bytes + OP_BYTES * self.planned_files - self._done())
+
+    def _done(self) -> int:
+        """The planned work done. Not a checked file found different: it left the plan, and
+        were its bytes still done, a check of files that all differ would seem done halfway,
+        and its slow units would be sent twice from then on."""
+        return self.done_bytes - self.read_out + self.resumed_bytes + OP_BYTES * self.done_files
+
+    def differs(self, f: FileMeta, why: str) -> None:
+        """A file checked, read, and different: no longer work to do, its bytes still read."""
+        self.settled(f, "different", why)
+        self.read_out += f.size
 
     def timeline(self, t: float, nodes: dict[str, Any], endpoints: dict[str, Any],
                  used: dict[str, float], users: dict[str, int]) -> None:
