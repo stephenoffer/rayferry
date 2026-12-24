@@ -60,6 +60,7 @@ from rayferry.packer import (
     LIMITS,
     MAP_MOST,
     MAP_RANGE,
+    MIN_PART,
     PIPED_FROM,
     READERS,
     STREAM_CHUNK,
@@ -468,20 +469,127 @@ def _gather(i: int, op: Op, out: FileMeta, x: Ctx, job: MapJob) -> OpResult:
             return OpResult(i, Outcome.SKIPPED)
     if job.gather == "pack" and x.dst.caps.pipe_to:
         crc = _tar_piped(x, op, out, job)
+    elif job.gather == "compact" and x.dst.caps.multipart and not x.dst.caps.dirs:
+        crc = _compacted(x, op, out, job)
     else:
-        with ThreadPoolExecutor(min(READERS, len(op.members))) as pool:
-            datas = list(pool.map(lambda m: _member(x, m), op.members))
-        fn = maps.Function(job)
-        got = x.meter.timed(fn, "f", out.type_key, out.size, fn, datas, list(op.members))
-        body = bytes(got)
-        crc = _crc(body, x.unit.verify)
-        _folders(x, [out.rel])
-        made = replace(out, size=len(body), crc32c=crc, version=None, sparse=False)
-        x.meter.timed(x.dst, "w", out.type_key, len(body), x.dst.write, out.rel, body,
-                      {**named_type(out.rel), **x.put}, made, False, crc)
+        crc = _gathered(x, op, out, job)
     if numbered is not None:
         return _replaced(i, Outcome.DONE, out, x, found, last, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", out.rel),))
+
+
+def _gathered(x: Ctx, op: Op, out: FileMeta, job: MapJob) -> int | None:
+    """A group's output made from all its files, read READERS at a time, then written whole.
+    Returns its CRC32C, if the unit keeps them."""
+    with ThreadPoolExecutor(min(READERS, len(op.members))) as pool:
+        datas = list(pool.map(lambda m: _member(x, m), op.members))
+    fn = maps.Function(job)
+    got = x.meter.timed(fn, "f", out.type_key, out.size, fn, datas, list(op.members))
+    body = bytes(got)
+    crc = _crc(body, x.unit.verify)
+    _folders(x, [out.rel])
+    made = replace(out, size=len(body), crc32c=crc, version=None, sparse=False)
+    x.meter.timed(x.dst, "w", out.type_key, len(body), x.dst.write, out.rel, body,
+                  {**named_type(out.rel), **x.put}, made, False, crc)
+    return crc
+
+
+def _compacted(x: Ctx, op: Op, out: FileMeta, job: MapJob) -> int | None:
+    """rayferry compact's output, as _gathered makes it, written as its files are read: READERS
+    at a time and in order, joined a file at a time (shards.Joining), and sent in parts of a
+    multipart upload once there is more than a part of it. Read whole and only then written, a
+    node's card carried the reads and the writes in turn, the units side by side reading
+    together and then writing together, as rayferry pack's did before _tar_piped. Parquet files
+    that can't be joined a file at a time are joined whole, read again. Returns the output's
+    CRC32C, if the unit keeps them."""
+    members = op.members
+    fn = maps.Function(job)  # the join's own failures are the group's, as when joined whole
+    joining = shards.Joining(members[0], **dict(job.args))
+    up = _Upload(x, out, sum(m.size for m in members))
+    pool = ThreadPoolExecutor(min(READERS, len(members)))
+    try:
+        ahead = deque(pool.submit(_member, x, m) for m in members[:READERS])
+        for k, m in enumerate(members):
+            data = ahead.popleft().result()
+            if k + READERS < len(members):
+                ahead.append(pool.submit(_member, x, members[k + READERS]))
+            up.write(x.meter.timed(fn, "f", out.type_key, len(data), joining.add, data, m))
+        up.write(x.meter.timed(fn, "f", out.type_key, 0, joining.end))
+        return up.commit()
+    except PhaseError as err:
+        up.abort()
+        if not isinstance(err.__cause__, shards.Whole):
+            raise
+    except BaseException:
+        up.abort()
+        raise
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return _gathered(x, op, out, job)
+
+
+class _Upload:
+    """A file whose length is known only once it is made, written as it is made: in parts of a
+    multipart upload once there is more than a part of it, else whole at the end."""
+
+    def __init__(self, x: Ctx, out: FileMeta, about: int) -> None:
+        caps = x.dst.caps
+        self.x, self.out = x, out
+        self.attrs = {**named_type(out.rel), **x.put}
+        # Parts of MIN_PART, or more if twice what its files hold would take too many.
+        self.part = min(caps.max_part,
+                        max(caps.min_part, MIN_PART, -(-2 * about // caps.max_parts)))
+        self.held: list[bytes] = []  # made, not yet sent
+        self.n = self.sent = 0  # bytes held; bytes sent in parts
+        self.parts: list[tuple[int, str, int, int | None]] = []
+        self.upload: str | None = None
+        self.crc: int | None = 0 if x.unit.verify else None
+
+    def write(self, data: bytes) -> None:
+        if not data:
+            return
+        if self.crc is not None:
+            self.crc = google_crc32c.extend(self.crc, data)
+        self.held.append(data)
+        self.n += len(data)
+        while self.n >= self.part and len(self.parts) + 1 < self.x.dst.caps.max_parts:
+            held = b"".join(self.held)  # the last part takes the rest, past the store's most
+            self._send(held[:self.part])
+            rest = held[self.part:]
+            self.held, self.n = ([rest] if rest else []), len(rest)
+
+    def _send(self, data: bytes) -> None:
+        x, rel = self.x, self.out.rel
+        if self.upload is None:
+            _folders(x, [rel])
+            self.upload = x.meter.timed(x.dst, "u", "start", 0, x.dst.mpu_start, rel, self.attrs,
+                                        self.out, x.unit.verify)
+        number, crc = len(self.parts) + 1, _crc(data, x.unit.verify)
+        etag = x.meter.timed(x.dst, "w", self.out.type_key, len(data), x.dst.mpu_part, rel,
+                             self.upload, number, self.sent, data, crc)
+        self.parts.append((number, etag, len(data), crc))
+        self.sent += len(data)
+
+    def commit(self) -> int | None:
+        x, rel, rest = self.x, self.out.rel, b"".join(self.held)
+        made = replace(self.out, size=self.sent + len(rest), crc32c=self.crc, version=None,
+                       sparse=False)
+        if self.upload is None:
+            _folders(x, [rel])
+            x.meter.timed(x.dst, "w", self.out.type_key, len(rest), x.dst.write, rel, rest,
+                          self.attrs, made, False, self.crc)
+            return self.crc
+        if rest:
+            self._send(rest)
+        x.meter.timed(x.dst, "u", "finalize", len(self.parts), x.dst.mpu_complete, rel,
+                      self.upload, tuple(self.parts), self.attrs, made, self.crc, False)
+        return self.crc
+
+    def abort(self) -> None:
+        if self.upload is not None:
+            with contextlib.suppress(Exception):
+                self.x.dst.mpu_abort(self.out.rel, self.upload)
+            self.upload = None
 
 
 def _tar_piped(x: Ctx, op: Op, out: FileMeta, job: MapJob) -> int | None:

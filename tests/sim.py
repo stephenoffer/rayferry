@@ -167,7 +167,8 @@ def requests(op: Op, src: str, dst: str, piped: bool = False, work: Work = Work(
     if k is OpKind.MAP:  # read, the function in the thread, and what it returns written
         if op.members:
             sizes = [m.size for m in op.members]
-            if piped and work.job == "pack":  # its shard written as they are read: one write
+            if piped and work.job in ("pack", "compact"):  # its output written as they are
+                # read: a shard's tar, or compact's join, a file at a time
                 return [Req(src, "p", "r", op.members[0].type_key, sum(sizes[i:i + READERS]),
                             keys=int(i == 0), parts=tuple(sizes[i:i + READERS]))
                         for i in range(0, len(sizes), READERS)]
@@ -423,7 +424,8 @@ class World:
             return 0.001 + req.size * self.work.fn_cpu, 0.0
         if req.side == "p":
             r, w = (self.cpu_split(one) for one in halves(req, self.dst))
-            return r[0] + w[0], r[1] + w[1]
+            joined = req.size * self.work.fn_cpu if self.work.job == "compact" else 0.0
+            return r[0] + w[0] + joined, r[1] + w[1]  # compact joins each file as it comes
         p = PRIORS[endpoint_kind(req.ep)][req.side]
         return max(1, len(req.parts)) * p.c0, p.c1 + (self.work.digest if "#" in req.tkey else 0)
 

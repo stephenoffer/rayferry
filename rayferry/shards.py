@@ -9,14 +9,17 @@ or one kind of line file in one compression.
 
 from __future__ import annotations
 
+import bz2
 import hashlib
 import io
+import lzma
 import re
 import tarfile
 import zipfile
+import zlib
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import IO
+from typing import IO, Any
 
 import pyarrow as pa
 
@@ -28,6 +31,7 @@ from rayferry.meta import FileMeta
 GROUP_FILES = 10_000  # most files in one output: its op reads them all
 END = 2 * tarfile.BLOCKSIZE  # a tar ends with two empty blocks
 JOINS = (".parquet", *LINED, ".txt", ".log")  # what compact joins
+ROW_GROUP = 1024 * 1024  # rows in a joined Parquet file's row groups: pyarrow's own default
 ARCHIVES = (".tar", ".tgz", ".zip")  # what unpack reads; .tar also gzipped, zstd'd and so on
 CODEC_OF = {ext: name for name, ext in CODECS.items() if ext}  # .gz -> gzip
 # compact's outputs without --replace: folder/name-NNNNN-<8 hex digits of its files><kind>
@@ -164,37 +168,177 @@ def join(datas: Sequence[bytes], metas: Sequence[FileMeta], compression: str = "
          level: str = "") -> bytes:
     """Files of one kind as one: Parquet tables one after another, with columns that must
     match; or the lines of line files, a CSV's first line once, compressed as they were."""
-    ext, codec = kind_of(metas[0].rel)
-    lvl = int(level) if level else None
-    if ext == ".parquet":
+    joining = Joining(metas[0], compression, level)
+    try:
+        made = [joining.add(d, m) for d, m in zip(datas, metas, strict=True)]
+        return b"".join([*made, joining.end()])
+    except Whole:
+        return _tables(datas, metas, compression, level)
+
+
+class Whole(Exception):
+    """Parquet files that can't be joined a file at a time: the first has a column of nulls
+    alone, whose type a later file decides, or a later file changes a column's type or whether
+    it may hold nulls. join() then joins them whole."""
+
+
+class Joining:
+    """join(), a file at a time, so that rayferry compact writes its output as its files are
+    read: add() takes each file in order and returns the output's bytes made so far, and end()
+    the rest. Parquet row groups are of ROW_GROUP rows, as when joined whole."""
+
+    def __init__(self, first: FileMeta, compression: str = "", level: str = "") -> None:
+        self.first = first
+        self.ext, self.codec = kind_of(first.rel)
+        self.compression = compression or "snappy"
+        self.level = int(level) if level else None
+        self.out = _Taken()
+        self.writer: Any = None  # a Parquet file's, once its first file is read
+        self.schema: pa.Schema | None = None
+        self.held: list[pa.Table] = []  # rows not yet written: fewer than a row group
+        self.rows = 0
+        self.head = b""  # a CSV's or TSV's first line
+        self.squeeze = _squeezer(CODEC_OF.get(self.codec, "none"), self.level)
+
+    def add(self, data: bytes, meta: FileMeta) -> bytes:
+        if self.ext == ".parquet":
+            return self._table(data, meta)
+        text, parts = _unpack(data, self.codec), []
+        if self.ext in HEADED:  # each starts with its column names: keep the first file's
+            head, _, text = text.partition(b"\n")
+            if not self.head:
+                self.head = head
+                parts.append(head + b"\n")
+            elif head.rstrip(b"\r") != self.head.rstrip(b"\r"):
+                raise ValueError(f"{meta.rel} has other columns than {self.first.rel}")
+        parts.append(text)
+        if text and not text.endswith(b"\n"):
+            parts.append(b"\n")
+        return self.squeeze.compress(b"".join(parts))
+
+    def end(self) -> bytes:
+        if self.ext != ".parquet":
+            return self.squeeze.flush()
+        made = self._groups(1)  # the last rows' row group, then the footer
+        if self.writer is not None:
+            self.writer.close()
+        return made + self.out.take()
+
+    def _table(self, data: bytes, meta: FileMeta) -> bytes:
         import pyarrow.parquet as pq
 
-        tables = [pq.read_table(pa.BufferReader(d)) for d in datas]
-        for t, m in zip(tables[1:], metas[1:], strict=True):
-            if sorted(t.column_names) != sorted(tables[0].column_names):
-                raise ValueError(f"{m.rel} has other columns than {metas[0].rel}")
-        try:  # in any order, and a column of nulls alone takes the others' type
-            table = pa.concat_tables(tables, promote_options="default")
-        except (pa.ArrowInvalid, pa.ArrowTypeError) as exc:
-            raise ValueError(f"{metas[0].rel} and the files after it have columns of other "
-                             f"types: {exc}") from exc
-        sink = pa.BufferOutputStream()
-        pq.write_table(table, sink, compression=compression or "snappy", compression_level=lvl)
-        return sink.getvalue().to_pybytes()
-    out, first = io.BytesIO(), b""
-    for data, m in zip(datas, metas, strict=True):
-        text = _unpack(data, codec)
-        if ext in HEADED:  # each starts with its column names: keep the first file's
-            head, _, text = text.partition(b"\n")
-            if not first:
-                first = head
-                out.write(head + b"\n")
-            elif head.rstrip(b"\r") != first.rstrip(b"\r"):
-                raise ValueError(f"{m.rel} has other columns than {metas[0].rel}")
-        out.write(text)
-        if text and not text.endswith(b"\n"):
-            out.write(b"\n")
-    return _pack(out.getvalue(), CODEC_OF.get(codec, "none"), lvl)
+        t = pq.read_table(pa.BufferReader(data))
+        if self.schema is None:
+            if any(pa.types.is_null(f.type) for f in t.schema):
+                raise Whole(f"{meta.rel} has a column of nulls alone")
+            self.schema = t.schema
+            self.writer = pq.ParquetWriter(self.out, t.schema, compression=self.compression,
+                                           compression_level=self.level)
+        else:
+            if sorted(t.column_names) != sorted(self.schema.names):
+                raise ValueError(f"{meta.rel} has other columns than {self.first.rel}")
+            t = t.select(self.schema.names)
+            if not t.schema.equals(self.schema, check_metadata=True):
+                if not t.schema.equals(self.schema):  # more than its metadata
+                    try:  # a column of nulls alone takes the others' type, as when joined whole
+                        joined = pa.unify_schemas([self.schema, t.schema],
+                                                  promote_options="default")
+                    except (pa.ArrowInvalid, pa.ArrowTypeError) as exc:
+                        raise ValueError(f"{self.first.rel} and the files after it have "
+                                         f"columns of other types: {exc}") from exc
+                    if not joined.equals(self.schema):
+                        raise Whole(f"{meta.rel} changes the columns of {self.first.rel}")
+                t = t.cast(self.schema)
+        self.held.append(t)
+        self.rows += t.num_rows
+        return self._groups(ROW_GROUP)
+
+    def _groups(self, least: int) -> bytes:
+        """Each row group held, of ROW_GROUP rows, written; and at the end, from least=1, the
+        rest."""
+        while self.rows >= least and self.held:
+            table = pa.concat_tables(self.held)
+            n = min(ROW_GROUP, self.rows)
+            self.writer.write_table(table.slice(0, n), row_group_size=ROW_GROUP)
+            rest = table.slice(n)
+            self.held, self.rows = ([rest] if rest.num_rows else []), rest.num_rows
+        return self.out.take()
+
+
+def _tables(datas: Sequence[bytes], metas: Sequence[FileMeta], compression: str,
+            level: str) -> bytes:
+    """Parquet files joined whole: what Joining can't join a file at a time."""
+    import pyarrow.parquet as pq
+
+    tables = [pq.read_table(pa.BufferReader(d)) for d in datas]
+    for t, m in zip(tables[1:], metas[1:], strict=True):
+        if sorted(t.column_names) != sorted(tables[0].column_names):
+            raise ValueError(f"{m.rel} has other columns than {metas[0].rel}")
+    try:  # in any order, and a column of nulls alone takes the others' type
+        table = pa.concat_tables(tables, promote_options="default")
+    except (pa.ArrowInvalid, pa.ArrowTypeError) as exc:
+        raise ValueError(f"{metas[0].rel} and the files after it have columns of other "
+                         f"types: {exc}") from exc
+    sink = pa.BufferOutputStream()
+    pq.write_table(table, sink, compression=compression or "snappy",
+                   compression_level=int(level) if level else None, row_group_size=ROW_GROUP)
+    return sink.getvalue().to_pybytes()
+
+
+class _Taken(io.RawIOBase):
+    """Where a Parquet writer writes: what it wrote since take() was last called."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.parts: list[bytes] = []
+        self.n = 0
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, b: Any) -> int:
+        data = bytes(b)
+        self.parts.append(data)
+        self.n += len(data)
+        return len(data)
+
+    def tell(self) -> int:
+        return self.n
+
+    def take(self) -> bytes:
+        out = b"".join(self.parts)
+        self.parts.clear()
+        return out
+
+
+class _Kept:
+    """No compression, as it comes; or one with no compressor a piece at a time here (Arrow's:
+    zstd, lz4, brotli), all of it at the end."""
+
+    def __init__(self, codec: str, level: int | None) -> None:
+        self.codec, self.level, self.parts = codec, level, list[bytes]()
+
+    def compress(self, data: bytes) -> bytes:
+        if self.codec == "none":
+            return data
+        self.parts.append(data)
+        return b""
+
+    def flush(self) -> bytes:
+        return b"" if self.codec == "none" else _pack(b"".join(self.parts), self.codec,
+                                                      self.level)
+
+
+def _squeezer(codec: str, level: int | None) -> Any:
+    """A compressor of codec that takes its data a piece at a time: compress() and flush(), at
+    _pack's levels."""
+    if codec == "gzip":
+        return zlib.compressobj(6 if level is None else level, zlib.DEFLATED, 31)
+    if codec == "bz2":
+        return bz2.BZ2Compressor(9 if level is None else level)
+    if codec == "xz":
+        return lzma.LZMACompressor(preset=6 if level is None else level)
+    return _Kept(codec, level)
 
 
 def unpack(data: bytes, meta: FileMeta) -> list[tuple[str, bytes]]:

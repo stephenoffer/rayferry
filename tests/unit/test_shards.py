@@ -171,6 +171,115 @@ def test_line_files_are_joined_a_line_each_and_a_csv_header_once() -> None:
         join([b"id,n\n1,a\n", b"id,m\n2,b\n"], csvs[:2])
 
 
+def row_groups(data: bytes) -> list[int]:
+    f = pq.ParquetFile(pa.BufferReader(data))
+    return [f.metadata.row_group(i).num_rows for i in range(f.metadata.num_row_groups)]
+
+
+def test_parquet_joined_a_file_at_a_time_is_as_joined_whole(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same rows, columns and row groups: each of ROW_GROUP rows, whatever the files'.
+    A later file's column of nulls alone takes the first's type, and one whose metadata
+    differs is joined; where the first file's column is of nulls alone, or a later file lets
+    a column hold nulls that the first doesn't, they're joined whole."""
+    monkeypatch.setattr(shards, "ROW_GROUP", 5)
+    a = pa.table({"x": list(range(7)), "y": [str(i) for i in range(7)]})
+    b = pa.table({"y": ["b"] * 4, "x": list(range(4))}).replace_schema_metadata({"k": "v"})
+    c = pa.table({"x": [9, 9], "y": pa.nulls(2)})
+    metas = files(("a.parquet", 1), ("b.parquet", 1), ("c.parquet", 1))
+    for tables in ([a, b, c], [a, a, a]):
+        datas = [parquet(t) for t in tables]
+        out, whole = join(datas, metas), shards._tables(datas, metas, "", "")
+        assert pq.read_table(pa.BufferReader(out)).equals(pq.read_table(pa.BufferReader(whole)))
+        want = [5, 5, 3] if tables[1] is b else [5, 5, 5, 5, 1]
+        assert row_groups(out) == row_groups(whole) == want
+    nulls = pa.table({"x": [1], "y": pa.nulls(1)})
+    held = pa.table({"x": pa.array([1], pa.int64()), "y": ["s"]}).cast(
+        pa.schema([pa.field("x", pa.int64(), nullable=False), pa.field("y", pa.string())]))
+    for first, then in ((nulls, a), (held, a)):
+        with pytest.raises(shards.Whole):
+            joining = shards.Joining(metas[0])
+            for t, m in zip((first, then), metas, strict=False):
+                joining.add(parquet(t), m)
+        got = pq.read_table(pa.BufferReader(join([parquet(first), parquet(then)], metas[:2])))
+        assert got.num_rows == 1 + a.num_rows and got.schema.field("y").type == pa.string()
+
+
+@pytest.mark.parametrize("codec", ["", ".gz", ".bz2", ".xz", ".zst", ".lz4"])
+def test_line_files_joined_a_file_at_a_time_decompress_to_their_lines(codec: str) -> None:
+    """Each compression joined a file at a time, or kept and packed at the end, reads back as
+    the files' lines one after another."""
+    from rayferry.formats import _pack, _unpack
+
+    name = shards.CODEC_OF.get(codec, "none")
+    texts = [b'{"a": 1}\n{"a": 2}', b'{"a": 3}\n', b"", b'{"a": 4}\n']
+    metas = files(*((f"{i}.jsonl{codec}", 1) for i in range(len(texts))))
+    out = join([_pack(t, name, None) for t in texts], metas)
+    assert _unpack(out, codec) == b'{"a": 1}\n{"a": 2}\n{"a": 3}\n{"a": 4}\n'
+    joining = shards.Joining(metas[0])
+    made = [joining.add(_pack(t, name, None), m) for t, m in zip(texts, metas, strict=True)]
+    assert _unpack(b"".join([*made, joining.end()]), codec) == _unpack(out, codec)
+
+
+def big(i: int, n: int = MiB) -> bytes:
+    """A line file of about n bytes that compresses little."""
+    rows = [f'{{"i": {i}, "r": "{random.Random(i * 7919 + k).getrandbits(400):x}"}}'
+            for k in range(n // 120)]
+    return ("\n".join(rows) + "\n").encode()
+
+
+@pytest.mark.parametrize("verify", [False, True])
+def test_a_compact_output_is_sent_in_parts_as_its_files_are_read(verify: bool) -> None:
+    """Bytes as joined whole, in parts of MIN_PART but the last, begun long before the last
+    file is read: READERS ahead of those joined, as for a shard."""
+    from rayferry.packer import MIN_PART
+
+    found = files(*((f"d/{i:03d}.jsonl", 0) for i in range(40)))
+    src = Store({m.rel: big(i) for i, m in enumerate(found)})
+    found = [replace(m, size=len(src.data[m.rel])) for m in found]
+    dst = Store({})
+    dst.src = src
+    [g] = compact_groups(found, GiB, "part")
+    op = Op(OpKind.MAP, FileMeta(g.rel, sum(m.size for m in found), mtime=1000.0),
+            members=g.members)
+    [r] = run(COMPACT, [op], src, dst, verify=verify)
+    want = join([src.data[m.rel] for m in g.members], g.members)
+    assert r.outcome is Outcome.DONE and dst.data == {g.rel: want} and src.reads == len(found)
+    assert r.crc32c == (google_crc32c.value(want) if verify else None)
+    assert len(want) > 3 * MIN_PART and not getattr(dst, "uploads", {})
+    assert dst.began is not None and dst.began <= 2 * MIN_PART // MiB + READERS < len(found)
+
+
+def test_a_compact_output_that_fails_part_way_is_given_up() -> None:
+    """A later file of other columns fails the group as joined whole, and the parts sent go."""
+    found = files(*((f"d/{i:03d}.csv", 0) for i in range(30)))
+    datas = {m.rel: b"id,r\n" + big(i) for i, m in enumerate(found)}
+    datas[found[-1].rel] = b"id,s\n1,2\n"
+    src, dst = Store(datas), Store({})
+    found = [replace(m, size=len(datas[m.rel])) for m in found]
+    [g] = compact_groups(found, GiB, "part")
+    op = Op(OpKind.MAP, FileMeta(g.rel, sum(m.size for m in found), mtime=1000.0),
+            members=g.members)
+    [r] = run(COMPACT, [op], src, dst)
+    assert r.outcome is Outcome.FAILED and "has other columns than" in r.detail
+    assert dst.data == {} and len(dst.aborted) == 1 and dst.aborted[0]
+
+
+def test_parquet_a_group_cant_join_a_file_at_a_time_is_read_again_and_joined_whole() -> None:
+    first, then = pa.table({"x": [1], "y": pa.nulls(1)}), pa.table({"x": [2], "y": ["b"]})
+    found = files(("d/a.parquet", 0), ("d/b.parquet", 0))
+    datas = {found[0].rel: parquet(first), found[1].rel: parquet(then)}
+    found = [replace(m, size=len(datas[m.rel])) for m in found]
+    src, dst = Store(datas), Store({})
+    [g] = compact_groups(found, GiB, "part")
+    op = Op(OpKind.MAP, FileMeta(g.rel, sum(m.size for m in found), mtime=1000.0),
+            members=g.members)
+    [r] = run(COMPACT, [op], src, dst)
+    assert r.outcome is Outcome.DONE and src.reads == 2 * len(found)
+    got = pq.read_table(pa.BufferReader(dst.data[g.rel]))
+    assert got.column("y").to_pylist() == [None, "b"] and got.schema.field("y").type == pa.string()
+
+
 def archive(kind: str, members: dict[str, bytes]) -> bytes:
     if kind == "tar.zst":
         return pa.Codec("zstd").compress(archive("tar", members), asbytes=True)
@@ -242,6 +351,29 @@ class Store(SimpleNamespace):
     def write(self, rel: str, data: bytes, *_: Any) -> None:
         with self.lock:
             self.data[rel] = data
+
+    def mpu_start(self, rel: str, *_: Any) -> str:
+        self.uploads = {**getattr(self, "uploads", {}), "u1": []}
+        self.began = self.src.reads if self.src is not None else None
+        return "u1"
+
+    def mpu_part(self, rel: str, upload: str, number: int, offset: int, data: bytes,
+                 crc: int | None) -> str:
+        assert offset == sum(len(d) for _, d in self.uploads[upload])
+        assert crc is None or crc == google_crc32c.value(data)
+        self.uploads[upload].append((number, data))
+        return f"e{number}"
+
+    def mpu_complete(self, rel: str, upload: str, parts: Any, attrs: Any, meta: FileMeta,
+                     crc: int | None, no_clobber: bool) -> None:
+        got = self.uploads.pop(upload)
+        assert [(n, f"e{n}", len(d)) for n, d in got] == [p[:3] for p in parts]
+        body = b"".join(d for _, d in got)
+        assert meta.size == len(body) and crc in (None, google_crc32c.value(body))
+        self.write(rel, body)
+
+    def mpu_abort(self, rel: str, upload: str) -> None:
+        self.aborted = [*getattr(self, "aborted", []), self.uploads.pop(upload)]
 
     def write_from(self, rel: str, body: Any, *_: Any) -> None:
         """Nothing lands unless every byte came, as from a store. began: the reads of `src`
