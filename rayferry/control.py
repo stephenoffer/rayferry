@@ -56,6 +56,7 @@ class Signal:
     _observed: float = 0.0
     _predicted: float = 0.0
     _ops: float = 0.0
+    last: float = 0.0  # ops seen in the last tick
 
     def add(self, observed: float, predicted: float, ops: float) -> None:
         self._observed += observed
@@ -71,6 +72,7 @@ class Signal:
         if self.started:  # every tick, data or not, so the window is a minute of time
             self.lows.append(self.short)
         self.recent = self.recent * (1 - SHORT) + self._ops
+        self.last = self._ops
         self.warm = self.warm + 1 if self.ready else 0
         self._observed = self._predicted = self._ops = 0.0
 
@@ -102,7 +104,7 @@ class Resource:
     def tick(self, admitted: float, sig: Signal, hard: float | None = None,
              remote: bool = False, measured: float | None = None, units: int = 2,
              blocked: bool = False, running: float | None = None, lag: int = 0,
-             smooth: bool = False, owns: float = 0.0) -> str:
+             smooth: bool = False, owns: float = 0.0, latest: float = 0.0) -> str:
         """One control step from this second's admitted demand and its congestion signal.
 
         `admitted` is what the dispatcher let run against this estimate; `measured`, where a
@@ -141,6 +143,10 @@ class Resource:
         averaged the same way, `lag` ticks before: held to what was admitted that second, a
         store's estimate took 70 s to grow tenfold, and held to the least admitted in the last
         8, it grew while what the store served fell to half of what was admitted.
+        `latest`, a store's requests served in the last second, also sets how far it may grow
+        until its first cut: the ~5 s mean trails a climbing rate by about half, and held to
+        ROOM times that, a store's estimate grew some 7% a tick and took over half a minute to
+        find ten prefixes' worth of S3. After a cut, the mean alone.
         Returns why the estimate went down, or "".
         """
         counted, measured = measured is not None, admitted if measured is None else measured
@@ -196,7 +202,8 @@ class Resource:
             # store's estimate was throttled more than a second in four.
             after = 1.1 if old < KNEE * self.knee else 1.02 if old < 1.1 * self.knee else 1.05
             grown = old * ((STORE_GROWTH if smooth else GROWTH) if self.slow_start else after)
-            self.cap = min(grown, max(old, ROOM * peak)) if counted else grown
+            fresh = latest if self.slow_start else 0.0  # until the first cut
+            self.cap = min(grown, max(old, ROOM * max(peak, fresh))) if counted else grown
         else:
             return ""
         if self.cap < old:

@@ -116,6 +116,7 @@ class Dispatcher:
     # For the preflight of nodes that join: rayferry undelete's source may be all deleted, and
     # map's --fn must import there. only: the one node to use, for rayferry stage.
     gone, imports, only = False, "", ""
+    deleting: frozenset[tuple[str, str]] = frozenset()  # endpoint sides the run deletes at
 
     def __init__(self, src: Backend, dst: Backend, route: Route, cfg: ScanConfig, state: State,
                  model: Model, verify: bool, move: bool, max_bps: float | None,
@@ -160,6 +161,8 @@ class Dispatcher:
         # and so does each restore's request: with no estimate there, restores of 105,000 tiny
         # objects ran 40 units at once and S3 refused 43% of their requests.
         changes = move or cfg.purge or route.job == "restore"
+        self.deleting = frozenset([*([(route.src_ep, "w")] if move or cfg.purge else []),
+                                   *([(route.dst_ep, "w")] if cfg.mirror else [])])
         for ep, side, net in ((route.src_ep, "r", route.src_net),
                               *([(route.src_ep, "w", route.src_net)] if changes else []),
                               (route.dst_ep, dst_side(route), route.dst_net)):
@@ -837,7 +840,11 @@ class Dispatcher:
                 if step(key, self.ep_res[key], self.ep_used.get(key, 0.0), sig, hard=hard,
                         remote=not binding and kind == pressed, units=self.ep_users.get(key, 0),
                         blocked=key in self.blocked, lag=lag, smooth=True,
-                        measured=self._served(ep, side) if kind == "ops" else self._moved(key, dt)):
+                        measured=self._served(ep, side) if kind == "ops" else self._moved(key, dt),
+                        # A batch of up to 1,000 deletes ends at once: a second of it overstates
+                        # what the store takes.
+                        latest=self._latest(ep, side, dt)
+                        if kind == "ops" and (ep, side) not in self.deleting else 0.0):
                     self.cut_at[key] = now
 
     def _moved(self, key: str, dt: float) -> float:
@@ -853,6 +860,11 @@ class Dispatcher:
         p = self.model.params(ep, side, "")
         moved, reqs = (self.ep_used.get(f"{ep}|{side}|{k}", 0.0) for k in ("bytes", "ops"))
         return "bytes" if moved * p.beta > reqs * p.a else "ops"
+
+    def _latest(self, ep: str, side: str, dt: float) -> float:
+        """Requests a second the endpoint finished in the last tick, as running units tell."""
+        copied = self.route.copy and (ep, side) == (self.route.src_ep, "r")
+        return self.ep_sig[(self.route.dst_ep, "w") if copied else (ep, side)].last / max(dt, 1e-3)
 
     def _served(self, ep: str, side: str) -> float:
         """Requests a second the endpoint has finished, over ~5 s. A copy inside the store is a

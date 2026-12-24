@@ -6,7 +6,7 @@ import statistics
 from collections import deque
 from collections.abc import Callable
 
-from rayferry.control import BASELINE, GROWTH, ROOM, WARMUP, Breaker, Resource, Signal
+from rayferry.control import BASELINE, GROWTH, ROOM, SHORT, WARMUP, Breaker, Resource, Signal
 
 
 def simulate(capacity: Callable[[int], float], ticks: int, start: float,
@@ -87,6 +87,26 @@ def test_an_estimate_waits_for_the_store_to_answer_before_it_grows() -> None:
         if t < 9:
             assert res.cap == 3500.0
     assert 5000.0 <= res.cap <= 1.5 * 5000  # then it finds the limit
+
+
+def test_a_stores_estimate_climbs_with_what_it_served_last_second() -> None:
+    """Held to ROOM times a ~5 s mean of what a store served, which trails a climbing rate by
+    about half, a store's estimate grew some 7% a second, and keys over ten prefixes, which S3
+    serves ten times the requests of one, were copied at half of what it took. Until its first
+    cut, the last second the store served counts as well."""
+    def climb(latest: bool) -> int:
+        res, sig, mean = Resource(5500.0), Signal(), 0.0
+        for t in range(60):
+            served = min(res.cap, 55_000.0)
+            mean += SHORT * (served - mean)
+            sig.add(100, 100, 100)
+            sig.tick()
+            res.tick(res.cap, sig, measured=mean, smooth=True, latest=served if latest else 0.0)
+            if res.cap >= 50_000.0:
+                return t
+        return 60
+
+    assert climb(latest=True) <= 12 and climb(latest=False) >= 2 * climb(latest=True)
 
 
 def test_late_throttle_reports_cut_once() -> None:
