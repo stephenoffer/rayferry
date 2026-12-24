@@ -142,7 +142,7 @@ def test_a_task_that_loses_the_mount_reports_nothing(unmounted: tuple[Spec, Spec
     unit = Unit(1, 0, [Op(OpKind.FILE, FileMeta("a", 1))], 1, src, dst, False, False,
                 float("inf"), 1.0)
     with pytest.raises(RootLost):
-        body(run_unit)(unit)
+        body(run_unit)(unit, None)
 
 
 def test_a_mount_lost_during_a_unit_is_noticed_at_its_end(
@@ -153,7 +153,7 @@ def test_a_mount_lost_during_a_unit_is_noticed_at_its_end(
     unit = Unit(1, 0, [Op(OpKind.FILE, FileMeta("a", 1))], 1, src, dst, False, False,
                 float("inf"), 1.0)
     with pytest.raises(RootLost):
-        body(run_unit)(unit)
+        body(run_unit)(unit, None)
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can read and write anything")

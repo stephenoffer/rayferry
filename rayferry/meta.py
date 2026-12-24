@@ -303,3 +303,4 @@ class UnitResult:
     transient: int = 0  # requests that failed but not for good, throttles aside
     paced: float = 0.0  # seconds of the duration spent waiting for that rate
     peak: int = 0  # the most memory its process held, in bytes
+    fresh: dict[StatKey, Stats] | None = None  # what no report to its probe carried; None: all
