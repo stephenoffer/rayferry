@@ -206,6 +206,20 @@ def test_a_unit_reserves_the_cpus_it_uses_not_its_share_of_the_network() -> None
     assert short_of(cand, caps, {"rx": 1.0, "disk_w": 1.1e9, "cpu": 1.0}) == {"disk_w"}
 
 
+def test_a_unit_of_a_quarter_of_an_estimate_or_more_goes_where_half_of_it_fits() -> None:
+    """Units hashing huge files read 0.55 GB/s each against a card's estimate of 1.44 GB/s:
+    held to whole units, two fit, and the card ran at three quarters for 8 s. Smaller units
+    still need all of their demand to fit."""
+    caps = {"rx": 1.44e9, "cpu": 28.8}
+    coarse = Candidate(queue=0, n=1, threads=8, seconds=5.0, memory=0,
+                       demand={"rx": 0.55e9, "cpu": 1.0})
+    assert short_of(coarse, caps, {"rx": 1.1e9, "cpu": 2.0}) == set()  # 0.34 of 0.55 fits
+    assert short_of(coarse, caps, {"rx": 1.2e9, "cpu": 2.0}) == {"rx"}  # 0.24: not half
+    fine = Candidate(queue=0, n=1, threads=8, seconds=5.0, memory=0,
+                     demand={"rx": 0.3e9, "cpu": 1.0})
+    assert short_of(fine, caps, {"rx": 1.2e9, "cpu": 2.0}) == {"rx"}  # 0.24 of 0.3: all of it
+
+
 def test_each_key_of_a_delete_is_a_request_that_changes_its_store() -> None:
     """S3 counts every key against its 3,500 writes a second. A batch of 1,000 counted as one
     request, against the source's reads."""

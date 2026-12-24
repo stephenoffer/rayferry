@@ -394,9 +394,19 @@ def num_cpus(cand: Candidate, cpu: float, caps: dict[str, float]) -> float:
 
 
 def short_of(cand: Candidate, caps: dict[str, float], used: dict[str, float]) -> set[str]:
-    """The node estimates without room for the unit. A node running nothing takes any one."""
-    return {d for d in NODE_DIMS if used.get(d, 0.0) > 0
-            and caps.get(d, math.inf) - used[d] < cand.demand.get(d, 0.0)}
+    """The node estimates without room for the unit. A node running nothing takes any one.
+
+    Held to whole units, a node runs half a unit under each estimate on average: a unit of a
+    quarter of one or more goes where half of it fits. Units hashing huge files read 0.55 GB/s
+    each against a card's 1.44: two fit, and the card ran at three quarters until its estimate
+    grew, 8 s in. Smaller units sent so gained nothing, and cost a check of mixed files on 8
+    nodes 4 to 10 points, in tests/sim.py."""
+
+    def short(d: str) -> bool:
+        need, cap = cand.demand.get(d, 0.0), caps.get(d, math.inf)
+        return cap - used[d] < (need / 2 if need >= cap / 4 else need)
+
+    return {d for d in NODE_DIMS if used.get(d, 0.0) > 0 and short(d)}
 
 
 def alignment(cand: Candidate, caps: dict[str, float], used: dict[str, float]) -> float | None:
