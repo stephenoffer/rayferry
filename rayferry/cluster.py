@@ -26,6 +26,10 @@ RATES = ("rx", "tx", "disk_r", "disk_w")
 QUIET_BPS = 1e6  # what a node moves without a unit: Ray, the counters, logs
 QUIET_SHARE = 0.02  # of its own peak: a unit that trickles, where it once ran at its cards' speed
 UNIT_SHARE = 8  # at its estimates a node runs at least this many units: fine grain to pack
+# Units a node runs at most, for each CPU: each is a worker process, and 160 of them starting at
+# once on a node overran EC2's credential service. One a CPU left a function in Python on 8 nodes
+# at 70-86% of their CPUs: a unit holds its process's one interpreter, and waits on reads.
+SLOTS = 1.25
 LOSSY = 0.02  # more retransmits than this above a path's usual share mean congestion
 
 log = logging.getLogger("rayferry")
@@ -170,6 +174,7 @@ class Node:
     errors: float = 0.0
     peak_unit: float = 0.0
     blocked: set[str] = field(default_factory=set)  # estimates that held a unit back this tick
+    startup: float = 1.0  # seconds from sending a unit to its start: a new process, or not
     oom: bool = False
     alive: bool = True
 
@@ -177,16 +182,19 @@ class Node:
         return {k: r.cap for k, r in self.res.items()}
 
     def takes(self, now: float) -> bool:
-        """Whether it can run another unit. At most one per CPU: each is a worker process, and
-        160 of them starting at once on a node overran EC2's credential service; up to 32
-        threads a unit give the rest of the concurrency."""
-        return (self.alive and self.running < self.cpu and self.held < self.limit - 1e-9
+        """Whether it can run another unit: no more than its slots, and up to 32 threads a unit
+        give the rest of the concurrency."""
+        return (self.alive and self.running < self.slots() and self.held < self.limit - 1e-9
                 and self.breaker.allows(now, self.running))
 
     def describe(self) -> str:
         caps = " ".join(f"{k} {self.res[k].cap:.3g}" for k in (*RATES, "cpu"))
         return (f"{self.id[:8]} held {self.held:.2f}/{self.limit:.1f} running {self.running} "
                 f"breaker {self.breaker.level} {caps}")
+
+    def slots(self) -> int:
+        """Units it may run at once: SLOTS a CPU."""
+        return max(1, int(SLOTS * self.cpu))
 
     def shares(self) -> float:
         """Units that share each estimate of the node at least: UNIT_SHARE, for fine grain to
@@ -205,7 +213,7 @@ class Node:
         unit may be sized for a share of each, and from one below the hardware it is too
         small to fill it, with no slot for another. Eight units of 8 CPUs filled a node at 80%
         of an estimate a quarter of its card's speed, and it never grew."""
-        if self.running < self.cpu:
+        if self.running < self.slots():
             return set()
         return {d for d in dims if self.res[d].cap / self.shares() < self.res["proc"].cap}
 
@@ -256,14 +264,17 @@ class Node:
 def new_node(info: NodeInfo, probe: Any, pf: Preflight) -> Node:
     # A NIC's rated speed is a physical fact, so start near it; congestion and retransmits
     # cut it where a network shares the link. EC2 reports none: general-purpose instances
-    # have about 50 MB/s per vCPU (12.5 Gbit/s on 32).
-    nic = 0.9 * (pf.nic_bps or info.cpu * 50e6)
+    # have about 50 MB/s per vCPU (12.5 Gbit/s on 32), and the smaller ones up to 10 or 12.5
+    # Gbit/s for minutes at a time, as GCP's and Azure's do: from 50 MB/s a vCPU, an 8-CPU
+    # node's estimate took 10 s to grow to its card, a third of a 30 s copy. Where credits
+    # run out, the estimate is cut to what the card then carries.
+    nic = 0.9 * (pf.nic_bps or max(info.cpu * 50e6, 1.25e9))
     cpu = min(pf.cpu_limit, info.cpu)
     res = {
         "rx": Resource(nic, floor=1e6), "tx": Resource(nic, floor=1e6),
         "disk_r": Resource(500e6, floor=1e6),
         "disk_w": Resource(pf.disk_w_bps or 500e6, floor=1e6),
-        "cpu": Resource(0.9 * cpu, floor=0.25, ceiling=cpu),
+        "cpu": Resource(0.9 * cpu, floor=0.25, ceiling=2 * cpu),  # past them: Resource.tick
         "mem": Resource(0.6 * pf.mem_limit, floor=min(GiB, 0.2 * pf.mem_limit),
                         ceiling=0.9 * pf.mem_limit),
         "proc": Resource(500e6, floor=50e6),

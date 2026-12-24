@@ -1,11 +1,12 @@
 """The control rule on a simulated resource: does each estimate settle near the real capacity?"""
 
+import itertools
 import math
 import statistics
 from collections import deque
 from collections.abc import Callable
 
-from rayferry.control import BASELINE, ROOM, WARMUP, Breaker, Resource, Signal
+from rayferry.control import BASELINE, GROWTH, ROOM, WARMUP, Breaker, Resource, Signal
 
 
 def simulate(capacity: Callable[[int], float], ticks: int, start: float,
@@ -53,6 +54,24 @@ def test_throttled_endpoint_stays_near_its_limit() -> None:
     assert statistics.mean(rates[30:]) >= 0.8 * 500
     assert throttled / 300 <= 0.2
     assert max(caps[60:]) <= 1.3 * 500
+
+
+def test_a_cut_estimate_grows_back_quickly_to_near_where_it_was() -> None:
+    """From x0.7 at 5% a tick, a store's estimate was below its limit for 8 s, then went
+    past it, and was cut again: a sawtooth that ran at 85% of S3's limit."""
+    res, sig = Resource(1000.0, slow_start=False), Signal()
+    for _ in range(WARMUP + 1):
+        sig.add(100, 100, 100)
+        sig.tick()
+    res.tick(1000.0, sig, hard=0.7)
+    caps = []
+    for _ in range(12):
+        sig.add(100, 100, 100)
+        sig.tick()
+        res.tick(res.cap, sig)
+        caps.append(res.cap)
+    assert caps[3] >= 0.9 * 1000  # four ticks, where 5% a tick takes eight
+    assert all(b <= 1.02 * a + 1e-9 for a, b in itertools.pairwise(caps[3:]))  # then slowly
 
 
 def test_an_estimate_waits_for_the_store_to_answer_before_it_grows() -> None:
@@ -301,7 +320,7 @@ def test_a_counter_lets_an_estimate_grow_before_its_signal_is_ready() -> None:
     counted, uncounted = Resource(400.0), Resource(400.0)
     counted.tick(400.0, sig, measured=400.0)
     uncounted.tick(400.0, sig)
-    assert counted.cap == 500.0 and uncounted.cap == 400.0
+    assert counted.cap == 400.0 * GROWTH and uncounted.cap == 400.0
 
 
 def test_a_first_estimate_from_a_slowdown_elsewhere_is_no_less_than_what_was_carried() -> None:
@@ -322,3 +341,23 @@ def test_a_counter_in_full_use_marks_the_estimate_binding_but_does_not_grow_it()
     light.tick(100.0, sig, measured=500.0)
     assert full.binding and not light.binding
     assert full.cap == light.cap == 1000.0
+
+
+def test_a_nodes_cpus_estimate_grows_past_them_while_they_are_not_busy() -> None:
+    """Units of a function on 1-16 MB files held all 32 CPUs of a node and used 23 to 29: they
+    wait on reads and writes. The estimate grows past the CPUs there are, so each unit's share
+    of it is smaller and more run, while they are not busy; a slowdown cuts it only once they
+    are. Before, it stayed at the 32 CPUs, and a pack's ops slowed by its full card cut it to
+    the 12 CPUs they used."""
+    sig = Signal()
+    ticks(sig, [1.0] * 12)
+    cpus = Resource(32.0, ceiling=64.0)
+    for _ in range(10):  # units use three quarters of what they hold
+        cpus.tick(cpus.cap, sig, measured=min(0.75 * cpus.cap, 30.0), owns=32.0)
+    assert cpus.cap > 40.0
+    grown, sig = cpus.cap, congested_signal()
+    cpus.tick(grown, sig, measured=26.0, owns=32.0, units=8)  # slower, but not the CPUs'
+    assert cpus.cap == grown
+    for _ in range(5):
+        cpus.tick(grown, sig, measured=31.5, owns=32.0, units=8)
+    assert cpus.cap < grown

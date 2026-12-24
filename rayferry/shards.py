@@ -137,18 +137,23 @@ def stale(found: Iterable[FileMeta], rel: str, last: bool) -> list[FileMeta]:
 
 
 def tar(datas: Sequence[bytes], metas: Sequence[FileMeta]) -> bytes:
-    """A shard of these files, laid out as pack_groups laid it out. A file read at another size
-    than it was listed at would put every file after it out of place: that fails the shard."""
+    """A shard of these files, laid out as pack_groups laid it out."""
     out = io.BytesIO()
     for data, m in zip(datas, metas, strict=True):
-        if len(data) != m.size:
-            raise ValueError(f"{m.rel} is {len(data):,} bytes now, not the {m.size:,} it was "
-                             "listed at: run again")
-        out.write(header(m))
-        out.write(data)
-        out.write(bytes(pad(len(data))))
+        for piece in entry(data, m):
+            out.write(piece)
     out.write(bytes(END))
     return out.getvalue()
+
+
+def entry(data: bytes, m: FileMeta) -> tuple[bytes, bytes, bytes]:
+    """A file's place in its shard: its header, its bytes and their padding. A file read at
+    another size than it was listed at would put every file after it out of place: that fails
+    the shard."""
+    if len(data) != m.size:
+        raise ValueError(f"{m.rel} is {len(data):,} bytes now, not the {m.size:,} it was "
+                         "listed at: run again")
+    return header(m), data, bytes(pad(len(data)))
 
 
 def tar_size(metas: Sequence[FileMeta]) -> int:

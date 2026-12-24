@@ -61,6 +61,20 @@ def test_a_unit_is_sized_to_an_eighth_of_the_node_it_runs_on() -> None:
     assert node.unit_cap(("rx", "tx")) == 0.9 * 1.6e9 / cluster.UNIT_SHARE
 
 
+@pytest.mark.parametrize(("cpus", "nic", "start"), [
+    (8, 0.0, 1.25e9),  # 10 Gbit/s, as small cloud machines have for minutes at a time
+    (64, 0.0, 64 * 50e6),  # 50 MB/s a vCPU, as larger ones have for good
+    (8, 125e6, 125e6),  # a card that says it carries 1 Gbit/s
+])
+def test_a_cards_estimate_starts_near_what_it_can_carry(cpus: int, nic: float,
+                                                         start: float) -> None:
+    """EC2 reports no speed. From 50 MB/s a vCPU, an 8-CPU node's estimate took 10 s to grow
+    to its card, a third of a 30 s copy."""
+    node = cluster.new_node(cluster.NodeInfo("n", cpus, 1e11, ""), None,
+                            cluster.Preflight(ok=True, nic_bps=nic, mem_limit=10**11))
+    assert node.res["rx"].cap == node.res["tx"].cap == pytest.approx(0.9 * start)
+
+
 def test_a_small_nodes_units_are_sized_so_its_slots_can_fill_it() -> None:
     """One unit a CPU: eight units of an eighth each, threads rounded down, filled an 8-CPU
     node's slots and half its card."""
@@ -69,14 +83,15 @@ def test_a_small_nodes_units_are_sized_so_its_slots_can_fill_it() -> None:
     assert node.unit_cap(("rx", "tx")) == 0.9 * 1.6e9 / 4
 
 
-def test_a_node_runs_at_most_one_unit_per_cpu() -> None:
+def test_a_node_runs_at_most_a_few_units_more_than_its_cpus() -> None:
     """Copies inside a store claim 1/64 of a CPU: by CPU alone a 32-CPU node would start
-    thousands of worker processes."""
+    thousands of worker processes. One a CPU left a function in Python at 70-86% of the CPUs:
+    a unit holds its process's one interpreter, and waits on reads."""
     node = cluster.new_node(cluster.NodeInfo("n", 32, 1e11, ""), None,
                             cluster.Preflight(ok=True, nic_bps=1.6e9, mem_limit=10**11))
-    node.running, node.held = 31, 0.5
+    node.running, node.held = 39, 0.5
     assert node.takes(0.0)
-    node.running = 32
+    node.running = 40
     assert not node.takes(0.0)
 
 
@@ -88,9 +103,9 @@ def test_a_node_with_every_unit_slot_taken_is_held_back_by_estimates_too_low_to_
     node = cluster.new_node(cluster.NodeInfo("n", 8, 1e11, ""), None,
                             cluster.Preflight(ok=True, nic_bps=1.6e9, mem_limit=10**11))
     node.res["rx"].cap = 0.36e9
-    node.running = 7
+    node.running = node.slots() - 1
     assert node.held_back(("rx", "disk_w")) == set()  # a free slot: a unit can still be sent
-    node.running = 8
+    node.running = node.slots()
     assert node.held_back(("rx", "disk_w")) == {"rx", "disk_w"}
     node.res["rx"].cap = cluster.UNIT_SHARE * node.res["proc"].cap  # each unit fills a process
     assert node.held_back(("rx", "disk_w")) == {"disk_w"}

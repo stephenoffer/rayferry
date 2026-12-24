@@ -159,8 +159,13 @@ class Ledger:
 
     def remaining_fraction(self) -> float:
         total = self.planned_bytes + OP_BYTES * self.planned_files
+        return 1.0 if total <= 0 else self.remaining() / total
+
+    def remaining(self) -> float:
+        """The work not yet done, in bytes, a file weighing OP_BYTES more."""
+        total = self.planned_bytes + OP_BYTES * self.planned_files
         done = self.done_bytes + self.resumed_bytes + OP_BYTES * self.done_files
-        return 1.0 if total <= 0 else max(0.0, 1.0 - done / total)
+        return max(0.0, total - done)
 
     def timeline(self, t: float, nodes: dict[str, Any], endpoints: dict[str, Any],
                  used: dict[str, float], users: dict[str, int]) -> None:

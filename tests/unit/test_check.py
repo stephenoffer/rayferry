@@ -120,6 +120,19 @@ def test_a_unit_of_pieces_is_sized_by_their_bytes(tmp_path: Path) -> None:
     assert cand.n < 300 and cand.seconds <= 30.0, (cand.n, cand.seconds)
 
 
+def test_near_the_end_a_unit_of_slow_checks_holds_fewer(tmp_path: Path) -> None:
+    """A unit of 21 checks of large files, each slow where the cards were full, ran 24 s, sent
+    15 s before the end, and with others like it on a few of 8 nodes, half the cards were idle.
+    Near the end such a unit holds fewer, down to what the node's slots can make up for."""
+    p, _ = plan(tmp_path)
+    p.add([FileMeta(f"f{i}", 160 << 20, type_key="bin||") for i in range(300)])
+    q = next(i for i, n in enumerate(p.queues.count) if n)
+    full = files_candidate(p.queues, q, ROUTE, Model(), 0.5, 3 << 30, 180e6)
+    fewer = files_candidate(p.queues, q, ROUTE, Model(), 0.5, 3 << 30, 180e6, fewest=0.5)
+    assert full.threads > 1 and fewer.threads == -(-full.threads // 2)
+    assert fewer.n == fewer.threads  # one wave: each op takes longer than the target
+
+
 def test_a_checks_summary_line_and_command() -> None:
     s = {"same": 10, "missing": 1, "different": 2, "extra": 3, "failed": 0, "special": 0,
          "seconds": 4.0, "state_dir": "/tmp/st"}

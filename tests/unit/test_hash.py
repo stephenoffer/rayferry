@@ -2,6 +2,8 @@
 
 import hashlib
 import math
+import threading
+import time
 from pathlib import Path
 from typing import Any, cast
 
@@ -50,6 +52,38 @@ def test_a_hash_digests_each_chunk_as_it_is_read(tmp_path: Path,
                              "sha256": hashlib.sha256(b"abcdefghij").hexdigest()}
     key = hash_key(f.type_key, ("crc32c", "md5", "sha256"))
     assert x.meter.stats[(src.endpoint, "r", key)].n == 3  # learned apart from plain reads
+
+
+def test_a_hash_reads_chunks_side_by_side_and_digests_them_in_order(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """One chunk at a time, at a connection's 90 MB/s, an 8 GB file took 90 s. Read side by
+    side, the first chunk can arrive last: the digests are still of the file in order."""
+    monkeypatch.setattr(worker, "STREAM_CHUNK", 4)
+    monkeypatch.setattr(worker, "HASH_AHEAD", 2)
+    data = b"abcdefghijklmnopqrst"
+    (tmp_path / "f").write_bytes(data)
+    src = Posix(Spec(str(tmp_path)))
+    reading, most, lock = [0], [0], threading.Lock()
+    read = src.read
+
+    def slow_first(rel: str, start: int, end: int | None, version: str | None) -> Any:
+        with lock:
+            reading[0] += 1
+            most[0] = max(most[0], reading[0])
+        time.sleep(0.1 if start % 8 == 0 else 0.02)  # every other chunk arrives after the next
+        try:
+            return read(rel, start, end, version)
+        finally:
+            with lock:
+                reading[0] -= 1
+
+    monkeypatch.setattr(src, "read", slow_first)
+    x = Ctx(cast(Any, None), src, src, Meter(), Pace(math.inf))
+    f = cast(FileMeta, src.head("f"))
+    r = worker._hash(0, Op(OpKind.HASH, f, 0, len(data), algos=("crc32c", "md5")), f, x)
+    assert r.crc32c == google_crc32c.value(data)
+    assert dict(r.attrs) == {"md5": hashlib.md5(data).hexdigest()}
+    assert most[0] == 2  # side by side, and no more than HASH_AHEAD at once
 
 
 def test_crc32c_alone_is_read_in_pieces_and_joined(tmp_path: Path) -> None:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import functools
 import math
+import statistics
 import tempfile
 
 import pytest
@@ -85,11 +86,14 @@ def test_bytes_through_the_nodes_move_as_fast_as_their_cards_allow(name: str,
 
 
 def test_requests_settle_at_what_the_store_serves() -> None:
-    """Small objects copied inside S3, which answers SlowDown past 3,500 writes a second."""
+    """Small objects copied inside S3, which answers SlowDown past 3,500 writes a second. A
+    throttle cuts the estimate to 70%, and it is back near the limit in a few seconds."""
     sc, out = ran("small_copies")
     limit = sc.stores[sc.dst].writes
     settled = [row["s3://dst|w|ops"] for row in out.trace if row["t"] > 10]
-    assert 0.85 * limit <= min(settled) and max(settled) <= 1.6 * limit
+    assert 0.85 * limit <= statistics.mean(settled) <= 1.25 * limit
+    assert sum(v < 0.85 * limit for v in settled) <= 0.2 * len(settled)
+    assert max(settled) <= 1.6 * limit
     assert out.throttles <= 0.1 * len(sc.files)
     within(out, len(sc.files) / limit)
 

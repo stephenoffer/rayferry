@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import itertools
 import logging
 import math
 import random
@@ -12,6 +13,7 @@ import resource
 import sys
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
@@ -54,13 +56,16 @@ from rayferry.meta import (
     past,
 )
 from rayferry.packer import (
+    HASH_AHEAD,
     LIMITS,
     MAP_MOST,
+    MAP_RANGE,
     PIPED_FROM,
     READERS,
     STREAM_CHUNK,
     batch_key,
     hash_key,
+    map_ranges,
     pipes,
 )
 from rayferry.pipe import Pipe
@@ -201,6 +206,14 @@ class Meter:
             elif side == "w":
                 self.written += size
 
+    def spent(self, backend: Timed, side: str, tkey: str, size: int, cpu: float) -> None:
+        """CPU spent on what a timed request read, after it: a digest made in order. Counted
+        with the request, as if spent in it, so the model learns what such reads cost."""
+        with self.lock:
+            st = self.stats.setdefault((backend.endpoint, side, tkey), Stats())
+            st.c += cpu
+            st.sc += size * cpu
+
     def failed(self, err: PhaseError) -> None:
         """A throttle is the store's answer to the whole cluster, which slows down for it. It
         says nothing about this node, so it must not count toward pausing the node."""
@@ -259,24 +272,16 @@ def _take(x: Ctx, me: int, w: Watch) -> bool:
 
 
 def _read(x: Ctx, f: FileMeta, start: int = 0, end: int | None = None,
-          at: Backend | None = None, then: Callable[[bytes], Any] | None = None,
-          key: str = "") -> tuple[bytes, dict[str, str]]:
-    """Read from the source, as it was listed; or, for a check, from the destination. then()
-    is given the bytes inside the timing, under key, so the model learns what it costs."""
+          at: Backend | None = None, key: str = "") -> tuple[bytes, dict[str, str]]:
+    """Read from the source, as it was listed; or, for a check, from the destination: timed
+    under key, or the file's type."""
     store = at or x.src
     size = (f.size if end is None else end) - start
     x.pace.pay(size)
     me, w = _watch(x, size)
-
-    def read(*args: Any) -> tuple[bytes, dict[str, str]]:
-        got = store.read(*args)
-        if then is not None:
-            then(got[0])
-        return got
-
     try:
-        data, attrs = x.meter.timed(store, "r", key or f.type_key, size, read, f.rel, start,
-                                    end, f.version if store is x.src else None)
+        data, attrs = x.meter.timed(store, "r", key or f.type_key, size, store.read, f.rel,
+                                    start, end, f.version if store is x.src else None)
     finally:
         if not _take(x, me, w):  # taken by _results
             raise GivenUp
@@ -307,20 +312,29 @@ def _check(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
 
 
 def _hash(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
-    """Read a range of a file a chunk at a time, and digest each chunk as it arrives."""
+    """Read a range of a file in chunks, HASH_AHEAD of them side by side, and digest them in
+    order as they arrive."""
     crc = 0
     others = {a: hashlib.new(a) for a in op.algos if a != "crc32c"}
-
-    def digest(data: bytes) -> None:
-        nonlocal crc
-        if "crc32c" in op.algos:
-            crc = google_crc32c.extend(crc, data)
-        for h in others.values():
-            h.update(data)
-
     key = hash_key(f.type_key, op.algos)
-    for off in range(op.start, op.end, STREAM_CHUNK):
-        _read(x, f, off, min(off + STREAM_CHUNK, op.end), then=digest, key=key)
+    offsets = iter(range(op.start, op.end, STREAM_CHUNK))
+    with ThreadPoolExecutor(HASH_AHEAD) as pool:
+
+        def start(off: int) -> Future[tuple[bytes, dict[str, str]]]:
+            return pool.submit(_read, x, f, off, min(off + STREAM_CHUNK, op.end), key=key)
+
+        reading = deque(start(off) for off in itertools.islice(offsets, HASH_AHEAD))
+        while reading:
+            data, _ = reading.popleft().result()
+            began = time.thread_time()
+            if "crc32c" in op.algos:
+                crc = google_crc32c.extend(crc, data)
+            for h in others.values():
+                h.update(data)
+            x.meter.spent(x.src, "r", key, len(data), time.thread_time() - began)
+            del data  # before the next read, so that no more than HASH_AHEAD chunks are held
+            if (off := next(offsets, None)) is not None:
+                reading.append(start(off))
     return OpResult(i, Outcome.DONE, crc32c=crc if "crc32c" in op.algos else None,
                     attrs=tuple((a, h.hexdigest()) for a, h in others.items()))
 
@@ -358,7 +372,7 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
         data = head + data  # no lines at all, if a long one began in an earlier part
         suffix = f".part{op.part:05d}{suffix}"
     else:
-        data, _ = _read(x, f)
+        data = _whole(x, f)
     fn = maps.Function(job)
     try:
         got = x.meter.timed(fn, "f", f.type_key, len(data), fn, data, f)
@@ -379,6 +393,16 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     x.meter.timed(x.dst, "w", f.type_key, len(out), x.dst.write, rel, out,
                   {**named_type(rel), **x.put}, made, x.unit.no_clobber, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", rel),))
+
+
+def _whole(x: Ctx, f: FileMeta) -> bytes:
+    """A map's file, read whole: in ranges of MAP_RANGE, HASH_AHEAD side by side, if larger."""
+    n = map_ranges(f)
+    if n == 1:
+        return _read(x, f)[0]
+    with ThreadPoolExecutor(min(n, HASH_AHEAD)) as pool:
+        return b"".join(pool.map(lambda at: _read(x, f, at, min(at + MAP_RANGE, f.size))[0],
+                                 range(0, f.size, MAP_RANGE)))
 
 
 def _gather(i: int, op: Op, out: FileMeta, x: Ctx, job: MapJob) -> OpResult:
@@ -405,19 +429,73 @@ def _gather(i: int, op: Op, out: FileMeta, x: Ctx, job: MapJob) -> OpResult:
                 there.mtime + 1.0 >= out.mtime and (job.gather != "pack" or there.size == (
                     shards.tar_size(op.members))))):
             return OpResult(i, Outcome.SKIPPED)
-    with ThreadPoolExecutor(min(READERS, len(op.members))) as pool:
-        datas = list(pool.map(lambda m: _member(x, m), op.members))
-    fn = maps.Function(job)
-    got = x.meter.timed(fn, "f", out.type_key, out.size, fn, datas, list(op.members))
-    body = bytes(got)
-    crc = _crc(body, x.unit.verify)
-    _folders(x, [out.rel])
-    made = replace(out, size=len(body), crc32c=crc, version=None, sparse=False)
-    x.meter.timed(x.dst, "w", out.type_key, len(body), x.dst.write, out.rel, body,
-                  {**named_type(out.rel), **x.put}, made, False, crc)
+    if job.gather == "pack" and x.dst.caps.pipe_to:
+        crc = _tar_piped(x, op, out, job)
+    else:
+        with ThreadPoolExecutor(min(READERS, len(op.members))) as pool:
+            datas = list(pool.map(lambda m: _member(x, m), op.members))
+        fn = maps.Function(job)
+        got = x.meter.timed(fn, "f", out.type_key, out.size, fn, datas, list(op.members))
+        body = bytes(got)
+        crc = _crc(body, x.unit.verify)
+        _folders(x, [out.rel])
+        made = replace(out, size=len(body), crc32c=crc, version=None, sparse=False)
+        x.meter.timed(x.dst, "w", out.type_key, len(body), x.dst.write, out.rel, body,
+                      {**named_type(out.rel), **x.put}, made, False, crc)
     if numbered is not None:
         return _replaced(i, Outcome.DONE, out, x, found, last, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", out.rel),))
+
+
+def _tar_piped(x: Ctx, op: Op, out: FileMeta, job: MapJob) -> int | None:
+    """rayferry pack's shard, as _gather makes it, written as its files are read: READERS at a
+    time, in order, on a thread of their own. Read whole and only then written, a node's card
+    carried the reads and the writes in turn, the units side by side reading together and then
+    writing together: a pack of 300 kB files took 50 s in tests/sim.py where the card allowed
+    30, and 38 s written as read. The packer still costs a shard as read, made, then written;
+    the queue's unit scale learns what the overlap saves. Costed as the slower of its reads and
+    its write, the pack took 34 s, but one of 22 kB files, each shard a run's length of
+    requests, started 10 of its 17 at once where it had started all, and took twice as long.
+    Returns the shard's CRC32C, if the unit keeps them."""
+    members, size = op.members, shards.tar_size(op.members)
+    _folders(x, [out.rel])
+    pipe = Pipe(size, x.unit.verify)
+
+    def pump() -> None:
+        pool = ThreadPoolExecutor(min(READERS, len(members)))
+        try:
+            ahead = deque(pool.submit(_member, x, m) for m in members[:READERS])
+            for k, m in enumerate(members):
+                data = ahead.popleft().result()
+                if k + READERS < len(members):
+                    ahead.append(pool.submit(_member, x, members[k + READERS]))
+                try:
+                    pieces = shards.entry(data, m)
+                except ValueError as exc:  # as tar's own failure, read whole
+                    raise PhaseError("f", job.endpoint, maps.Function.classify(exc),
+                                     exc) from exc
+                for piece in pieces:
+                    pipe.put(piece)
+            pipe.put(bytes(shards.END))
+        except BaseException as exc:
+            pipe.end(exc)
+        else:
+            pipe.end()
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
+
+    threading.Thread(target=pump, name="rayferry-pack", daemon=True).start()
+    made = replace(out, size=size, crc32c=None, version=None, sparse=False)
+    try:
+        x.meter.timed(x.dst, "w", out.type_key, size, cast(Pipes, x.dst).write_from, out.rel,
+                      pipe, {**named_type(out.rel), **x.put}, made, False, None)
+    except BaseException as exc:
+        if pipe.error is not None and pipe.error is not exc:  # a read failed first
+            raise pipe.error from exc
+        raise
+    finally:
+        pipe.stop()
+    return pipe.crc
 
 
 def _beginning(x: Ctx, prefix: str) -> list[FileMeta]:

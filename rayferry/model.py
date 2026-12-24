@@ -76,14 +76,22 @@ def endpoint_kind(endpoint: str) -> str:
     return scheme if scheme in PRIORS else "other"
 
 
-def _fit(st: Stats, prior: Params) -> Params:
+def _fit(st: Stats, prior: Params, base: Params) -> Params:
     """Least squares on the decayed sums; the prior's slopes stand in when sizes barely vary."""
     n = st.n
     ms, mt, mc = st.s / n, st.t / n, st.c / n
     var = st.ss / n - ms * ms
     if n >= 3 and var > (0.1 * ms) ** 2 + 1.0:
-        beta = max((st.st / n - ms * mt) / var, 0.0)
+        beta = (st.st / n - ms * mt) / var
         c1 = max((st.sc / n - ms * mc) / var, 0.0)
+        # More bytes are not quicker: such a slope comes of times swayed more by the load than
+        # by size. Parts of 2.4 GB files shrank from 33 to 29 MiB as more ran at once, the
+        # later ones slower; their slope, cut to 0, made bytes free, and parts grew to 512 MiB
+        # that one connection took 5 to 10 s to carry. Where by the store's own prior, `base`,
+        # a request's wait is most of its time, as for small objects, bytes do take next to
+        # nothing. Not by the prior learned since: its wait grows as more run at once.
+        if beta <= 0:
+            beta = prior.beta if base.beta * ms > base.a else 0.0
     else:
         beta, c1 = prior.beta, prior.c1
     a, c0 = mt - beta * ms, mc - c1 * ms
@@ -94,10 +102,10 @@ def _fit(st: Stats, prior: Params) -> Params:
     return Params(a, beta, c0, c1)
 
 
-def _shrink(st: Stats | None, prior: Params, n0: float) -> Params:
+def _shrink(st: Stats | None, prior: Params, n0: float, base: Params | None = None) -> Params:
     if st is None or st.n < 1e-6:
         return prior
-    fit = _fit(st, prior)
+    fit = _fit(st, prior, base or prior)
     w = st.n / (st.n + n0)
     return Params(*(w * x + (1 - w) * y for x, y in
                     zip((fit.a, fit.beta, fit.c0, fit.c1),
@@ -163,8 +171,17 @@ class Model:
         if key not in self._cache:
             prior = PRIORS[endpoint_kind(endpoint)][side]
             parent = _shrink(self.parents.get((endpoint, side)), prior, self.n0)
-            self._cache[key] = _shrink(self.stats.get(key), parent, self.n0)
+            self._cache[key] = _shrink(self.stats.get(key), parent, self.n0, prior)
         return self._cache[key]
+
+    def byte_time(self, endpoint: str, side: str, tkey: str) -> float:
+        """Seconds a byte takes, to size parts moved through a node by: the slope, but no less
+        than half of what a byte took on the mean. Parts grew from 30 to 40 MiB as fewer ran at
+        once, all about as slow: their slope, just above none, sized a part of a 2.4 GB file at
+        the most there is, 512 MiB, which one connection on a card shared with 400 others
+        carried in 37 s, the end of a copy that had taken 28 s until then."""
+        beta, st = self.params(endpoint, side, tkey).beta, self.stats.get((endpoint, side, tkey))
+        return max(beta, 0.5 * st.t / st.s) if st is not None and st.s > 0 else beta
 
     def predict(self, endpoint: str, side: str, tkey: str, size: float) -> tuple[float, float]:
         p = self.params(endpoint, side, tkey)

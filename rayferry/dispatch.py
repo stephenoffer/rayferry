@@ -71,7 +71,7 @@ from rayferry.state import State
 from rayferry.worker import run_unit
 
 log = logging.getLogger("rayferry")
-TARGET = 5.0  # seconds per unit; shrinks to 0.5 s over the last 10% of the work
+TARGET = 5.0  # seconds per unit, shorter at the end: see _target
 STALLED = 10.0  # seconds past twice its prediction: a unit through the nodes has stalled
 QUIET = 3.0  # seconds a node has moved next to nothing while it runs units: they have stalled
 # Requests a second to start from, (reads, writes). S3's are what it documents one key prefix to
@@ -99,6 +99,10 @@ class Flight:
     cand: Candidate
     sent: float
     scale: float = 1.0  # the queue's unit scale it was sized with
+    # The share of its stay it runs, its start being the rest: what it asks of each estimate is
+    # counted at that share, but for --max-gbps. Counted whole, units whose new worker processes
+    # took a second to start held a store's estimate full while it served half of it.
+    duty: float = 1.0
     refs: dict[Any, cluster.Node] = field(default_factory=dict)
     done: bool = False
     twinned: bool = False
@@ -143,13 +147,18 @@ class Dispatcher:
         self.given_up, self.failing = 0, 0.0  # ops, since one last worked, and since when
         self.dropped = ""  # why the last node was given no more work
         self.explore_until = self.next_discover = self.next_report = 0.0
+        self.wall = 2.0  # seconds from sending a unit to its result, lately
+        self.ratios: deque[float] = deque(maxlen=16)  # of those to their predictions, lately
         self.idle_since = 0.0
         self.claimed = False
         self.stopping = ""
         self.lost_since = 0.0
-        # A move's deletes change its source, in the store's class of writes, as a delete's do.
+        # A move's deletes change its source, in the store's class of writes, as a delete's do,
+        # and so does each restore's request: with no estimate there, restores of 105,000 tiny
+        # objects ran 40 units at once and S3 refused 43% of their requests.
+        changes = move or cfg.purge or route.job == "restore"
         for ep, side, net in ((route.src_ep, "r", route.src_net),
-                              *([(route.src_ep, "w", route.src_net)] if move or cfg.purge else []),
+                              *([(route.src_ep, "w", route.src_net)] if changes else []),
                               (route.dst_ep, dst_side(route), route.dst_net)):
             self.ep_sig[(ep, side)] = Signal()
             if not net:  # a node's own disk: its estimates are the node's disk_r and disk_w
@@ -199,12 +208,18 @@ class Dispatcher:
 
     # -- choosing and sending units ----------------------------------------------------------
 
-    def _target(self) -> float:
+    def _target(self, parts: bool = False) -> float:
+        """Seconds a unit is to take. Whole files' units are shorter as less waits for a node
+        than runs, and the last ones sent end close together. Parts are alike, and shorter
+        parts each wait as long for the store: theirs shrink over the last 10% of the work."""
         if not self.explore_until or time.monotonic() < self.explore_until:
             return 1.0  # the model is a guess until units report: keep early ones short
         if self.listing.busy:
             return TARGET
-        return min(TARGET, max(0.5, TARGET * self.ledger.remaining_fraction() / 0.1))
+        if parts:
+            return min(TARGET, max(0.5, TARGET * self.ledger.remaining_fraction() / 0.1))
+        runs = self.ledger.remaining() - self.plan.unsent()
+        return min(TARGET, max(0.5, TARGET * self.plan.unsent() / max(runs, 1.0)))
 
     def _most_threads(self) -> int:
         """Threads one unit may have. A node runs no more units than it has CPUs, and a copy
@@ -221,6 +236,17 @@ class Dispatcher:
             most = share // math.ceil(share / most)
         return most
 
+    def _rates(self) -> dict[str, float]:
+        """The requests a second one unit may ask of each store's estimate: a share, as of a
+        node's, so that units are fine grain to pack and a store hears from several. Copies
+        inside S3 went in units of 5,000 on 256 threads, three filled its 3,500 writes a second,
+        and what it served came in lumps as each ended: cut to the lumps' peak on a throttle,
+        the estimate stayed past what it served, and 7% of requests were throttled."""
+        slots = sum(n.cpu for n in self.nodes.values() if n.alive) or 1.0
+        share = min(cluster.UNIT_SHARE, slots)
+        return {k: r.cap / share for k, r in self.ep_res.items()
+                if k.endswith("|ops") and math.isfinite(r.cap)}
+
     def _candidates(self, node: cluster.Node) -> list[Candidate]:
         q, plan, route, model = self.plan.queues, self.plan, self.route, self.model
         most = min(self._most_threads(), node.threads)
@@ -229,9 +255,16 @@ class Dispatcher:
         budget, proc, target = node.mem_budget(), node.unit_cap(byte_dims(route)), self._target()
         if self.capped:
             proc = min(proc, self.ep_res[self.capped].cap)
-        out += [files_candidate(q, i, route, model, target, budget, proc, most)
+        rates = self._rates()
+        # Near the end, units of slow ops hold fewer, half as many as the node's slots could
+        # fill it with: one sent late runs to the end, and ones on a few nodes leave the others
+        # idle. Not copies inside a store, which wait on it alone: fewer at once copy less.
+        fewest = min(1.0, 2 * node.shares() / node.slots()) if (
+            target < TARGET and not (route.copy and not route.copy_bytes)) else 1.0
+        out += [files_candidate(q, i, route, model, target, budget, proc, most, rates, fewest)
                 for i in range(len(LIMITS)) if q.count[i]]
-        cand = range_candidate(q, self._range_kind(), route, model, target, budget, proc, most)
+        cand = range_candidate(q, self._range_kind(), route, model, self._target(parts=True),
+                               budget, proc, most, rates)
         if cand is None and plan.streams:
             cand = candidate(RANGE, cost_of([plan.streams[0]], route, model), 1, route, model)
         return [*out, cand] if cand else out
@@ -310,6 +343,8 @@ class Dispatcher:
                     n.alive and n.ray_mem > node.ray_mem for n in self.nodes.values()):
                 continue  # more than this node has: a larger one takes it
             score = alignment(cand, caps, used)
+            if score is None and self._last_wave(cand, now):
+                score = 0.0
             if score is not None:
                 scored.append((score, cand, nc))
             else:  # an endpoint estimate had no room left for it
@@ -360,12 +395,13 @@ class Dispatcher:
         memory = int(min(cand.memory, node.ray_mem)) if node.ray_mem else cand.memory
         rate = max((v for k, v in cand.demand.items() if k.endswith("|ops")), default=0.0)
         self.uid += 1
+        duty = cand.seconds / (cand.seconds + node.startup)
         unit = Unit(self.uid, cand.queue, cand.ops, cand.threads, self.src.spec, self.dst.spec,
                     self.verify, self.cfg.overwrite == "never", 2 * rate or math.inf,
                     cand.seconds, nc, memory, node.id, cand.demand.get(self.capped, math.inf),
                     self.plan.move, self.cfg.case_insensitive, self.route.restore,
                     self.route.map)
-        self._launch(Flight(unit, cand, now, self.model.unit_scale(cand.queue)), node)
+        self._launch(Flight(unit, cand, now, self.model.unit_scale(cand.queue), duty), node)
         self.explore_until = self.explore_until or now + 2 * TARGET
 
     def _launch(self, flight: Flight, node: cluster.Node) -> None:
@@ -393,7 +429,8 @@ class Dispatcher:
             used, users = (node.demand, node.users) if k in NODE_DIMS else (
                 self.ep_used, self.ep_users)
             users[k] = users.get(k, 0) + sign
-            used[k] = used.get(k, 0.0) + sign * v if users[k] > 0 else 0.0
+            share = 1.0 if k == self.capped else flight.duty  # --max-gbps: what moves at once
+            used[k] = used.get(k, 0.0) + sign * v * share if users[k] > 0 else 0.0
 
     def _fill(self, now: float) -> None:
         # Copied inside the store, a unit takes a part for each of its threads, so several files,
@@ -403,9 +440,13 @@ class Dispatcher:
         self.plan.look_up_again(now)
         self.plan.open_uploads(files, max(
             (n.ray_mem for n in self.nodes.values() if n.alive), default=math.inf))
-        # The last few of a move's sources wait for the units still copying, which may add to
-        # them; a delete's are all in once listed.
-        idle = not self.listing.busy and (self.cfg.purge or not self._waiting())
+        # The last deletes, fewer than a batch, go once nothing copied is left to finish, which
+        # may add to them: a move's last 885 waited 13 s on the batches of deletes before them.
+        # A delete's are all in once listed.
+        copying = any(not f.done and any(op.kind is not OpKind.DELETE for op in f.unit.ops)
+                      for f in self.flights.values())
+        idle = not self.listing.busy and (self.cfg.purge or not (
+            copying or any(self.plan.queues.count)))
         self.plan.flush_deletes(self.src.caps.delete_batch, idle)
         if not self.listing.busy and not self.claimed:
             self.claimed = True
@@ -429,6 +470,25 @@ class Dispatcher:
             if node.takes(now):
                 heapq.heappush(ready, (node.held / node.limit, i, node))
 
+    def _last_wave(self, cand: Candidate, now: float) -> bool:
+        """Whether a unit that an endpoint estimate has no room for goes anyway: the work left
+        to send, the rest of its queue, is a quarter at most of what the running units have
+        left, and none of them ends within a quarter of the unit's run. Sent now, it shares the
+        endpoint with them, past its estimate by that much at most; held back, it starts as
+        they end, and runs on alone. rayferry pack held 2 of 17 groups of 10,000 small files
+        back while 15 filled S3's 5,500 reads a second, and the two ran on for 27 s more. Short
+        units find room soon enough: sent past it, copies were throttled at their end."""
+        if cand.queue >= RANGE or self.listing.busy:
+            return False
+        q = self.plan.queues
+        if self.plan.waiting or self.plan.streams or q.open or q.meta or any(
+                n for i, n in enumerate(q.count) if i != cand.queue):
+            return False
+        left = math.ceil(q.count[cand.queue] / max(cand.n, 1)) * cand.seconds
+        ends = [max(0.0, f.sent + f.unit.predicted - now)
+                for f in {id(f): f for f in self.flights.values()}.values() if not f.done]
+        return bool(ends) and left <= 0.25 * sum(ends) and min(ends) > 0.25 * cand.seconds
+
     def _all_sent(self) -> bool:
         """Whether no work waits for a node any more: what is left is out already."""
         q = self.plan.queues
@@ -440,7 +500,8 @@ class Dispatcher:
         for is not counted, as they send nothing: one could keep its own twin waiting."""
         for k, need in cand.demand.items():
             if k.endswith("|ops") and k in self.ep_res:
-                used = self.ep_used.get(k, 0.0) - sum(f.cand.demand.get(k, 0.0) for f in hung)
+                used = self.ep_used.get(k, 0.0) - sum(f.cand.demand.get(k, 0.0) * f.duty
+                                                      for f in hung)
                 if used > 1e-6 and used + need > self.ep_res[k].cap:
                     return False
         return True
@@ -468,11 +529,18 @@ class Dispatcher:
         if not (late or self._all_sent()):
             return
         slack = 1.0 if late else STALLED
+        # Late as its peers are, a unit waits on what they wait on, a store that copies all it
+        # can for one: a twin only adds to that. Copies of 600 GB inside S3 ran 7 times as long
+        # as predicted, every unit, and twins copied a third of the files twice.
+        flights = list({id(f): f for f in self.flights.values()}.values())
+        out = sorted((now - f.sent) / max(f.unit.predicted, 1e-3) for f in flights if not f.done)
+        lately = sorted(self.ratios) or (out if len(out) > 1 else [])
+        usual = max(1.0, lately[(len(lately) - 1) // 2]) if lately else 1.0
         # One that is done is here still because its original hangs, and has been beaten.
-        hung = [f for f in {id(f): f for f in self.flights.values()}.values()
-                if f.done or now - f.sent > 2 * f.unit.predicted + slack or (
-                    all(n.quiet >= QUIET for n in f.refs.values()) and self.route.src_net
-                    and self.route.dst_net and not self.route.copy and self._all_sent())]
+        hung = [f for f in flights if f.done or now - f.sent > 2 * f.unit.predicted * usual
+                + slack or (all(n.quiet >= QUIET for n in f.refs.values())
+                            and self.route.src_net and self.route.dst_net
+                            and not self.route.copy and self._all_sent())]
         for flight in hung:
             parts = flight.unit.queue == RANGE and stores
             files = flight.unit.queue < RANGE and not flight.unit.no_clobber
@@ -481,7 +549,7 @@ class Dispatcher:
                 continue  # the last: over --max-gbps
             busy = set(map(id, flight.refs.values()))
             spare = [n for n in self.nodes.values() if n.alive and (alone or id(n) not in busy)
-                     and n.running < n.cpu and n.held + flight.unit.num_cpus <= n.limit
+                     and n.running < n.slots() and n.held + flight.unit.num_cpus <= n.limit
                      and n.mem_held + flight.unit.memory <= n.mem_limit()
                      and flight.unit.num_cpus <= self._left()
                      and flight.unit.threads <= n.threads
@@ -525,8 +593,13 @@ class Dispatcher:
         if flight.done:
             return
         flight.done = True
+        wall = time.monotonic() - flight.sent
         self.ledger.unit_done(QUEUE_NAMES[flight.unit.queue], flight.unit.predicted,
-                              result.duration, time.monotonic() - flight.sent, result.peak)
+                              result.duration, wall, result.peak)
+        if not flight.twinned:  # a twin was sent later than its flight
+            node.startup += 0.2 * (max(0.0, wall - result.duration) - node.startup)
+            self.wall += 0.2 * (wall - self.wall)
+            self.ratios.append(wall / max(flight.unit.predicted, 1e-3))
         if "adapt" not in ABLATE:
             self.model.unit_done(flight.unit.queue, flight.unit.predicted / (
                 flight.scale * flight.cand.slowed), result.duration - result.paced)
@@ -632,7 +705,7 @@ class Dispatcher:
         """One control step for each node's estimates. Returns whether any of them limits the
         work: 85% used, by what was admitted or by what its counter shows, or holding a unit
         back. Then a slowdown is not the stores'."""
-        binding = False
+        binding, started = False, self._started(now)
         for node in self.nodes.values():
             if not node.alive:
                 continue
@@ -642,12 +715,22 @@ class Dispatcher:
             if "adapt" in ABLATE:
                 continue
             retrans, measured = 0.85 if node.losing else None, node.measured(dt)
+            full = False  # its card or disks
             for dim in (*cluster.RATES, "cpu"):
                 admitted, r = node.demand.get(dim, 0.0), node.res[dim]
+                old = r.cap
                 step(f"node {node.id[:8]} {dim}", r, admitted, node.sig,
                       hard=retrans if dim == "tx" else None,  # what a node resends, it sent
                       blocked=dim in node.blocked, measured=measured.get(dim, 0.0),
-                      units=node.users.get(dim, 0))
+                      units=node.users.get(dim, 0), lag=1,
+                      owns=float(node.cpu) if dim == "cpu" else 0.0,
+                      running=started.get(node.id, {}).get(dim, 0.0))
+                # Past its CPUs only while nothing else of the node's limits the work: with
+                # its card full, more units on 8 CPUs were of tiny files, in slots that units
+                # of large ones would have filled, and the card fell to two thirds.
+                if dim == "cpu" and full and r.cap > max(old, node.cpu):
+                    r.cap = max(old, float(node.cpu))
+                full |= r.binding
                 binding |= r.binding
             mem = node.res["mem"]
             if not node.oom and ("mem" in node.blocked or node.mem_held >= 0.85 * mem.cap):
@@ -657,6 +740,19 @@ class Dispatcher:
                   units=2)  # one unit's threads can reach a process's ceiling on their own
             node.oom, node.peak_unit = False, 0.0
         return binding
+
+    def _started(self, now: float) -> dict[str, dict[str, float]]:
+        """Each node's demand of the units that have started there, as far as can be told: out
+        for longer than a unit there takes to start."""
+        out: dict[str, dict[str, float]] = {}
+        for ref, flight in self.flights.items():
+            node = flight.refs[ref]
+            if now - flight.sent >= node.startup:
+                mine = out.setdefault(node.id, {})
+                for dim, v in flight.cand.demand.items():
+                    if dim in NODE_DIMS:
+                        mine[dim] = mine.get(dim, 0.0) + v
+        return out
 
     def tell(self, last: bool = False) -> None:
         """Report progress, about once a second, and the last word when all is done."""
@@ -708,6 +804,7 @@ class Dispatcher:
         against it presses on: set from the same moment, the other would hold back later work of
         the other kind. A disk's request rate, set while a few 64 MiB writes filled it, once held
         a run's small files to one task at a time."""
+        lag = max(1, round(self.wall))  # ticks of ~1 s before what a unit sent is reported
         for (ep, side), sig in self.ep_sig.items():
             sig.tick()
             if "adapt" in ABLATE:
@@ -720,7 +817,7 @@ class Dispatcher:
                 hard = 0.7 if kind == "ops" and (ep, side) in self.throttled else None
                 if step(key, self.ep_res[key], self.ep_used.get(key, 0.0), sig, hard=hard,
                         remote=not binding and kind == pressed, units=self.ep_users.get(key, 0),
-                        blocked=key in self.blocked,
+                        blocked=key in self.blocked, lag=lag, smooth=True,
                         measured=self._served(ep, side) if kind == "ops" else self._moved(key, dt)):
                     self.cut_at[key] = now
 
@@ -806,7 +903,7 @@ class Dispatcher:
             if not self.stopping:
                 self._list()
                 if not self.listing.busy:  # the last files are in: pack and compact group them
-                    self.plan.all_listed()
+                    self.plan.all_listed(sum(n.cpu for n in self.nodes.values() if n.alive))
                 if not self.cfg.dry_run:
                     self._fill(now)
             if not self.nodes and not self.stopping:

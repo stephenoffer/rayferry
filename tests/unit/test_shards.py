@@ -18,6 +18,7 @@ from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, cast
 
+import google_crc32c
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -218,9 +219,10 @@ class Store(SimpleNamespace):
     """A store in memory, for a unit's reads and writes."""
 
     def __init__(self, data: dict[str, bytes], times: dict[str, float] | None = None,
-                 dirs: bool = False) -> None:
+                 dirs: bool = False, piped: bool = False) -> None:
         super().__init__(endpoint="s3://x", data=data, times=times or {}, lock=threading.Lock(),
-                         reads=0, caps=replace(S3_CAPS, dirs=dirs), made=[])
+                         reads=0, caps=replace(S3_CAPS, dirs=dirs, pipe_to=piped), made=[],
+                         src=None, began=None)
 
     def mkdir(self, rel_dir: str) -> None:
         self.made.append(rel_dir)
@@ -241,6 +243,13 @@ class Store(SimpleNamespace):
         with self.lock:
             self.data[rel] = data
 
+    def write_from(self, rel: str, body: Any, *_: Any) -> None:
+        """Nothing lands unless every byte came, as from a store. began: the reads of `src`
+        done by when the first bytes came."""
+        first = body.read(1000)
+        self.began = self.src.reads if self.src is not None else None
+        self.write(rel, first + b"".join(iter(lambda: body.read(1000), b"")))
+
     def list_range(self, lo: str, hi: str | None, limit: int) -> tuple[list[FileMeta], bool]:
         keys = sorted(k for k in self.data if k > lo and (hi is None or k <= hi))
         return [FileMeta(k, len(self.data[k]), version="v") for k in keys[:limit]], len(
@@ -253,20 +262,68 @@ class Store(SimpleNamespace):
         return {}
 
 
-def run(job: MapJob, ops: list[Op], src: Store, dst: Store) -> list[OpResult]:
-    unit = SimpleNamespace(verify=False, no_clobber=False, threads=2, map=job)
+def run(job: MapJob, ops: list[Op], src: Store, dst: Store, verify: bool = False,
+        ) -> list[OpResult]:
+    unit = SimpleNamespace(verify=verify, no_clobber=False, threads=2, map=job)
     x = Ctx(cast(Any, unit), cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
     return worker._results(ops, x, lambda i, op: worker._run_op(
         i, op, x, TokenBucket(math.inf, 2), threading.Event()))
 
 
-def test_a_shard_is_written_unless_one_as_new_and_as_big_is_there() -> None:
+@pytest.mark.parametrize("piped", [False, True])
+def test_a_shard_is_written_as_it_is_read_where_a_store_can_take_it(piped: bool) -> None:
+    """Its files in order, read READERS at a time, as the shard tar makes of them: the same
+    bytes, and the same CRC32C, whether written whole or as they come."""
+    found = files(*((f"{i:03d}.jpg", 1000 + 37 * i) for i in range(4 * READERS)))
+    src, dst = Store({m.rel: body(m) for m in found}), Store({}, piped=piped)
+    dst.src = src
+    [g] = pack_groups(found, GiB, "s")
+    op = Op(OpKind.MAP, FileMeta(g.rel, sum(m.size for m in g.members), mtime=1000.0),
+            members=g.members)
+    [r] = run(PACK, [op], src, dst, verify=True)
+    want = tar([body(m) for m in g.members], g.members)
+    assert r.outcome is Outcome.DONE and dst.data == {g.rel: want}
+    assert r.crc32c == google_crc32c.value(want) and src.reads == len(found)
+    if piped:  # begun with the first files: READERS read ahead, and the pipe's few pieces
+        assert dst.began is not None and dst.began <= 2 * READERS
+    else:
+        assert dst.began is None
+
+
+@pytest.mark.parametrize("piped", [False, True])
+@pytest.mark.parametrize(("change", "outcome", "why"), [
+    ("grew", Outcome.CHANGED, "got 1001 bytes, not 1000"),  # its version, read, says so
+    ("grew, no version", Outcome.FAILED,
+     "is 1,001 bytes now, not the 1,000 it was listed at: run again"),
+    ("gone", Outcome.FAILED, "KeyError"),
+])
+def test_a_shard_with_a_file_that_changed_or_went_is_not_written(
+        piped: bool, change: str, outcome: Outcome, why: str) -> None:
+    """A file that has grown since it was listed, or is gone, fails its shard as it did read
+    whole: none of it lands, whatever was read and sent before it."""
+    found = files(*((f"{i:03d}.jpg", 1000) for i in range(2 * READERS)))
+    src, dst = Store({m.rel: body(m) for m in found}), Store({}, piped=piped)
+    at = READERS + 1
+    if change == "gone":
+        del src.data[found[at].rel]
+    else:
+        src.data[found[at].rel] += b"x"
+    if change == "grew, no version":
+        found[at] = replace(found[at], version=None)
+    [g] = pack_groups(found, GiB, "s")
+    [r] = run(PACK, [Op(OpKind.MAP, FileMeta(g.rel, 2000 * READERS, mtime=1000.0),
+                        members=g.members)], src, dst)
+    assert r.outcome is outcome and why in r.detail and dst.data == {}
+
+
+@pytest.mark.parametrize("piped", [False, True])
+def test_a_shard_is_written_unless_one_as_new_and_as_big_is_there(piped: bool) -> None:
     found = files(*((f"{i:03d}.jpg", 100 + i) for i in range(40)))
     src = Store({m.rel: body(m) for m in found})
     [g] = pack_groups(found, GiB, "s")
     op = Op(OpKind.MAP, FileMeta(g.rel, sum(m.size for m in g.members), mtime=1000.0),
             members=g.members)
-    dst = Store({})
+    dst = Store({}, piped=piped)
     assert [r.outcome for r in run(PACK, [op], src, dst)] == [Outcome.DONE]
     assert len(dst.data[g.rel]) == g.size and src.reads == 40
     dst.times[g.rel] = 2000.0  # newer than its files, and as big as it should be

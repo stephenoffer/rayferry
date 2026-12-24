@@ -34,10 +34,34 @@ from ray.exceptions import TaskCancelledError
 from rayferry import cluster, dispatch
 from rayferry.backends.base import GiB, MiB
 from rayferry.dispatch import Dispatcher
-from rayferry.meta import FileMeta, Op, OpKind, OpResult, Outcome, Spec, Stats, Unit, UnitResult
+from rayferry.meta import (
+    FileMeta,
+    MapJob,
+    Op,
+    OpKind,
+    OpResult,
+    Outcome,
+    Spec,
+    Stats,
+    Unit,
+    UnitResult,
+)
 from rayferry.meta import type_key as type_of
 from rayferry.model import PRIORS, Model, endpoint_kind
-from rayferry.packer import STREAM_CHUNK, Route, pipes
+from rayferry.packer import (
+    CONNECTION,
+    HASH_AHEAD,
+    MAP_RANGE,
+    OVERHEAD,
+    READERS,
+    STREAM_CHUNK,
+    Route,
+    hash_key,
+    map_ranges,
+    op_size,
+    pipes,
+)
+from rayferry.pipe import HELD
 from rayferry.probe import Counters, Preflight
 from rayferry.scan import ScanConfig
 from rayferry.state import State
@@ -86,18 +110,77 @@ def nvme() -> Store:
 @dataclass(frozen=True, slots=True)
 class Req:
     ep: str
-    side: str  # r, w, c, m, u or d, as the worker times it; p: a read piped into its write
-    cls: str  # r or w: the store limit it counts against
+    side: str  # r, w, c, m, u, d or f, as the worker times it; p: a read piped into its write
+    cls: str  # r or w: the store limit it counts against; f: a map's function, in the thread
     tkey: str
     size: int
     keys: int = 1  # requests it is to the store: a batch delete is one per key
+    parts: tuple[int, ...] = ()  # a group's files, read side by side: each timed by itself
 
 
-def requests(op: Op, src: str, dst: str, piped: bool = False) -> list[Req]:
+def halves(req: Req, dst: str) -> list[Req]:
+    """A piped request as the worker makes it: a read, and a write from its first byte on. A
+    write under way already, a pack's shard after its first files, is no new request (keys 0)."""
+    return [Req(req.ep, "r", "r", req.tkey, req.size, parts=req.parts),
+            Req(dst, "w", "w", req.tkey, req.size, keys=req.keys)]
+
+
+@dataclass(frozen=True)
+class Work:
+    """What a job does with each file, and what that really costs, for rayferry to learn."""
+
+    job: str = "copy"  # or check, hash, restore, map, pack, compact
+    algos: tuple[str, ...] = ()  # hash: the digests
+    fn_cpu: float = 1 / 50e6  # CPU seconds a map's function takes per byte it is given
+    fn_out: float = 1.0  # and the bytes it returns per byte
+    digest: float = 1 / 1e9  # CPU seconds a hash's digests take per byte
+    target: int = 256 * MiB  # pack and compact: the bytes of an output
+
+
+FN = "fn://bench.fn"  # a map's function, as the model knows it
+
+
+def map_job(work: Work) -> MapJob | None:
+    if work.job not in ("map", "pack", "compact"):
+        return None
+    gather = "" if work.job == "map" else work.job
+    return MapJob("bench:fn", FN, writes=True, gather=gather, target=work.target,
+                  name="part" if gather else "")
+
+
+def requests(op: Op, src: str, dst: str, piped: bool = False, work: Work = Work()) -> list[Req]:
     """The requests a worker makes for an op, in order."""
     f, k = op.file, op.kind
     tkey = f.type_key if f else ""
     size = op.end - op.start if k in (OpKind.PART, OpKind.COPY_PART) else (f.size if f else 0)
+    if k in (OpKind.CHECK, OpKind.HASH):  # a chunk at a time: of both ends, to check
+        key = tkey if k is OpKind.CHECK else hash_key(tkey, op.algos)
+        chunks = [min(STREAM_CHUNK, op.end - at) for at in range(op.start, op.end, STREAM_CHUNK)]
+        if k is OpKind.HASH:  # HASH_AHEAD side by side, digested in order: as fast as one core
+            return [Req(src, "r", "r", key, sum(chunks[i:i + HASH_AHEAD]),
+                        parts=tuple(chunks[i:i + HASH_AHEAD]))
+                    for i in range(0, len(chunks), HASH_AHEAD)] or [Req(src, "r", "r", key, 0)]
+        return [Req(ep, "r", "r", key, n) for ep in (src, dst) for n in chunks or [0]]
+    if k is OpKind.RESTORE:
+        return [Req(src, "u", "w", "restore", 0)]
+    if k is OpKind.MAP:  # read, the function in the thread, and what it returns written
+        if op.members:
+            sizes = [m.size for m in op.members]
+            if piped and work.job == "pack":  # its shard written as they are read: one write
+                return [Req(src, "p", "r", op.members[0].type_key, sum(sizes[i:i + READERS]),
+                            keys=int(i == 0), parts=tuple(sizes[i:i + READERS]))
+                        for i in range(0, len(sizes), READERS)]
+            reads = [Req(src, "r", "r", op.members[0].type_key, sum(sizes[i:i + READERS]),
+                         parts=tuple(sizes[i:i + READERS])) for i in range(0, len(sizes), READERS)]
+        elif op.end or f is None or map_ranges(f) == 1:
+            reads = [Req(src, "r", "r", tkey, op.end - op.start if op.end else size)]
+        else:  # ranges, HASH_AHEAD side by side
+            n = [min(MAP_RANGE, size - at) for at in range(0, size, MAP_RANGE)]
+            reads = [Req(src, "r", "r", tkey, sum(n[i:i + HASH_AHEAD]),
+                         parts=tuple(n[i:i + HASH_AHEAD])) for i in range(0, len(n), HASH_AHEAD)]
+        given = sum(r.size for r in reads)
+        return [*reads, Req(FN, "f", "f", tkey, given),
+                Req(dst, "w", "w", tkey, int(given * work.fn_out))]
     if pipes(op, size, piped):
         return [Req(src, "p", "r", tkey, size)]  # and one to the destination: see World
     if k in (OpKind.FILE, OpKind.PART):
@@ -136,13 +219,16 @@ NEXT, TOKEN, WAIT, LATENCY, BYTES, DONE = range(6)
 
 
 class Thread:
-    __slots__ = ("at", "attempt", "dims", "finished", "first", "index", "left", "op", "reqs",
-                 "since", "speed", "state", "weight")
+    __slots__ = ("at", "attempt", "cpu", "dims", "factor", "finished", "first", "index", "left",
+                 "op", "python", "reqs", "since", "speed", "state", "weight")
 
     def __init__(self) -> None:
         self.state, self.left, self.at, self.attempt = NEXT, 0.0, 0, 0
         self.index, self.since, self.finished, self.speed, self.weight = -1, 0.0, 0.0, 0.0, 1.0
         self.first = 0.0  # of a piped request: the read's first-byte latency
+        # CPU seconds the request under way takes for each byte it moves (or 1, while it runs
+        # Python: its CPU is what it waits on), and the share of its speed the cores give it.
+        self.cpu, self.factor, self.python = 0.0, 1.0, False
         self.op: Op | None = None
         self.reqs: list[Req] = []
         self.dims: list[tuple[str, ...]] = []
@@ -163,6 +249,7 @@ class Running:
         self.tokens, self.stamp = self.burst, begins  # full, as a worker's bucket starts
         self.result: UnitResult | None = None
         self.cancelled = False
+        self.gil = 0.0  # cores its threads' Python wanted, at the step's start
 
     def take(self, now: float) -> float:
         """Seconds to wait for a token to start an op; 0 if one was taken."""
@@ -199,9 +286,10 @@ class Overtime(Exception):
 class World:
     def __init__(self, machines: dict[str, Machine], stores: dict[str, Store], src: str,
                  dst: str, dt: float = 0.02, seed: int = 1, limit: float = 900.0,
-                 piped: bool = False) -> None:
+                 piped: bool = False, work: Work = Work()) -> None:
         self.machines, self.stores, self.src, self.dst = machines, stores, src, dst
         self.piped = piped  # reads go to their writes as they arrive, as the route says
+        self.work = work
         self.t, self.dt, self.deadline = START, dt, START + limit
         self.rng = random.Random(seed)
         self.units: list[Running] = []
@@ -209,8 +297,14 @@ class World:
                         for n in machines}
         self.workers = dict.fromkeys(machines, 0)  # processes started on each node
         self.issued: dict[tuple[str, str], float] = {}  # requests this step, by store and class
+        # Batch deletes under way: (store and class, keys a second, from, until). S3 deletes a
+        # batch's keys one by one in the 1.5 s its request takes; counted when it was sent, a
+        # batch of 1,000 alone came to a second's worth of keys, and deletes at 3,500 keys a
+        # second, all S3 takes, looked overloaded half of the time.
+        self.batches: list[tuple[tuple[str, str], float, float, float]] = []
         self.load: dict[tuple[str, str], float] = {}  # requests a second, over about a second
         self.throttles = 0
+        self.level: dict[str, float] = {}  # a thread's share of a node's cores, where they are full
 
     # -- what Ray and the probes see ----------------------------------------------------------
 
@@ -264,11 +358,16 @@ class World:
                 if th.state == BYTES:
                     for d in th.dims:
                         sharing[d] = sharing.get(d, 0.0) + th.weight
+        self._share_cores(live, sharing)
         for r in live:
             for th in r.threads:
                 if th.state != DONE:
                     self._advance(th, r, now, dt, sharing)
         self.t = now + dt
+        for key, rate, start, _ in self.batches:
+            if start <= now:
+                self.issued[key] = self.issued.get(key, 0.0) + rate * dt
+        self.batches = [b for b in self.batches if b[3] > self.t]
         for key, n in self.issued.items():
             self.load[key] = self.load.get(key, 0.0) + (n / dt - self.load.get(key, 0.0)) * min(
                 1.0, dt)
@@ -285,8 +384,92 @@ class World:
         r.result = UnitResult(
             r.unit.uid, end - r.begins, sorted(r.results, key=lambda x: x.index), r.stats,
             r.read, r.written, r.requests, {k: end - t for k, t in r.throttled.items()},
-            peak=r.unit.memory // 2)
+            peak=self.peak(r.unit))
         self.units.remove(r)
+
+    def cpu_of(self, req: Req) -> float:
+        """CPU seconds a request really takes."""
+        python, per_byte = self.cpu_split(req)
+        return python + per_byte * (0 if req.side == "f" else req.size)
+
+    def cpu_split(self, req: Req) -> tuple[float, float]:
+        """A request's CPU: seconds of Python, which holds its process's one interpreter, and
+        seconds for each byte, which do not (TLS, copies and digests in C). A transfer takes
+        what the priors say; a map's function, all Python, what the work says; a hash its
+        digests on top of its read."""
+        if req.side == "f":
+            return 0.001 + req.size * self.work.fn_cpu, 0.0
+        if req.side == "p":
+            r, w = (self.cpu_split(one) for one in halves(req, self.dst))
+            return r[0] + w[0], r[1] + w[1]
+        p = PRIORS[endpoint_kind(req.ep)][req.side]
+        return max(1, len(req.parts)) * p.c0, p.c1 + (self.work.digest if "#" in req.tkey else 0)
+
+    def _rate(self, th: Thread, sharing: dict[tuple[str, ...], float]) -> float:
+        """Its speed through all it shares with other transfers, and one core at most."""
+        rate = th.speed
+        for d in th.dims:
+            rate = min(rate, self.cap(d) * th.weight / max(sharing.get(d, 0.0), th.weight))
+        return min(rate, 1 / th.cpu) if th.cpu else rate
+
+    def _share_cores(self, live: list[Running], sharing: dict[tuple[str, ...], float]) -> None:
+        """What share of that speed each thread's cores give it this step. A process runs one
+        thread of Python at a time, so the Python of a unit's threads shares a core; and a node
+        gives each thread that wants more than an equal share of its cores that share, and the
+        others what they want, as a kernel's scheduler does."""
+        wants: dict[str, list[tuple[Thread, float]]] = {}
+        self.level = {}
+        for r in live:
+            busy = [(th, self._rate(th, sharing) * th.cpu) for th in r.threads
+                    if th.state == BYTES and th.cpu]
+            python = r.gil = sum(u for th, u in busy if th.python)
+            out = wants.setdefault(r.unit.node, [])
+            for th, u in busy:
+                th.factor = 1.0
+                if python > 1 and th.python:
+                    th.factor, u = 1 / python, u / python
+                out.append((th, u))
+        for node, busy in wants.items():
+            left = float(self.machines[node].cpus)
+            if sum(u for _, u in busy) <= left:
+                continue
+            busy.sort(key=lambda x: x[1])
+            for i, (_, u) in enumerate(busy):
+                share = left / (len(busy) - i)
+                if u > share:
+                    for other, v in busy[i:]:
+                        other.factor *= share / v
+                    self.level[node] = share
+                    break
+                left -= u
+
+    def _contended(self, th: Thread, r: Running, sharing: dict[tuple[str, ...], float]) -> float:
+        """The share of its speed a thread that starts to use a core during a step gets: what
+        those that used one at its start were given. Given all of it, ops whose Python took
+        less than a step ran at full speed however many shared the cores, and a node of 32
+        CPUs used 46."""
+        gil = 1 / (1 + r.gil) if th.python else 1.0  # its share of its process's interpreter
+        want = self._rate(th, sharing) * th.cpu * gil
+        return gil * min(1.0, self.level.get(r.unit.node, math.inf) / want) if want else 1.0
+
+    def peak(self, unit: Unit) -> int:
+        """The most a unit's process held: what each thread holds of the op it runs, at the
+        most, past what the process takes before any data. A map's function holds the file
+        and what it returns; a whole file read before its write, it and a copy of part of it;
+        a piped one or a chunk, its buffers."""
+        def held(op: Op) -> float:
+            size = op_size(op)
+            if op.kind is OpKind.MAP:
+                return size * (1 + self.work.fn_out)
+            if op.kind in (OpKind.FILE, OpKind.PART):
+                return 2 * min(size, HELD) if pipes(op, size, self.piped) else 1.5 * size
+            if op.kind is OpKind.HASH:
+                return min(size, HASH_AHEAD * STREAM_CHUNK)
+            if op.kind in (OpKind.CHECK, OpKind.STREAM):
+                return 2 * min(size, STREAM_CHUNK)
+            return CONNECTION
+        most = max((held(op) for op in unit.ops), default=0.0)
+        return int(OVERHEAD + min(max(1, unit.threads), len(unit.ops)) * most)
 
     def cap(self, dim: tuple[str, ...]) -> float:
         kind, who = dim[0], dim[1]
@@ -302,15 +485,19 @@ class World:
         return store.copy_bandwidth if kind == "copy" else store.bandwidth
 
     def _dims(self, req: Req, r: Running) -> tuple[list[tuple[str, ...]], float]:
+        if req.side == "f":  # in the thread: only the cores limit it
+            return [], math.inf
         store, node = self.stores[req.ep], r.unit.node
-        spread = self.rng.uniform(0.7, 1.3)  # connections differ in speed
-        if req.side == "p":  # through the read's side and the write's, at the slower's speed
-            dst = self.stores[self.dst]
+        # Connections differ in speed; a group's files are read on a connection each.
+        jitter = self.rng.uniform(0.7, 1.3)
+        spread = jitter * max(1, len(req.parts))
+        if req.side == "p":  # through the read's side and the write's, at the slower's speed:
+            dst = self.stores[self.dst]  # the write on one connection
             dims = [("proc", node, str(r.unit.uid)), ("disk_r" if store.local else "rx", node),
                     ("disk_w" if dst.local else "tx", node)]
             dims += [("out", req.ep)] if math.isfinite(store.bandwidth) else []
             dims += [("in", self.dst)] if math.isfinite(dst.bandwidth) else []
-            return dims, min(store.stream, dst.stream) * spread
+            return dims, min(store.stream * spread, dst.stream * jitter)
         if req.side == "c":
             return ([("copy", req.ep)] if math.isfinite(store.copy_bandwidth) else []), (
                 store.copy_stream * spread)
@@ -338,21 +525,34 @@ class World:
     def _issue(self, th: Thread, r: Running, now: float) -> None:
         """Send the thread's next request; a throttled one starts the op again later."""
         req = th.reqs[th.at]
-        sent = [req] if req.side != "p" else [Req(req.ep, "r", "r", req.tkey, req.size),
-                                              Req(self.dst, "w", "w", req.tkey, req.size)]
+        if req.side == "f":  # a map's function asks no store
+            r.requests[(req.ep, req.side)] = r.requests.get((req.ep, req.side), 0) + 1
+            th.state, th.left, th.since = LATENCY, 0.0, now
+            return
+        sent = [req] if req.side != "p" else [
+            one for one in halves(req, self.dst) if one.keys]
         latency, throttled = 0.0, False
         for one in sent:  # a piped read's write starts after its first byte
             store, key = self.stores[one.ep], (one.ep, one.cls)
-            self.issued[key] = self.issued.get(key, 0.0) + one.keys
             r.requests[(one.ep, one.side)] = r.requests.get((one.ep, one.side), 0) + one.keys
             limit = store.reads if one.cls == "r" else store.writes
             load = self.load.get(key, 0.0)
-            latency += self._latency(one, load, limit)
-            th.first = latency if one.side == "r" else th.first
             throttled |= load > limit and self.rng.random() > limit / load
-            if throttled:
+            if throttled:  # SlowDown comes back at once, not after the work it refused
+                self.issued[key] = self.issued.get(key, 0.0) + 1
+                latency += store.meta_latency * self.rng.lognormvariate(0.0, 0.4)
                 req = one
                 break
+            took = self._latency(one, load, limit)
+            if one.parts:  # a pool: one's wait for its first byte passes in the others' Python
+                took = max(0.0, took - (len(one.parts) - 1) * self.cpu_split(one)[0] / len(
+                    one.parts))
+            if one.keys > 1:
+                self.batches.append((key, one.keys / took, now + latency, now + latency + took))
+            else:
+                self.issued[key] = self.issued.get(key, 0.0) + 1
+            latency += took
+            th.first = latency if one.side == "r" else th.first
         if throttled:
             self.throttles += 1
             r.throttled[(req.ep, req.side)] = now
@@ -370,14 +570,13 @@ class World:
         req = th.reqs[th.at]
         # As the worker times them: a piped read until its last byte, and its write from the
         # read's first byte on.
-        timed = [(req, now - th.since)] if req.side != "p" else [
-            (Req(req.ep, "r", "r", req.tkey, req.size), now - th.since),
-            (Req(self.dst, "w", "w", req.tkey, req.size), now - th.since - th.first)]
+        timed = [(req, now - th.since)] if req.side != "p" else list(zip(
+            halves(req, self.dst), (now - th.since, now - th.since - th.first), strict=True))
         for one, seconds in timed:
-            p = PRIORS[endpoint_kind(one.ep)][one.side]
-            cpu = p.c0 + p.c1 * one.size  # what the worker spends is what the prior says it does
-            r.stats.setdefault((one.ep, one.side, one.tkey), Stats()).add(one.size, seconds, cpu)
-            self.counted[r.unit.node]["cpu"] += cpu
+            cpu = self.cpu_of(one)  # spent while its bytes moved: see _advance
+            for size in one.parts or (one.size,):  # a group's files each timed by itself
+                r.stats.setdefault((one.ep, one.side, one.tkey), Stats()).add(
+                    size, seconds, cpu * size / one.size if one.parts else cpu)
             if one.side == "r":
                 r.read += one.size
             elif one.side == "w":
@@ -390,6 +589,16 @@ class World:
             r.results.append(answer(th.index, th.op))
             th.state = NEXT
 
+    def _move(self, th: Thread, r: Running, req: Req,
+              sharing: dict[tuple[str, ...], float]) -> None:
+        """Start moving the request's bytes."""
+        th.state, th.left, th.python = BYTES, float(req.size), False
+        th.dims, th.speed = self._dims(req, r)
+        # TCP shares a link unevenly; a group's reads are a connection each.
+        th.weight = self.rng.uniform(0.5, 1.5) * max(1, len(req.parts))
+        th.cpu = self.cpu_split(req)[1]
+        th.factor = self._contended(th, r, sharing)
+
     def _advance(self, th: Thread, r: Running, now: float, budget: float,
                  sharing: dict[tuple[str, ...], float]) -> None:
         """Run one thread for `budget` seconds from `now`, through as many states as fit."""
@@ -401,7 +610,7 @@ class World:
                     th.state, th.finished = DONE, now
                     return
                 th.index, th.op, th.attempt = r.next, r.unit.ops[r.next], 0
-                th.reqs = requests(th.op, self.src, self.dst, self.piped)
+                th.reqs = requests(th.op, self.src, self.dst, self.piped, self.work)
                 r.next += 1
                 th.state = TOKEN
             elif s == TOKEN:
@@ -426,16 +635,17 @@ class World:
                 if th.left > 1e-12:
                     return
                 req = th.reqs[th.at]
-                if req.size:
-                    th.state, th.left = BYTES, float(req.size)
-                    th.dims, th.speed = self._dims(req, r)
-                    th.weight = self.rng.uniform(0.5, 1.5)  # TCP shares a link unevenly
+                python, _ = self.cpu_split(req)
+                if python:  # its Python first, at one core at most
+                    th.state, th.left, th.dims, th.speed, th.weight, th.cpu, th.python = \
+                        BYTES, python, [], 1.0, 1.0, 1.0, True
+                    th.factor = self._contended(th, r, sharing)
+                elif req.size:
+                    self._move(th, r, req, sharing)
                 else:
                     self._complete(th, r, now)
             elif s == BYTES:
-                rate = th.speed
-                for d in th.dims:
-                    rate = min(rate, self.cap(d) * th.weight / max(sharing.get(d, 0.0), th.weight))
+                rate = self._rate(th, sharing) * th.factor
                 moved = min(th.left, rate * budget)
                 used = moved / rate
                 th.left -= moved
@@ -444,9 +654,14 @@ class World:
                 for d in th.dims:
                     if d[0] in ("rx", "tx", "disk_r", "disk_w"):
                         self.counted[node][d[0]] += moved
+                self.counted[node]["cpu"] += moved * th.cpu
                 if th.left > 0:
                     return
-                self._complete(th, r, now)
+                req = th.reqs[th.at]
+                if th.python and req.size and req.side != "f":  # then its bytes
+                    self._move(th, r, req, sharing)
+                else:
+                    self._complete(th, r, now)
             else:
                 return
 
@@ -533,6 +748,7 @@ class Scenario:
     limit: float = 900.0
     move: bool = False  # each source is deleted once copied
     purge: bool = False  # rayferry delete: the files are deleted, not copied
+    work: Work = field(default_factory=Work)
 
 
 @dataclass
@@ -577,16 +793,21 @@ def simulated(world: World) -> Iterator[FakeRay]:
         yield fake
 
 
-def run(sc: Scenario, state_dir: str, dt: float = 0.02, piped: bool = True) -> Record:
+def run(sc: Scenario, state_dir: str, dt: float = 0.02, piped: bool = True,
+        seed: int = 1) -> Record:
     """piped: whether the worker hands reads to writes as they arrive, as it does between
-    stores that can (S3 over HTTPS, with awscrt where it is to send a CRC32C, and disks)."""
+    stores that can (S3 over HTTPS, with awscrt where it is to send a CRC32C, and disks).
+    seed: the world's chance, in connections' speeds and requests' times."""
     src, dst = backend(sc.src, sc.stores[sc.src]), backend(sc.dst, sc.stores[sc.dst])
-    local = sc.stores[sc.dst].local
+    local, work = sc.stores[sc.dst].local, sc.work
+    job = {"pack": "map", "compact": "map"}.get(work.job, work.job)
     route = Route(sc.src, sc.dst, src.network, dst.network, sc.copy, False, False, dst.caps,
-                  piped and not sc.copy, job="delete" if sc.purge else "copy")
+                  piped and not sc.copy, job="delete" if sc.purge else job, algos=work.algos,
+                  restore=(1, "Standard") if job == "restore" else (0, ""), map=map_job(work))
     world = World(sc.machines, sc.stores, sc.src, sc.dst, dt=dt, limit=sc.limit,
-                  piped=route.piped)
-    cfg = ScanConfig(overwrite="if-different", run_start=0.0, dst_dirs=local, purge=sc.purge)
+                  piped=route.piped, work=work, seed=seed)
+    cfg = ScanConfig(overwrite="if-different", run_start=0.0, dst_dirs=local, purge=sc.purge,
+                     check=job == "check")
     handler = _Cuts(world)
     log = logging.getLogger("rayferry")
     old = log.level
@@ -700,7 +921,7 @@ def show(sc: Scenario, out: Record, every: int = 2) -> None:
     eps = [k for k in out.trace[-1] if "|" in k and "." not in k.rsplit("|", 1)[1]]
     for row in out.trace[::every]:
         parts = [f"t {row['t']:5.1f} done {row['done'] / 1e9:6.1f}"]
-        for dim in ("rx", "tx", "disk_w", "cpu"):  # carried/admitted/estimate, GB/s or cores
+        for dim in ("rx", "tx", "disk_r", "disk_w", "cpu"):  # carried/admitted/estimate
             unit = 1.0 if dim == "cpu" else 1e9
             used, adm, cap = (sum(row[f"{n}.{dim}{x}"] for n in nodes) / unit
                               for x in (".used", ".admitted", ""))

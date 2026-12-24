@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections import deque
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -34,7 +35,7 @@ def test_finished_units_leave_no_demand_behind() -> None:
     """Units finishing in another order than they started must not leave a rounding residue:
     alignment() lets a unit past a full endpoint only when nothing else uses it."""
     d = cast(Any, object.__new__(Dispatcher))
-    d.ep_used, d.ep_users = {}, {}
+    d.ep_used, d.ep_users, d.capped = {}, {}, ""
     node = Node(id="n", cpu=8, ray_mem=1e9, probe=None, res={}, limit=8)
     rates = [0.1, 0.2, 0.7, 1 / 3, 2 / 3, 3e8 / 7, 1.1e9 / 3]
     flights = [Flight(cast(Any, SimpleNamespace(num_cpus=1.0, memory=1)),
@@ -101,6 +102,7 @@ def test_an_estimate_that_holds_work_back_is_binding() -> None:
     key = "s3://src|r|ops"
     d, node = learner()
     d.ep_res, d.ep_used, d.blocked = {key: Resource(560.0)}, {key: 436.0}, set()
+    d.listing.busy = True  # far from the end: more is listed yet
     d._candidates = lambda n: [SimpleNamespace(queue=0, demand={key: 218.0}, memory=1,
                                                threads=1)]
     assert d._choose(node, 0.0) is None
@@ -292,7 +294,7 @@ def test_a_copy_ends_without_waiting_for_a_unit_whose_twin_is_done() -> None:
     waited for the request: 63 s for a copy that takes 18."""
     d, _ = learner()
     d.listing = SimpleNamespace(busy=False, running={})
-    d.plan, d.stopping = SimpleNamespace(empty=lambda: True, all_listed=lambda: None), ""
+    d.plan, d.stopping = SimpleNamespace(empty=lambda: True, all_listed=lambda cpus: None), ""
     stuck = Flight(cast(Any, None), cast(Any, None), 0.0)
     d.flights = {"ref": stuck}
     d.cfg = SimpleNamespace(dst_dirs=False)
@@ -314,10 +316,10 @@ def test_a_run_ends_by_stopping_beaten_units_but_not_the_probes(
     """A sync still needs its nodes after the run, to list and delete at the destination."""
     nodes = Nodes(monkeypatch, {"a": OK})
     d, _ = learner()
-    d.nodes, d.joining = {"a": SimpleNamespace(probe=nodes.probe("a"))}, {}
+    d.nodes, d.joining = {"a": SimpleNamespace(probe=nodes.probe("a"), alive=True, cpu=8)}, {}
     d.listing, d.phases = SimpleNamespace(busy=False, open=False, running={}, todo=[]), {}
     d.started = 0.0
-    d.plan, d.stopping = SimpleNamespace(empty=lambda: True, all_listed=lambda: None), ""
+    d.plan, d.stopping = SimpleNamespace(empty=lambda: True, all_listed=lambda cpus: None), ""
     d.cfg = SimpleNamespace(dst_dirs=False, dry_run=False)
     beaten = Flight(cast(Any, None), cast(Any, None), 0.0)
     beaten.done = True
@@ -348,8 +350,9 @@ def test_progress_is_reported_once_a_second_and_at_the_end(
 
 
 def test_a_move_deletes_its_last_sources_past_a_beaten_unit(tmp_path: Path) -> None:
-    """The last deletes are sent once no work is out. A hung unit whose twin had finished
-    counted as work, so a move waited for it, and never sent them if it did not return."""
+    """The last deletes are sent once no copy is out. A hung unit whose twin had finished
+    counted as work, so a move waited for it, and never sent them if it did not return. And
+    deletes out counted as work: a move's last 885 waited 13 s on the batches before them."""
     d, _ = learner()
     state = State(Spec(str(tmp_path)), "s3://a", "s3://b", {})
     d.plan = Plan(ROUTE, cast(Any, Source()), state, Ledger(state), move=True, verify=True)
@@ -358,8 +361,10 @@ def test_a_move_deletes_its_last_sources_past_a_beaten_unit(tmp_path: Path) -> N
     d.src, d.claimed = SimpleNamespace(caps=SimpleNamespace(delete_batch=1000)), True
     d.route = ROUTE
     d.cfg, d.stopping = SimpleNamespace(dst_dirs=False, purge=False), ""
-    late = Flight(cast(Any, None), cast(Any, None), 0.0)
-    d.flights = {"ref": late}
+    copy = SimpleNamespace(ops=[SimpleNamespace(kind=OpKind.COPY)])
+    late = Flight(cast(Any, copy), cast(Any, None), 0.0)
+    deletes = SimpleNamespace(ops=[SimpleNamespace(kind=OpKind.DELETE)])
+    d.flights = {"ref": late, "deletes": Flight(cast(Any, deletes), cast(Any, None), 0.0)}
     d._fill(0.0)
     assert not d.plan.queues.meta  # its work is not done: it may still need a source
     late.done = True
@@ -379,13 +384,31 @@ def test_early_units_are_short() -> None:
     assert d._target() == dispatch.TARGET
 
 
+@pytest.mark.parametrize(("unsent", "target", "parts"), [
+    (60.0, dispatch.TARGET, dispatch.TARGET),  # more waits than runs
+    (20.0, dispatch.TARGET / 4, dispatch.TARGET),  # 20 wait, 80 run
+    (1.0, 0.5, dispatch.TARGET * 0.5),  # 1 waits, 99 run, and 5% of the work is not done
+])
+def test_the_last_units_sent_are_shorter(unsent: float, target: float, parts: float) -> None:
+    """A function's last units of large files ran 20 s, sent with half the work not done, with
+    eight nodes idle for most of that. Parts are alike, and shorter ones each wait as long
+    for the store: theirs shrink over the last 10% of the work."""
+    d, _ = learner()
+    d.explore_until, d.listing = -1.0, SimpleNamespace(busy=False)
+    d.plan = SimpleNamespace(unsent=lambda: unsent)
+    d.ledger = SimpleNamespace(remaining=lambda: 100.0, remaining_fraction=lambda: 0.05 if (
+        unsent == 1.0) else 1.0)
+    assert d._target() == pytest.approx(target)
+    assert d._target(parts=True) == pytest.approx(parts)
+
+
 def learner() -> tuple[Any, Node]:
     d = cast(Any, object.__new__(Dispatcher))
     d.model, d.ep_sig, d.throttled, d.cut_at = Model(), {}, set(), {}
     d.ep_moved, d.ep_rates = {}, {}
     d.route = SimpleNamespace(dst_ep="s3://dst")
     d.nodes, d.max_cpus, d.max_connections, d.capped = {}, None, None, ""
-    d.listing = SimpleNamespace(running={})
+    d.listing, d.flights, d.wall, d.ratios = SimpleNamespace(running={}), {}, 2.0, deque()
     return d, Node(id="n", cpu=8, ray_mem=1e9, probe=None, res={}, limit=8)
 
 
@@ -411,7 +434,7 @@ def flying(monkeypatch: pytest.MonkeyPatch, rename: bool = False, no_clobber: bo
     d.cfg = SimpleNamespace(dst_dirs=dirs)
     d.plan.unit_failed = lambda ops, why, lost: d.plan.failed.append((ops, lost))
     d.listing, d.max_cpus = SimpleNamespace(busy=False, running={}), None
-    d.max_connections = None
+    d.max_connections, d.ratios = None, deque()
     d.capped = ""
     d.ledger = SimpleNamespace(remaining_fraction=lambda: 0.0)
     unit = SimpleNamespace(predicted=1.0, queue=queue, num_cpus=1.0, memory=1, ops=["op"],
@@ -445,6 +468,24 @@ def test_a_unit_has_one_twin_in_its_life(monkeypatch: pytest.MonkeyPatch) -> Non
     d._on_unit("ref1")
     d._speculate(102.0)
     assert len(launched) == 2 and d.plan.failed == []  # the first is still at work
+
+
+def test_a_unit_late_as_its_peers_are_has_no_twin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Copies of 600 GB inside S3 ran 7 times as long as predicted, every one, as the store
+    copied all it could: a twin of each copied a third of the files twice. A unit late among
+    units on time waits on something of its own, and has one."""
+    d, launched = flying(monkeypatch)
+    peer = Flight(d.flights["ref0"].unit, d.flights["ref0"].cand, 0.0)
+    d.flights["peer"], peer.refs["peer"] = peer, d.nodes["b"]  # sent, as _launch sends one
+    d._speculate(100.0)
+    assert launched == ["a"]  # both 100 times as long, and nothing on time lately
+    d.ratios.extend([1.2, 0.9, 7.0])  # lately, most on time
+    d._speculate(100.0)
+    assert len(launched) == 3
+    d.ratios.extend([90.0, 100.0, 110.0, 120.0])
+    peer.twinned = d.flights["ref0"].twinned = False
+    d._speculate(100.0)
+    assert len(launched) == 3  # lately, most as late
 
 
 @pytest.mark.parametrize("only_once", [{"rename": True}, {"no_clobber": True}])
