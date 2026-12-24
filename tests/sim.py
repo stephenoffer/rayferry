@@ -79,6 +79,7 @@ class Machine:
     disk_r: float = 2.5e9
     disk_w: float = 1.8e9
     probed_disk_w: float | None = None  # what preflight measures, for a local destination
+    probed_disk_r: float | None = None  # and for a local source
     process: float = 1.2e9  # bytes/s one worker process moves, all its threads together
     memory: float = 128e9
 
@@ -846,7 +847,8 @@ def run(sc: Scenario, state_dir: str, dt: float = 0.02, piped: bool = True,
                 probe = SimpleNamespace(counters=SimpleNamespace(
                     remote=lambda node=node: Ref(counters=world.counters(node))))
                 pf = Preflight(ok=True, cpu_limit=float(m.cpus), mem_limit=int(m.memory),
-                               disk_w_bps=m.probed_disk_w if local else None)
+                               disk_w_bps=m.probed_disk_w if local else None,
+                               disk_r_bps=m.probed_disk_r if sc.stores[sc.src].local else None)
                 found[node] = (info(node, m), probe, pf)
             disp.add_nodes(found)
             disp.plan.add(sc.files)  # a delete's, into batches as the dispatcher fills units

@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import contextlib
 import glob
+import itertools
 import math
 import os
 import posixpath
+import random
 import resource
 import shutil
+import sys
 import threading
 import time
 import uuid
@@ -148,6 +151,7 @@ class Preflight:
     nic_bps: float = 0.0
     free: int | None = None
     disk_w_bps: float | None = None  # measured write speed of a local destination
+    disk_r_bps: float | None = None  # measured read speed of a local source
     case_insensitive: bool = False
     overlaps: bool = False  # with the source, under another name
     notes: list[str] = field(default_factory=list)  # worth a warning, not exclusion
@@ -169,6 +173,74 @@ def write_speed(root: str) -> float:
         with contextlib.suppress(OSError):
             os.unlink(path)
     return 64 * MiB / max(time.monotonic() - started, 1e-3)
+
+
+def read_speed(root: str, walks: int = 32) -> float | None:
+    """Bytes/s one sequential read of up to 64 MiB of a file under root reaches, its cached
+    pages dropped first: where the disk's read estimate starts, as write_speed's does for
+    writes. From a guess of 500 MB/s a node's card was full 12 s into an upload of 35 GB from
+    a disk that read 2.5 GB/s, in tests/sim.py. Of the largest file _largest finds, only if it
+    is 16 MiB or more: a smaller one times its opening more than the disk. None if there is
+    none, or it cannot be read."""
+    best, size = _largest(root, walks)
+    if size < 16 * MiB:
+        return None
+    n = min(size, 64 * MiB)
+    try:
+        fd = os.open(best, os.O_RDONLY)
+        try:
+            if sys.platform == "linux":  # pages read earlier would time memory, not the disk
+                os.posix_fadvise(fd, 0, n, os.POSIX_FADV_DONTNEED)
+            started, got = time.monotonic(), 0
+            while got < n and (block := os.read(fd, min(MiB, n - got))):
+                got += len(block)
+            return got / max(time.monotonic() - started, 1e-3) if got >= 16 * MiB else None
+        finally:
+            os.close(fd)
+    except OSError:
+        return None
+
+
+def _largest(root: str, walks: int) -> tuple[str, int]:
+    """The largest file found on `walks` random ways down from root, and its size: 16 files
+    looked at in each folder on the way, each folder listed once, no more than its first
+    10,000 entries. The first 1,000 files of a walk of the tree can all be in one folder of
+    small ones, such as a tree's tiny/ next to its large/."""
+    rng, best, size = random.Random(0), "", 0
+    listed: dict[str, tuple[list[os.DirEntry[str]], list[str]]] = {}
+    for _ in range(walks):
+        top = root
+        for _ in range(32):  # folders down, at most
+            if top not in listed:
+                listed[top] = _entries(top)
+            files, dirs = listed[top]
+            for e in rng.sample(files, min(16, len(files))):
+                if (n := _size(e)) > size:
+                    best, size = e.path, n
+            if not dirs:
+                break
+            top = rng.choice(dirs)
+    return best, size
+
+
+def _size(e: os.DirEntry[str]) -> int:
+    """A file's size, not its link's target's, which may be elsewhere; 0 if it is gone."""
+    try:
+        return e.stat(follow_symlinks=False).st_size
+    except OSError:
+        return 0
+
+
+def _entries(top: str) -> tuple[list[os.DirEntry[str]], list[str]]:
+    """A folder's files and the paths of its folders, of its first 10,000 entries: a folder can
+    hold millions. None of either if it cannot be listed."""
+    try:
+        with os.scandir(top) as found:
+            entries = list(itertools.islice(found, 10_000))
+        return ([e for e in entries if e.is_file(follow_symlinks=False)],
+                [e.path for e in entries if e.is_dir(follow_symlinks=False)])
+    except OSError:
+        return [], []
 
 
 def readable(s: Backend, samples: Sequence[FileMeta]) -> None:
@@ -299,6 +371,8 @@ class NodeProbe:
             elif kind == "dir":
                 patiently(s, s.peek)
                 readable(s, samples)
+                if (root := local_root(src)) is not None:
+                    out.disk_r_bps = read_speed(root)
             if not sees(src):
                 out.errors.append("source directory is not shared with this node")
         except Exception as exc:

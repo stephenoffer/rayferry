@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from typing import Any
 
@@ -5,7 +6,7 @@ import pytest
 
 import rayferry
 from rayferry import cluster, probe
-from rayferry.probe import write_speed
+from rayferry.probe import read_speed, write_speed
 
 
 @pytest.fixture
@@ -151,3 +152,33 @@ def test_a_local_destinations_write_speed_is_measured(tmp_path: Path) -> None:
     node = cluster.new_node(cluster.NodeInfo("n", 32, 1e11, ""), None,
                             cluster.Preflight(ok=True, disk_w_bps=measured, mem_limit=10**11))
     assert node.res["disk_w"].cap == measured
+
+
+def test_a_local_sources_read_speed_is_measured_from_its_largest_file(tmp_path: Path) -> None:
+    """The disk's read estimate starts from a read of a source file, not a 500 MB/s guess: from
+    that, a node's card was full 12 s into an upload from a disk that read 2.5 GB/s. Files of
+    under 16 MiB time their opening more than the disk, and give no measure."""
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "small").write_bytes(b"x" * 1000)
+    assert read_speed(str(tmp_path)) is None
+    (tmp_path / "a" / "big").write_bytes(os.urandom(20 * 1024 * 1024))
+    measured = read_speed(str(tmp_path))
+    assert measured is not None and measured > 0
+    node = cluster.new_node(cluster.NodeInfo("n", 32, 1e11, ""), None,
+                            cluster.Preflight(ok=True, disk_r_bps=measured, mem_limit=10**11))
+    assert node.res["disk_r"].cap == measured
+    plain = cluster.new_node(cluster.NodeInfo("n", 32, 1e11, ""), None,
+                             cluster.Preflight(ok=True, mem_limit=10**11))
+    assert plain.res["disk_r"].cap == 500e6
+
+
+def test_the_read_probe_finds_a_large_file_past_a_folder_of_small_ones(tmp_path: Path) -> None:
+    """A walk of the tree's first 1,000 files found only small ones, in a folder of them that
+    came first, and the estimate stayed at its guess."""
+    for i in range(1500):
+        (tmp_path / f"tiny{i:04}").write_bytes(b"x")
+    (tmp_path / "large").mkdir()
+    (tmp_path / "large" / "big").write_bytes(os.urandom(20 * 1024 * 1024))
+    assert probe._largest(str(tmp_path), 32) == (str(tmp_path / "large" / "big"), 20 * 1024 * 1024)
+    measured = read_speed(str(tmp_path))
+    assert measured is not None and measured > 0
