@@ -338,18 +338,24 @@ def test_perf_profile_and_profile_together_are_refused(capfd: pytest.CaptureFixt
     assert "--perf-profile alone" in capfd.readouterr().err
 
 
-@pytest.mark.parametrize(("ray_up", "started_here", "fast"), [
-    (True, False, True),  # joined a running cluster: out at once
-    (True, True, False),  # Ray started here: its shutdown stops it
-    (False, False, False),  # Ray never used
+@pytest.mark.parametrize(("ray_up", "started_here", "client", "fast"), [
+    (True, False, False, True),  # joined a running cluster: out at once
+    (True, True, False, False),  # Ray started here: its shutdown stops it
+    (True, False, True, False),  # through Ray Client: the server would wait for it to return
+    (False, False, False, False),  # Ray never used
 ])
 def test_the_command_leaves_a_cluster_it_joined_at_once(
-        monkeypatch: pytest.MonkeyPatch, ray_up: bool, started_here: bool, fast: bool) -> None:
+        monkeypatch: pytest.MonkeyPatch, ray_up: bool, started_here: bool, client: bool,
+        fast: bool) -> None:
     """Ray's shutdown and Python's of pyarrow, boto3 and Ray took 0.85 s more of every run."""
     import sys
     from types import SimpleNamespace
 
+    from ray.util.client import ray as client_ray
+
     from rayferry import cluster
+
+    monkeypatch.setattr(client_ray, "is_connected", lambda: client)
 
     class Left(Exception):
         pass

@@ -325,11 +325,17 @@ def entry() -> NoReturn:
     """The rayferry command: main(), then out. A driver that joined a running cluster leaves
     at once, its output flushed: Ray ends a job's workers and probes once its driver is gone,
     as it does for any driver, and its own shutdown and Python's of pyarrow, boto3 and Ray
-    took 0.85 s more of every run. Ray started here is stopped by that shutdown, so it has it."""
+    took 0.85 s more of every run. Ray started here is stopped by that shutdown, so it has it;
+    and through Ray Client (RAY_ADDRESS=ray://...) the server would hold a client that just
+    went, and what it runs, for a reconnect."""
     code = main()
     ray = sys.modules.get("ray")
     cluster = sys.modules.get("rayferry.cluster")
     if ray is None or cluster is None or not ray.is_initialized() or cluster.started_here:
+        sys.exit(code)
+    from ray.util.client import ray as client
+
+    if client.is_connected():
         sys.exit(code)
     for handler in logging.getLogger().handlers:  # a --log-file's
         handler.flush()
