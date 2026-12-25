@@ -266,3 +266,29 @@ def test_a_unit_of_deletes_asks_its_store_for_a_quarter_of_what_it_takes() -> No
     cand = meta_candidate(q, route, model, caps={"s3://a|w|ops": 35_000.0})
     assert cand.threads == 8 and len(cand.ops) == 8  # 8,000 keys of the 8,750 a second room
     assert 1.0 < cand.seconds < 2.0 and cand.demand["s3://a|w|ops"] <= 35_000 / 4
+
+
+@pytest.mark.parametrize(("gather", "caps", "streamed"), [
+    ("pack", replace(S3, pipe_to=True), True),  # tar into a pipe
+    ("pack", S3, False),  # made whole, then written
+    ("compact", S3, True),  # in parts of a multipart upload
+    ("compact", replace(POSIX, dirs=True), False),  # to a disk: made whole
+])
+def test_a_group_written_as_read_holds_its_files_read_ahead(
+        gather: str, caps: Caps, streamed: bool) -> None:
+    """Costed as made whole until its units said, 17 units of a pack took a node's memory for
+    6 s where it had room for 40: one holds READERS of its files and what waits to be sent."""
+    from rayferry.meta import MapJob
+    from rayferry.model import MAP_HELD
+    from rayferry.packer import READERS, STREAM_HELD, written_as_read
+
+    job = MapJob(f"rayferry.shards:{'tar' if gather == 'pack' else 'join'}", "fn://x",
+                 writes=True, gather=gather)
+    route = replace(Route("s3://a", "s3://b", True, True, False, False, False, caps), job="map",
+                    map=job)
+    members = tuple(FileMeta(f"{i:04d}", MiB) for i in range(1000))
+    op = Op(OpKind.MAP, FileMeta("out", 1000 * MiB), members=members)
+    held = op_cost(op, route, Model())[3]
+    assert written_as_read(job, caps) is streamed
+    assert held == (int(READERS * MiB * MAP_HELD) + STREAM_HELD if streamed
+                    else int(1000 * MiB * MAP_HELD))
