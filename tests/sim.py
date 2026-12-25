@@ -842,6 +842,7 @@ def run(sc: Scenario, state_dir: str, dt: float = 0.02, piped: bool = True,
     stores that can (S3 over HTTPS, with awscrt where it is to send a CRC32C, and disks).
     seed: the world's chance, in connections' speeds and requests' times."""
     src, dst = backend(sc.src, sc.stores[sc.src]), backend(sc.dst, sc.stores[sc.dst])
+    dst.caps = replace(dst.caps, pipe_to=piped)  # it takes what is piped to it, as the route says
     local, work = sc.stores[sc.dst].local, sc.work
     job = {"pack": "map", "compact": "map"}.get(work.job, work.job)
     route = Route(sc.src, sc.dst, src.network, dst.network, sc.copy, False, False, dst.caps,
