@@ -10,7 +10,7 @@ import os
 import re
 import sys
 import time
-from typing import IO, Any
+from typing import IO, Any, NoReturn
 
 from rayferry import (
     ALGOS,
@@ -321,6 +321,23 @@ def main(argv: list[str] | None = None) -> int:
         os.close(saved)
 
 
+def entry() -> NoReturn:
+    """The rayferry command: main(), then out. A driver that joined a running cluster leaves
+    at once, its output flushed: Ray ends a job's workers and probes once its driver is gone,
+    as it does for any driver, and its own shutdown and Python's of pyarrow, boto3 and Ray
+    took 0.85 s more of every run. Ray started here is stopped by that shutdown, so it has it."""
+    code = main()
+    ray = sys.modules.get("ray")
+    cluster = sys.modules.get("rayferry.cluster")
+    if ray is None or cluster is None or not ray.is_initialized() or cluster.started_here:
+        sys.exit(code)
+    for handler in logging.getLogger().handlers:  # a --log-file's
+        handler.flush()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
 def _main(argv: list[str] | None, out: IO[str]) -> int:
     args = _parser().parse_args(argv)
     if args.command == "completion":  # none of the options below are its
@@ -581,4 +598,4 @@ def _mapped(s: dict[str, Any], command: str = "map") -> str:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    entry()
