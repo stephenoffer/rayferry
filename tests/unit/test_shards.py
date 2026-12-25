@@ -444,9 +444,9 @@ class Store(SimpleNamespace):
 
 
 def run(job: MapJob, ops: list[Op], src: Store, dst: Store, verify: bool = False,
-        ) -> list[OpResult]:
+        meter: Meter | None = None) -> list[OpResult]:
     unit = SimpleNamespace(verify=verify, no_clobber=False, threads=2, map=job)
-    x = Ctx(cast(Any, unit), cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf))
+    x = Ctx(cast(Any, unit), cast(Any, src), cast(Any, dst), meter or Meter(), Pace(math.inf))
     return worker._results(ops, x, lambda i, op: worker._run_op(
         i, op, x, TokenBucket(math.inf, 2), threading.Event()))
 
@@ -454,14 +454,19 @@ def run(job: MapJob, ops: list[Op], src: Store, dst: Store, verify: bool = False
 @pytest.mark.parametrize("piped", [False, True])
 def test_a_shard_is_written_as_it_is_read_where_a_store_can_take_it(piped: bool) -> None:
     """Its files in order, read READERS at a time, as the shard tar makes of them: the same
-    bytes, and the same CRC32C, whether written whole or as they come."""
+    bytes, and the same CRC32C, whether written whole or as they come. Either way the tar's
+    work is timed as the function's, over every byte: written as they came, it was not timed,
+    and the planner costed a shard's CPU at its prior for a function, 40 times tar's."""
     found = files(*((f"{i:03d}.jpg", 1000 + 37 * i) for i in range(4 * READERS)))
     src, dst = Store({m.rel: body(m) for m in found}), Store({}, piped=piped)
     dst.src = src
     [g] = pack_groups(found, GiB, "s")
-    op = Op(OpKind.MAP, FileMeta(g.rel, sum(m.size for m in g.members), mtime=1000.0),
-            members=g.members)
-    [r] = run(PACK, [op], src, dst, verify=True)
+    out = FileMeta(g.rel, sum(m.size for m in g.members), mtime=1000.0)
+    op = Op(OpKind.MAP, out, members=g.members)
+    meter = Meter()
+    [r] = run(PACK, [op], src, dst, verify=True, meter=meter)
+    timed = meter.stats[(PACK.endpoint, "f", out.type_key)]
+    assert timed.s == sum(m.size for m in found) and timed.n == (len(found) if piped else 1)
     want = tar([body(m) for m in g.members], g.members)
     assert r.outcome is Outcome.DONE and dst.data == {g.rel: want}
     assert r.crc32c == google_crc32c.value(want) and src.reads == len(found)
