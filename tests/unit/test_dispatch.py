@@ -507,6 +507,33 @@ def test_a_unit_has_one_twin_in_its_life(monkeypatch: pytest.MonkeyPatch) -> Non
     assert len(launched) == 2 and d.plan.failed == []  # the first is still at work
 
 
+def test_a_node_runs_a_unit_more_for_each_that_only_writes(
+        monkeypatch: pytest.MonkeyPatch) -> None:
+    """A unit that has run a map's function on all its files gives its node a slot until it
+    ends: told twice, it counts once; its twin on another node gives that node none; and told
+    after it ended, it gives nothing."""
+    d, launched = flying(monkeypatch)
+    a, b = d.nodes["a"], d.nodes["b"]
+    d.flights["ref0"].unit.uid = 7
+    d._speculate(100.0)
+    assert launched == ["a", "b"]
+    slots = a.slots()
+    d._ran(a, {7})
+    d._ran(a, {7, 8})
+    assert (a.ran, b.ran, a.slots()) == (1, 0, slots + 1)
+
+    def died(ref: Any) -> None:
+        raise WorkerCrashedError
+
+    monkeypatch.setattr(dispatch.ray, "get", died)
+    d._on_unit("ref0")
+    assert (a.ran, a.slots()) == (0, slots)
+    d._ran(a, {7})
+    assert a.ran == 0
+    d._ran(b, {7})  # the twin, still at work
+    assert b.ran == 1
+
+
 def test_a_unit_late_as_its_peers_are_has_no_twin(monkeypatch: pytest.MonkeyPatch) -> None:
     """Copies of 600 GB inside S3 ran 7 times as long as predicted, every one, as the store
     copied all it could: a twin of each copied a third of the files twice. A unit late among

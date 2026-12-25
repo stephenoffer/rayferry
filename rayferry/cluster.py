@@ -30,6 +30,13 @@ UNIT_SHARE = 8  # at its estimates a node runs at least this many units: fine gr
 # once on a node overran EC2's credential service. One a CPU left a function in Python on 8 nodes
 # at 70-86% of their CPUs: a unit holds its process's one interpreter, and waits on reads.
 SLOTS = 1.25
+# And one more for each unit that has run a map's function on all its files, up to this many a
+# CPU: what is left of it is writing, which needs no core. Units of a function at 20 MB/s a
+# core, sent largest file first, ran their functions to an end together, and their 6 GB of
+# outputs took 4 s to send with the 40 slots of 32 CPUs taken: the CPUs fell to a third. With
+# a slot for each, such a map of 16-256 MiB files went from 79% of what the CPUs allow to 84%
+# in tests/sim.py.
+RAN_SLOTS = 0.75
 LOSSY = 0.02  # more retransmits than this above a path's usual share mean congestion
 
 log = logging.getLogger("rayferry")
@@ -172,6 +179,7 @@ class Node:
     demand: dict[str, float] = field(default_factory=dict)
     users: dict[str, int] = field(default_factory=dict)  # units counted in each demand
     running: int = 0
+    ran: int = 0  # of them, units that have run a map's function on all their files
     last: Counters | None = None
     pending: Any = None
     rates: dict[str, float] = field(default_factory=dict)
@@ -205,8 +213,9 @@ class Node:
                 f"breaker {self.breaker.level} {caps}")
 
     def slots(self) -> int:
-        """Units it may run at once: SLOTS a CPU."""
-        return max(1, int(SLOTS * self.cpu))
+        """Units it may run at once: SLOTS a CPU, and one for each unit that only writes what
+        a map's function made, up to RAN_SLOTS a CPU."""
+        return max(1, int(SLOTS * self.cpu)) + min(self.ran, int(RAN_SLOTS * self.cpu))
 
     def shares(self) -> float:
         """Units that share each estimate of the node at least: UNIT_SHARE, for fine grain to

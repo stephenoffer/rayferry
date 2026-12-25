@@ -277,3 +277,6 @@ def test_a_probe_hands_on_what_its_units_told_it_once() -> None:
     assert 2.0 <= c.throttles[("s3://src", "r")] < 3.0  # the latest
     again = p.counters()
     assert again.stats == {} and again.throttles == {}
+    p.heard({}, {}, 7)  # unit 7 has run a map's function on all its files
+    p.heard({}, {}, 9)
+    assert p.counters().ran == (7, 9) and p.counters().ran == ()

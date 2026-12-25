@@ -66,7 +66,7 @@ from rayferry.pipe import HELD
 from rayferry.probe import Counters, Preflight
 from rayferry.scan import ScanConfig
 from rayferry.state import State
-from rayferry.worker import ATTEMPTS, BACKOFF_BASE, BACKOFF_CAP, REPORT, UPLOADS
+from rayferry.worker import ATTEMPTS, BACKOFF_BASE, BACKOFF_CAP, REPORT, UPLOADS, tells_ran
 from tests.unit.test_pack import POSIX, S3
 
 START = 100.0  # the clock's first reading
@@ -252,6 +252,7 @@ class Running:
         self.read = self.written = 0
         self.new: dict[tuple[str, str, str], Stats] = {}  # what it has not told its node yet
         self.told = begins
+        self.ran = not tells_ran(unit.map)  # through the map's function, or never says so
         self.burst = max(unit.ops_rate, unit.threads, 1.0)
         self.tokens, self.stamp = self.burst, begins  # full, as a worker's bucket starts
         self.result: UnitResult | None = None
@@ -315,6 +316,7 @@ class World:
         # last throttled one there.
         self.heard: dict[str, dict[tuple[str, str, str], Stats]] = {}
         self.heard_throttled: dict[str, dict[tuple[str, str], float]] = {}
+        self.heard_ran: dict[str, list[int]] = {}
         self.throttles = 0
         self.level: dict[str, float] = {}  # a thread's share of a node's cores, where they are full
 
@@ -340,7 +342,8 @@ class World:
         ends = self.heard_throttled.pop(node, {})
         return Counters(self.t, int(c["rx"]), int(c["tx"]), int(c["disk_r"]), int(c["disk_w"]),
                         c["cpu"], 0, int(mem), int(m.memory), 0, int((c["rx"] + c["tx"]) / 1448),
-                        self.heard.pop(node, {}), {k: self.t - t for k, t in ends.items()})
+                        self.heard.pop(node, {}), {k: self.t - t for k, t in ends.items()},
+                        tuple(self.heard_ran.pop(node, ())))
 
     def held(self) -> float:
         return sum(r.unit.num_cpus for r in self.units)
@@ -630,6 +633,24 @@ class World:
             assert th.op is not None
             r.results.append(answer(th.index, th.op))
             th.state = NEXT
+        if not r.ran and self._ran(r):  # as its worker tells the probe, at once
+            r.ran = True
+            self.heard_ran.setdefault(r.unit.node, []).append(r.unit.uid)
+
+    @staticmethod
+    def _ran(r: Running) -> bool:
+        """Whether every op of the unit is through the map's function, or has ended."""
+        if r.next < len(r.unit.ops):
+            return False
+        for th in r.threads:
+            if th.op is None or th.state == DONE:
+                continue
+            if th.state in (TOKEN, WAIT):  # its op not begun
+                return False
+            sides = [q.side for q in th.reqs]
+            if th.at <= sides.index("f") if "f" in sides else th.at < len(th.reqs):
+                return False
+        return True
 
     def _move(self, th: Thread, r: Running, req: Req,
               sharing: dict[tuple[str, ...], float]) -> None:
@@ -772,6 +793,7 @@ class Traced(Dispatcher):
                 row[f"{name}.{dim}.used"] = node.rates.get(dim, 0.0)
                 row[f"{name}.{dim}.admitted"] = node.demand.get(dim, 0.0)
             row[f"{name}.held"], row[f"{name}.running"] = node.held, node.running
+            row[f"{name}.ran"] = node.ran
         for key, r in self.ep_res.items():
             row[key] = r.cap
             row[f"{key}.used"] = self.ep_used.get(key, 0.0)

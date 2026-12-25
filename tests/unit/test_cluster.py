@@ -198,3 +198,15 @@ def test_a_node_starts_a_worker_process_for_every_two_cpus(
     node = "ab" * 28  # as Ray names nodes
     cluster.warm(cluster.NodeInfo(node, cpus, 1e9, "10.0.0.1"))
     assert sent == [node] * started
+
+
+def test_a_unit_that_only_writes_gives_its_node_a_slot_up_to_a_limit() -> None:
+    """Units of a function at 20 MB/s a core ran their functions to an end together, and their
+    outputs took 4 s to send with every slot of a 32-CPU node taken: its CPUs fell to a third.
+    Each that only writes is a process more, so there is a limit."""
+    node = cluster.Node("n", 32, 1e11, None, {}, limit=32)
+    assert node.slots() == 40
+    node.ran = 10
+    assert node.slots() == 50
+    node.ran = 40
+    assert node.slots() == 40 + int(cluster.RAN_SLOTS * 32)
