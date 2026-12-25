@@ -426,8 +426,8 @@ class World:
             return 0.001 + req.size * self.work.fn_cpu, 0.0
         if req.side == "p":
             r, w = (self.cpu_split(one) for one in halves(req, self.dst))
-            joined = req.size * self.work.fn_cpu if self.work.job == "compact" else 0.0
-            return r[0] + w[0] + joined, r[1] + w[1]  # compact joins each file as it comes
+            joined = req.size * self.work.fn_cpu if self.streams and req.parts else 0.0
+            return r[0] + w[0] + joined, r[1] + w[1]  # a group's files joined as they come
         p = PRIORS[endpoint_kind(req.ep)][req.side]
         return max(1, len(req.parts)) * p.c0, p.c1 + (self.work.digest if "#" in req.tkey else 0)
 
@@ -598,6 +598,13 @@ class World:
         # read's first byte on.
         timed = [(req, now - th.since)] if req.side != "p" else list(zip(
             halves(req, self.dst), (now - th.since, now - th.since - th.first), strict=True))
+        if req.side == "p" and self.streams and req.parts:  # each file's join, or tar
+            # entry, is timed as the function's work, as the worker times it
+            assert th.op is not None and th.op.file is not None
+            for size in req.parts:
+                for into in (r.stats, r.new):
+                    into.setdefault((FN, "f", th.op.file.type_key), Stats()).add(
+                        size, size * self.work.fn_cpu, size * self.work.fn_cpu)
         for one, seconds in timed:
             cpu = self.cpu_of(one)  # spent while its bytes moved: see _advance
             for size in one.parts or (one.size,):  # a group's files each timed by itself

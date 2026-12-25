@@ -660,6 +660,8 @@ def _tar_piped(x: Ctx, op: Op, out: FileMeta, job: MapJob) -> int | None:
     members, size = op.members, shards.tar_size(op.members)
     _folders(x, [out.rel])
     pipe = Pipe(size, x.unit.verify)
+    fn = maps.Function(job)  # each file's entry is timed as the function's work: untimed, the
+    # planner kept costing a shard's CPU at its prior for a function, 40 times what tar takes
 
     def pump() -> None:
         pool = ThreadPoolExecutor(min(READERS, len(members)))
@@ -669,12 +671,8 @@ def _tar_piped(x: Ctx, op: Op, out: FileMeta, job: MapJob) -> int | None:
                 data = ahead.popleft().result()
                 if k + READERS < len(members):
                     ahead.append(pool.submit(_member, x, members[k + READERS]))
-                try:
-                    pieces = shards.entry(data, m)
-                except ValueError as exc:  # as tar's own failure, read whole
-                    raise PhaseError("f", job.endpoint, maps.Function.classify(exc),
-                                     exc) from exc
-                for piece in pieces:
+                for piece in x.meter.timed(fn, "f", out.type_key, len(data), shards.entry,
+                                           data, m):  # tar's failure is the function's
                     pipe.put(piece)
             pipe.put(bytes(shards.END))
         except BaseException as exc:
