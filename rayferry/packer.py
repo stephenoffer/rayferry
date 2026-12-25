@@ -17,7 +17,7 @@ from itertools import islice, takewhile
 
 from rayferry.backends.base import POOL, Caps, GiB, MiB
 from rayferry.meta import BATCHED, FileMeta, MapJob, Op, OpKind
-from rayferry.model import Model
+from rayferry.model import MAP_HELD, Model
 from rayferry.pipe import HELD
 
 KiB = 1024
@@ -306,6 +306,9 @@ class Candidate:
 
 
 READERS = 16  # a group's files are read, and an archive's written, this many at a time
+# What a group written as it is read holds past the files read ahead: a compact's rows waiting
+# for their row group, that row group made, and the parts being sent; a pack's pipe.
+STREAM_HELD = 128 * MiB
 UNPACKED = 256 << 10  # the size an archive's files are guessed at, to count their writes
 
 
@@ -324,6 +327,10 @@ def map_cost(size: int, tkey: str, route: Route, model: Model, n: int = 1,
     held = int(size * ratio)
     if job.unpacks:  # streamed: a window of the archive, and its files being written
         held = min(held, STREAM_CHUNK + MAP_MOST)
+    elif n > 1 and written_as_read(job, route.caps):  # `ahead` of its files at a time, as the
+        # prior holds a file, and what waits to be sent. Costed whole until its units said, 17
+        # units of a pack took a node's memory for 6 s where it had room for 40
+        held = min(held, int(size / n * min(n, ahead) * MAP_HELD) + STREAM_HELD)
     tr, cr = model.predict(route.src_ep, "r", tkey, size // n)
     tf, cf = model.predict(job.endpoint, "f", tkey, size)
     reqs: Requests = ((f"{route.src_ep}|r", n),)
@@ -334,6 +341,14 @@ def map_cost(size: int, tkey: str, route: Route, model: Model, n: int = 1,
     tw, cw = model.predict(route.dst_ep, "w", tkey, int(size * out) // k)
     return (tr + tf + tw * k / min(k, READERS), cr + cf + cw * k, size, held,
             (*reqs, (f"{route.dst_ep}|w", k)))
+
+
+def written_as_read(job: MapJob, caps: Caps) -> bool:
+    """Whether a group's output is written as its files are read (worker._gather): a shard
+    where the destination takes a pipe, a compacted file where it takes multipart uploads and
+    has no directories."""
+    return (job.gather == "pack" and caps.pipe_to) or (
+        job.gather == "compact" and caps.multipart and not caps.dirs)
 
 
 def hash_key(tkey: str, algos: tuple[str, ...]) -> str:

@@ -68,6 +68,7 @@ from rayferry.packer import (
     hash_key,
     map_ranges,
     pipes,
+    written_as_read,
 )
 from rayferry.pipe import Pipe
 from rayferry.roots import RootLost, confirm
@@ -467,12 +468,12 @@ def _gather(i: int, op: Op, out: FileMeta, x: Ctx, job: MapJob) -> OpResult:
                 there.mtime + 1.0 >= out.mtime and (job.gather != "pack" or there.size == (
                     shards.tar_size(op.members))))):
             return OpResult(i, Outcome.SKIPPED)
-    if job.gather == "pack" and x.dst.caps.pipe_to:
-        crc = _tar_piped(x, op, out, job)
-    elif job.gather == "compact" and x.dst.caps.multipart and not x.dst.caps.dirs:
-        crc = _compacted(x, op, out, job)
-    else:
+    if not written_as_read(job, x.dst.caps):
         crc = _gathered(x, op, out, job)
+    elif job.gather == "pack":
+        crc = _tar_piped(x, op, out, job)
+    else:
+        crc = _compacted(x, op, out, job)
     if numbered is not None:
         return _replaced(i, Outcome.DONE, out, x, found, last, crc)
     return OpResult(i, Outcome.DONE, crc32c=crc, attrs=(("output", out.rel),))

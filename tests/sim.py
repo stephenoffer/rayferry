@@ -52,6 +52,7 @@ from rayferry.packer import (
     CONNECTION,
     HASH_AHEAD,
     MAP_RANGE,
+    MIN_PART,
     OVERHEAD,
     READERS,
     STREAM_CHUNK,
@@ -65,7 +66,7 @@ from rayferry.pipe import HELD
 from rayferry.probe import Counters, Preflight
 from rayferry.scan import ScanConfig
 from rayferry.state import State
-from rayferry.worker import ATTEMPTS, BACKOFF_BASE, BACKOFF_CAP, REPORT
+from rayferry.worker import ATTEMPTS, BACKOFF_BASE, BACKOFF_CAP, REPORT, UPLOADS
 from tests.unit.test_pack import POSIX, S3
 
 START = 100.0  # the clock's first reading
@@ -139,6 +140,7 @@ class Work:
 
 
 FN = "fn://bench.fn"  # a map's function, as the model knows it
+ROW_GROUP_IN = 64 * MiB  # the files' bytes of a compact's row group, 1,048,576 rows of ~64 B
 
 
 def map_job(work: Work) -> MapJob | None:
@@ -485,6 +487,12 @@ class World:
         a piped one or a chunk, its buffers."""
         def held(op: Op) -> float:
             size = op_size(op)
+            if op.kind is OpKind.MAP and op.members and self.streams:  # as the worker holds a
+                # group written as read: READERS files read ahead, and what waits to be sent
+                ahead = sum(sorted((m.size for m in op.members), reverse=True)[:READERS])
+                sent = (min(size, ROW_GROUP_IN) * (1 + self.work.fn_out) + (UPLOADS + 1)
+                        * MIN_PART) if self.work.job == "compact" else HELD
+                return ahead * (1 + self.work.fn_out) + sent
             if op.kind is OpKind.MAP:
                 return size * (1 + self.work.fn_out)
             if op.kind in (OpKind.FILE, OpKind.PART):
