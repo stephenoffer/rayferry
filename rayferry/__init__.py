@@ -918,8 +918,8 @@ def _run(src: str, dst: str, *, command: str = "copy", checksum: bool = False,
     markers: cluster.Markers | None = None
     leaving: SystemExit | None = None
     try:
-        for node_id in started[0]:  # a worker process each, for the node's first unit
-            cluster.warm(node_id)
+        for info in started[0].values():  # worker processes for the nodes' first units
+            cluster.warm(info)
         if mapping and callable(map_job.fn):  # once, for every unit to fetch
             import ray
 
