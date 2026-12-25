@@ -36,8 +36,12 @@ log = logging.getLogger("rayferry")
 PREFLIGHT_TIMEOUT = 120.0
 
 
+started_here = False  # Ray, by connect(): this process's own shutdown stops it
+
+
 def connect() -> str:
     """Join the running cluster, or start Ray on this machine if there is none."""
+    global started_here
     if ray.is_initialized():
         return "existing"
     # A Ray Job ships its own code (working_dir); elsewhere, ship this package to the workers.
@@ -49,6 +53,7 @@ def connect() -> str:
     except ConnectionError:
         log.info("no Ray cluster found; starting Ray on this machine")
         ray.init(log_to_driver=shown)
+        started_here = True
         return "local"
 
 

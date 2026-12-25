@@ -34,7 +34,7 @@ bench = ["rayferry[s3]", "ray[data]"]  # for the scripts in benchmarks/
 Repository = "https://github.com/stephenoffer/rayferry"
 
 [project.scripts]
-rayferry = "rayferry.cli:main"
+rayferry = "rayferry.cli:entry"
 
 [tool.hatch.version]
 path = "rayferry/__init__.py"

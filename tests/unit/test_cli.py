@@ -8,7 +8,7 @@ import os
 import shlex
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -336,3 +336,38 @@ def test_perf_profile_and_the_old_profile_flag(flags: list[str], warned: bool,
 def test_perf_profile_and_profile_together_are_refused(capfd: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["copy", "/a", "/b", "--perf-profile", "a", "--profile", "b"]) == 2
     assert "--perf-profile alone" in capfd.readouterr().err
+
+
+@pytest.mark.parametrize(("ray_up", "started_here", "client", "fast"), [
+    (True, False, False, True),  # joined a running cluster: out at once
+    (True, True, False, False),  # Ray started here: its shutdown stops it
+    (True, False, True, False),  # through Ray Client: the server would wait for it to return
+    (False, False, False, False),  # Ray never used
+])
+def test_the_command_leaves_a_cluster_it_joined_at_once(
+        monkeypatch: pytest.MonkeyPatch, ray_up: bool, started_here: bool, client: bool,
+        fast: bool) -> None:
+    """Ray's shutdown and Python's of pyarrow, boto3 and Ray took 0.85 s more of every run."""
+    import sys
+    from types import SimpleNamespace
+
+    from ray.util.client import ray as client_ray
+
+    from rayferry import cluster
+
+    monkeypatch.setattr(client_ray, "is_connected", lambda: client)
+
+    class Left(Exception):
+        pass
+
+    def left(code: int) -> None:
+        raise Left(code)
+
+    monkeypatch.setattr(cli, "main", lambda: 3)
+    monkeypatch.setattr(cli.os, "_exit", left)
+    monkeypatch.setattr(cluster, "started_here", started_here)
+    monkeypatch.setitem(sys.modules, "ray", SimpleNamespace(is_initialized=lambda: ray_up))
+    with pytest.raises((Left, SystemExit)) as ended:
+        cli.entry()
+    assert isinstance(ended.value, Left) is fast
+    assert (ended.value.args[0] if fast else cast(SystemExit, ended.value).code) == 3
