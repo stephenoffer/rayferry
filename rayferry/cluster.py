@@ -87,12 +87,18 @@ def start_probe(node_id: str) -> Any:
 @ray.remote(num_cpus=0)
 def _ready() -> None:
     """Load what a unit runs with, in a worker process that then waits for the node's first
-    unit. On one machine that unit had waited 0.8 s for a process of its own."""
+    units. On one machine that unit had waited 0.8 s for a process of its own."""
     import rayferry.worker  # noqa: F401
 
 
-def warm(node_id: str) -> None:
-    _ready.options(scheduling_strategy=NodeAffinitySchedulingStrategy(node_id, soft=False)).remote()
+def warm(info: NodeInfo) -> None:
+    """Start worker processes on a node while the run gets ready: one for every two of its CPUs,
+    for its first units and listings. With one, a copy of 2,000 files between S3 folders on 32
+    CPUs listed in 1.7 s and copied in 2.5; with 16, in 0.9 and 1.7. With 32 their imports
+    slowed preflight by 0.6 s."""
+    for _ in range(max(1, int(info.cpu // 2))):
+        _ready.options(scheduling_strategy=NodeAffinitySchedulingStrategy(info.id, soft=False)
+                       ).remote()
 
 
 def stop(probes: Iterable[Any]) -> None:

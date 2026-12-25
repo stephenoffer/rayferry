@@ -182,3 +182,19 @@ def test_the_read_probe_finds_a_large_file_past_a_folder_of_small_ones(tmp_path:
     assert probe._largest(str(tmp_path), 32) == (str(tmp_path / "large" / "big"), 20 * 1024 * 1024)
     measured = read_speed(str(tmp_path))
     assert measured is not None and measured > 0
+
+
+@pytest.mark.parametrize(("cpus", "started"), [(32.0, 16), (8.0, 4), (1.0, 1), (3.0, 1)])
+def test_a_node_starts_a_worker_process_for_every_two_cpus(
+        monkeypatch: pytest.MonkeyPatch, cpus: float, started: int) -> None:
+    """With one, a copy of 2,000 files between S3 folders on 32 CPUs listed in 1.7 s and copied
+    in 2.5; with 16, in 0.9 and 1.7. With 32 their imports slowed preflight by 0.6 s."""
+    from types import SimpleNamespace
+
+    sent: list[str] = []
+    fake = SimpleNamespace(options=lambda scheduling_strategy: SimpleNamespace(
+        remote=lambda: sent.append(scheduling_strategy.node_id)))
+    monkeypatch.setattr(cluster, "_ready", fake)
+    node = "ab" * 28  # as Ray names nodes
+    cluster.warm(cluster.NodeInfo(node, cpus, 1e9, "10.0.0.1"))
+    assert sent == [node] * started
