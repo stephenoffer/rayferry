@@ -543,13 +543,17 @@ class Dispatcher:
         lately = sorted(self.ratios) or (out if len(out) > 1 else [])
         usual = max(1.0, lately[(len(lately) - 1) // 2]) if lately else 1.0
         # One that is done is here still because its original hangs, and has been beaten.
+        # compact into an object store sends its outputs in parts of an upload of its own,
+        # which a twin's original, stopped once the twin is done, would leave open
+        uploads = bool(self.route.map and self.route.map.gather == "compact"
+                       and self.route.caps.multipart and not self.route.caps.dirs)
         hung = [f for f in flights if f.done or now - f.sent > 2 * f.unit.predicted * usual
                 + slack or (all(n.quiet >= QUIET for n in f.refs.values())
                             and self.route.src_net and self.route.dst_net
                             and not self.route.copy and self._all_sent())]
         for flight in hung:
             parts = flight.unit.queue == RANGE and stores
-            files = flight.unit.queue < RANGE and not flight.unit.no_clobber
+            files = flight.unit.queue < RANGE and not flight.unit.no_clobber and not uploads
             if flight.done or flight.twinned or not (parts or files) or (
                     not self._serves(flight.cand, hung) or self._excess(flight.cand) > 1):
                 continue  # the last: over --max-gbps

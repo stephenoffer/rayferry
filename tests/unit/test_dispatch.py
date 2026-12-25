@@ -457,13 +457,17 @@ def result(stats: dict[Any, Stats], throttles: dict[Any, float] | None = None,
 
 
 def flying(monkeypatch: pytest.MonkeyPatch, rename: bool = False, no_clobber: bool = False,
-           queue: int = 0, copy: bool = False, dirs: bool = False) -> tuple[Any, list[Any]]:
+           queue: int = 0, copy: bool = False, dirs: bool = False, compact: bool = False,
+           ) -> tuple[Any, list[Any]]:
     """A dispatcher with one late unit on the first of three nodes, and what it launches."""
     d = cast(Any, object.__new__(Dispatcher))
     nodes = [Node(id=i, cpu=8, ray_mem=1e9, probe=None, res={"mem": Resource(1e9)}, limit=8)
              for i in "abc"]
     d.nodes = {n.id: n for n in nodes}
-    d.route, d.plan = SimpleNamespace(rename=rename, copy=copy), SimpleNamespace(failed=[])
+    d.route = SimpleNamespace(rename=rename, copy=copy,
+                              map=SimpleNamespace(gather="compact") if compact else None,
+                              caps=SimpleNamespace(multipart=True, dirs=dirs))
+    d.plan = SimpleNamespace(failed=[])
     d.cfg = SimpleNamespace(dst_dirs=dirs)
     d.plan.unit_failed = lambda ops, why, lost: d.plan.failed.append((ops, lost))
     d.listing, d.max_cpus = SimpleNamespace(busy=False, running={}), None
@@ -529,6 +533,16 @@ def test_what_cannot_be_done_twice_has_no_twin(monkeypatch: pytest.MonkeyPatch,
     d, launched = flying(monkeypatch, **only_once)
     d._speculate(100.0)
     assert launched == ["a"]
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_compact_into_an_object_store_has_no_twin(monkeypatch: pytest.MonkeyPatch,
+                                                  compact: bool) -> None:
+    """Its outputs go in parts of an upload of its own: the original, stopped once its twin
+    is done, would leave its upload open."""
+    d, launched = flying(monkeypatch, compact=compact)
+    d._speculate(100.0)
+    assert (len(launched) == 2) is not compact
 
 
 @pytest.mark.parametrize(("copy", "dirs", "twin"), [
