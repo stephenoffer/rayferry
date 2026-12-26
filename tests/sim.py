@@ -304,7 +304,9 @@ class World:
         self.units: list[Running] = []
         self.counted = {n: dict.fromkeys(("rx", "tx", "disk_r", "disk_w", "cpu"), 0.0)
                         for n in machines}
-        self.workers = dict.fromkeys(machines, 0)  # processes started on each node
+        # Processes started on each node: one for every two CPUs, as cluster.warm starts them
+        # while the run gets ready
+        self.workers = {n: max(1, m.cpus // 2) for n, m in machines.items()}
         self.issued: dict[tuple[str, str], float] = {}  # requests this step, by store and class
         # Batch deletes under way: (store and class, keys a second, from, until). S3 deletes a
         # batch's keys one by one in the 1.5 s its request takes; counted when it was sent, a
