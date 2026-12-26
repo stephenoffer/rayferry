@@ -404,8 +404,14 @@ def candidate(queue: int, cost: Cost, threads: int, route: Route, model: Model) 
     demand = {"cpu": cost.cpu / seconds}
     if cost.moved:
         rate = cost.moved / seconds
-        for key in (*byte_dims(route), *store_bytes(route)):
-            demand[key] = demand.get(key, 0.0) + rate  # a check of a store against itself: 2x
+        # A map writes what its function returns, the share of what it reads its units tell.
+        # Charged all it read, a function that returned 30% held its node's units back on a
+        # card that sent a fifth of its speed: 93% of what the card allows, and 96% at 30%.
+        out = model.map_ratios(route.map.endpoint, min(queue, len(LIMITS) - 1))[0] if (
+            route.map is not None and route.map.writes) else 1.0
+        for keys in (byte_dims(route), store_bytes(route)):
+            for i, key in enumerate(keys):  # a check of a store against itself: 2x
+                demand[key] = demand.get(key, 0.0) + rate * (out if i else 1.0)
     for key, n in cost.reqs.items():
         if n:
             demand[f"{key}|ops"] = n / seconds

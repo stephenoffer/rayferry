@@ -35,7 +35,7 @@ from rayferry.meta import (
     TryAgain,
 )
 from rayferry.model import MAP_HELD, Model
-from rayferry.packer import MAP_RANGE, Route, footprint, held_by, op_cost
+from rayferry.packer import MAP_RANGE, Route, candidate, cost_of, footprint, held_by, op_cost
 from rayferry.plan import TOO_BIG, Plan
 from rayferry.scan import ScanConfig, _beside, _Collector, needs_copy
 from rayferry.state import State
@@ -481,6 +481,28 @@ def test_what_a_function_holds_is_learned_at_once_and_forgotten_slowly() -> None
     model.mapped("fn://f", 2, 100, 40, 50.0)
     assert model.map_ratios("fn://f", 2) == (pytest.approx(0.26), 50.0)
     assert model.map_ratios("fn://f", 1) == (1.0, MAP_HELD)  # each queue its own
+
+
+def test_a_map_asks_of_its_destination_what_its_function_returns() -> None:
+    """Charged all it read, a function that returned 30% held its node's units back on a card
+    that sent a fifth of its speed."""
+    model, route = Model(), Route("s3://a", "s3://o", True, True, False, False, False, S3_CAPS,
+                                  job="map", map=WRITES)
+    ops = [Op(OpKind.MAP, FileMeta(f"f{i}", 4 * MiB)) for i in range(4)]
+
+    def asks() -> dict[str, float]:
+        return candidate(2, cost_of(ops, route, model), 4, route, model).demand
+
+    d = asks()  # until a unit tells, as much as it reads
+    assert d["tx"] == pytest.approx(d["rx"]) and d["s3://o|w|bytes"] == pytest.approx(d["rx"])
+    model.mapped(WRITES.endpoint, 2, 100, 30, 3.0)
+    d = asks()
+    assert d["tx"] == pytest.approx(0.3 * d["rx"])
+    assert d["s3://o|w|bytes"] == pytest.approx(0.3 * d["s3://a|r|bytes"])
+    copy = replace(route, job="copy", map=None)
+    d = candidate(2, cost_of([Op(OpKind.FILE, FileMeta("f", 4 * MiB))], copy, model), 1, copy,
+                  model).demand
+    assert d["tx"] == pytest.approx(d["rx"])
 
 
 def test_held_by_inverts_the_footprint() -> None:
