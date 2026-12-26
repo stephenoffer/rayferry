@@ -1,6 +1,8 @@
 """rayferry check: how pairs are judged, read at both ends, and counted."""
 
 import math
+import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
@@ -44,8 +46,11 @@ def test_a_check_reads_only_pairs_its_listings_cannot_settle() -> None:
         assert c.info.same == 2 - len(read)
 
 
-def test_a_check_reads_each_end_a_chunk_at_a_time(tmp_path: Path,
-                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_check_reads_each_end_in_chunks_side_by_side(tmp_path: Path,
+                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read a chunk at a time, a piece of 256 MiB took one connection 512 MiB of reads, and a
+    check of huge files ran 3 s past the rest on its last pieces. The CRC32Cs are of the bytes
+    in order, whichever chunk comes first."""
     monkeypatch.setattr(worker, "STREAM_CHUNK", 4)
     for side, files in (("s", {"same": "abcdefghij", "flip": "abcdefghij", "gone": "x"}),
                         ("d", {"same": "abcdefghij", "flip": "abcdefghiJ"})):
@@ -65,6 +70,19 @@ def test_a_check_reads_each_end_a_chunk_at_a_time(tmp_path: Path,
     assert checked("flip").startswith("bytes 0 to 10 differ: CRC32C")
     assert checked("gone").startswith("at the destination: ")
     assert x.meter.read == 10 * 2 + 8 * 2 + 10 * 2 + 1  # what each end gave
+    at_once, most, lock, read = [0], [0], threading.Lock(), src.read
+
+    def slow(*a: Any) -> Any:  # the first chunk the slowest: the others come back before it
+        with lock:
+            at_once[0] += 1
+            most[0] = max(most[0], at_once[0])
+        time.sleep(0.05 if a[1] == 0 else 0.01)
+        with lock:
+            at_once[0] -= 1
+        return read(*a)
+
+    monkeypatch.setattr(src, "read", slow)
+    assert checked("same") == "" and most[0] > 1  # its chunks at once, given in order
 
 
 def plan(tmp_path: Path) -> tuple[Plan, Ledger]:
@@ -127,8 +145,10 @@ def test_near_the_end_a_unit_of_slow_checks_holds_fewer(tmp_path: Path) -> None:
     p, _ = plan(tmp_path)
     p.add([FileMeta(f"f{i}", 160 << 20, type_key="bin||") for i in range(300)])
     q = next(i for i, n in enumerate(p.queues.count) if n)
-    full = files_candidate(p.queues, q, ROUTE, Model(), 0.5, 3 << 30, 180e6)
-    fewer = files_candidate(p.queues, q, ROUTE, Model(), 0.5, 3 << 30, 180e6, fewest=0.5)
+    # Each check reads its three chunks at once, three times the bytes a second of one read a
+    # chunk at a time: a process's 540 MB/s holds as many as 180 MB/s did.
+    full = files_candidate(p.queues, q, ROUTE, Model(), 0.5, 3 << 30, 540e6)
+    fewer = files_candidate(p.queues, q, ROUTE, Model(), 0.5, 3 << 30, 540e6, fewest=0.5)
     assert full.threads > 1 and fewer.threads == -(-full.threads // 2)
     assert fewer.n == fewer.threads  # one wave: each op takes longer than the target
 

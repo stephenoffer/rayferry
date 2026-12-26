@@ -176,12 +176,13 @@ def op_cost(op: Op, route: Route, model: Model) -> OpCost:
     tkey = meta.type_key if meta else ""
     size = op_size(op)
     src_r, dst_w = f"{route.src_ep}|r", f"{route.dst_ep}|w"
-    if op.kind is OpKind.CHECK:  # a chunk at a time from one end, then the other
+    if op.kind is OpKind.CHECK:  # chunks side by side from one end, then the other
         chunk = min(size, STREAM_CHUNK)
         n = max(1, math.ceil(size / STREAM_CHUNK)) if size else 0
         tr, cr = model.predict(route.src_ep, "r", tkey, chunk)
         td, cd = model.predict(route.dst_ep, "r", tkey, chunk)
-        return (tr + td) * max(n, 1), (cr + cd) * max(n, 1), size, chunk, (
+        ahead = max(1, min(n, HASH_AHEAD))
+        return (tr + td) * max(n, 1) / ahead, (cr + cd) * max(n, 1), size, ahead * chunk, (
             (src_r, n), (f"{route.dst_ep}|r", n))
     if op.kind is OpKind.HASH:  # chunks read side by side, digested in order as they come
         chunk = min(size, STREAM_CHUNK)
