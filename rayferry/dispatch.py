@@ -110,6 +110,8 @@ class Flight:
     done: bool = False
     twinned: bool = False
     reported: bool = False  # as running far past its prediction
+    ran: set[Any] = field(default_factory=set)  # its refs whose units have run a map's
+    # function on all their files: Node.slots
 
 
 class Dispatcher:
@@ -586,6 +588,9 @@ class Dispatcher:
     def _on_unit(self, ref: Any) -> None:
         flight = self.flights.pop(ref)
         node = flight.refs.pop(ref)
+        if ref in flight.ran:
+            flight.ran.discard(ref)
+            node.ran -= 1
         self._hold(flight, node, -1)
         try:
             result: UnitResult = ray.get(ref)
@@ -692,6 +697,15 @@ class Dispatcher:
             sig = self.ep_sig.get(self._side(key))
             if sig is not None:  # a store counts each key deleted
                 sig.add(st.t, self.model.expected(key, st), st.s if key[1] == "d" else st.n)
+
+    def _ran(self, node: cluster.Node, uids: set[int]) -> None:
+        """Units on a node that have run a map's function on all their files: the node may run
+        a unit more for each while they write (Node.slots). A unit that has ended since is not
+        one of them."""
+        for ref, flight in self.flights.items():
+            if flight.unit.uid in uids and flight.refs.get(ref) is node and ref not in flight.ran:
+                flight.ran.add(ref)
+                node.ran += 1
 
     def _throttles(self, throttles: dict[tuple[str, str], float]) -> None:
         """Seconds since a store last throttled a unit, at each endpoint and side."""
@@ -878,7 +892,10 @@ class Dispatcher:
         copied = self.route.copy and (ep, side) == (self.route.src_ep, "r")
         return SHORT * self.ep_sig[(self.route.dst_ep, "w") if copied else (ep, side)].recent
 
-    def _read_counters(self) -> None:
+    def _read_counters(self, ask: bool = True) -> None:
+        """Take the counters each node's probe has answered with, and ask again once a tick.
+        Taken as soon as they come, not at the next tick: a unit that only writes now gives
+        its node a unit more at once, where it had waited 1.5 s on average (Node.slots)."""
         refs = {n.pending: n for n in self.nodes.values() if n.pending is not None}
         ready = ray.wait(list(refs), num_returns=len(refs), timeout=0)[0] if refs else []
         for ref in ready:
@@ -891,6 +908,10 @@ class Dispatcher:
             node.absorb(counters)
             self._heard(node, counters.stats)
             self._throttles(counters.throttles)
+            if counters.ran:
+                self._ran(node, set(counters.ran))
+        if not ask:
+            return
         for node in self.nodes.values():
             if node.alive and node.pending is None:
                 node.pending = node.probe.counters.remote()
@@ -936,6 +957,8 @@ class Dispatcher:
                 self._tick(now)
                 self._speculate(now)
                 self._overdue(now)
+            else:
+                self._read_counters(ask=False)
             if not self.listing.open:
                 self.phases.setdefault("list", now - self.started)
             if not self.stopping:

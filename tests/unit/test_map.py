@@ -278,6 +278,37 @@ def run(job: MapJob, names: list[str], data: bytes = b"abc", invoke: Any = None,
     return results, written, x.meter
 
 
+def test_a_unit_says_once_when_its_function_has_run_on_all_its_files() -> None:
+    """What is left of it is writing, which holds no core: its node may run a unit more
+    meanwhile. A file the function failed on counts, as its op is over."""
+    events: list[str] = []
+    src = SimpleNamespace(endpoint="s3://s", bucket="b", key=lambda rel: f"p/{rel}",
+                          read=lambda rel, *_: (b"abc", {}), classify=maps.Function.classify)
+    dst = SimpleNamespace(endpoint="s3://d", classify=maps.Function.classify,
+                          write=lambda rel, out, *_: events.append(rel))
+    ops = [Op(OpKind.MAP, FileMeta(name, 3, version="v")) for name in ("a", "bad", "b")]
+    unit = SimpleNamespace(verify=False, no_clobber=False, threads=1, map=WRITES,
+                           src=Spec("s3://b/p"), ops=ops)
+    x = Ctx(cast(Any, unit), cast(Any, src), cast(Any, dst), Meter(), Pace(math.inf),
+            tell_ran=lambda: events.append("ran"))
+    results = worker._results(ops, x, lambda i, op: worker._run_op(
+        i, op, x, TokenBucket(math.inf, 1), threading.Event()))
+    assert [r.outcome for r in results] == [Outcome.DONE, Outcome.FAILED, Outcome.DONE]
+    assert events == ["a.up", "ran", "b.up"]
+
+
+@pytest.mark.parametrize(("job", "tells"), [
+    (WRITES, True),
+    (replace(WRITES, writes=False), False),  # its results alone: done once the function is
+    (replace(WRITES, gather="pack"), False),  # an output made as its files are read
+    (replace(WRITES, unpacks=True), False),
+    (replace(WRITES, fn=ARN), False),  # Lambda runs it
+    (None, False),
+])
+def test_which_units_say_when_their_function_has_run(job: MapJob | None, tells: bool) -> None:
+    assert worker.tells_ran(job) is tells
+
+
 def test_what_a_function_returns_decides_what_is_done() -> None:
     results, written, meter = run(WRITES, ["a.txt", "none", "count", "later", "bad"])
     assert [r.outcome for r in results] == [Outcome.DONE, Outcome.DONE, Outcome.DONE,

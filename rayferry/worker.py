@@ -291,6 +291,30 @@ class Ctx:
     put: dict[str, str] = field(default_factory=dict)  # set on every write: put_on_write
     keep: bool = False  # keep_mtime at the destination
     lock: threading.Lock = field(default_factory=threading.Lock)
+    ran: set[int] = field(default_factory=set)  # ops through the map's function: see _ran
+    tell_ran: Callable[[], Any] | None = None  # called once all of them are
+
+
+def tells_ran(job: MapJob | None) -> bool:
+    """Whether a unit tells its node's probe once it has run the map's function on all its
+    files: a function run here on each file, whose output is then written. What is left of
+    the unit holds no core, and the dispatcher gives the node a unit more for it."""
+    return job is not None and job.writes and not (
+        job.invoked or job.gather or job.unpacks)
+
+
+def _ran(x: Ctx, i: int) -> None:
+    """Op i is through the map's function, or has ended: the unit says so once all its ops are.
+    An op tried again runs it again, at worst on a core that is taken."""
+    if x.tell_ran is None:
+        return
+    with x.lock:
+        if i in x.ran:
+            return
+        x.ran.add(i)
+        if len(x.ran) < len(x.unit.ops):
+            return
+    x.tell_ran()
 
 
 def _watch(x: Ctx, size: int) -> tuple[int, Watch]:
@@ -419,6 +443,8 @@ def _map(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
         if isinstance(err.__cause__, maps.TryAgain):
             return OpResult(i, Outcome.RETRY, f"the function asked to try again: {err.__cause__}")
         raise
+    finally:
+        _ran(x, i)  # its output's write needs no core
     if got is None:
         return OpResult(i, Outcome.DONE)
     if not isinstance(got, (bytes, bytearray, memoryview)):
@@ -1253,7 +1279,10 @@ def _results(ops: Sequence[Op], x: Ctx, run: Callable[[int, Op], OpResult]) -> l
 
     def one(i: int, op: Op) -> OpResult:
         threads[i] = threading.get_ident()
-        return run(i, op)
+        try:
+            return run(i, op)
+        finally:
+            _ran(x, i)
 
     results: dict[int, OpResult] = {}
     pool = ThreadPoolExecutor(x.unit.threads)
@@ -1326,7 +1355,9 @@ def run_unit(unit: Unit, probe: Any) -> UnitResult:
     meter, bucket, stop = Meter(), TokenBucket(unit.ops_rate, unit.threads), threading.Event()
     pace = Pace(unit.bytes_rate)
     ctx = Ctx(unit, src, dst, meter, pace, put=put_on_write(unit.dst),
-              keep=getattr(dst, "keep_mtime", False))
+              keep=getattr(dst, "keep_mtime", False),
+              tell_ran=(lambda: probe.heard.remote({}, {}, unit.uid)) if (
+                  probe is not None and tells_ran(unit.map)) else None)
 
     with _reporting(meter, probe):
         results = _results(unit.ops, ctx, lambda i, op: _run_op(i, op, ctx, bucket, stop))
