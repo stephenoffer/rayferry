@@ -157,14 +157,15 @@ def requests(op: Op, src: str, dst: str, piped: bool = False, work: Work = Work(
     f, k = op.file, op.kind
     tkey = f.type_key if f else ""
     size = op.end - op.start if k in (OpKind.PART, OpKind.COPY_PART) else (f.size if f else 0)
-    if k in (OpKind.CHECK, OpKind.HASH):  # a chunk at a time: of both ends, to check
+    if k in (OpKind.CHECK, OpKind.HASH):  # HASH_AHEAD chunks side by side: of both ends, in
+        # turn, to check; digested in order to hash, as fast as one core
         key = tkey if k is OpKind.CHECK else hash_key(tkey, op.algos)
         chunks = [min(STREAM_CHUNK, op.end - at) for at in range(op.start, op.end, STREAM_CHUNK)]
-        if k is OpKind.HASH:  # HASH_AHEAD side by side, digested in order: as fast as one core
-            return [Req(src, "r", "r", key, sum(chunks[i:i + HASH_AHEAD]),
-                        parts=tuple(chunks[i:i + HASH_AHEAD]))
-                    for i in range(0, len(chunks), HASH_AHEAD)] or [Req(src, "r", "r", key, 0)]
-        return [Req(ep, "r", "r", key, n) for ep in (src, dst) for n in chunks or [0]]
+        return [Req(ep, "r", "r", key, sum(chunks[i:i + HASH_AHEAD]),
+                    parts=tuple(chunks[i:i + HASH_AHEAD]))
+                for ep in ((src, dst) if k is OpKind.CHECK else (src,))
+                for i in range(0, len(chunks), HASH_AHEAD)] or [
+            Req(ep, "r", "r", key, 0) for ep in ((src, dst) if k is OpKind.CHECK else (src,))]
     if k is OpKind.RESTORE:
         return [Req(src, "u", "w", "restore", 0)]
     if k is OpKind.MAP:  # read, the function in the thread, and what it returns written

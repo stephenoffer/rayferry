@@ -354,20 +354,43 @@ def _read(x: Ctx, f: FileMeta, start: int = 0, end: int | None = None,
     return data, attrs
 
 
+def _in_order(x: Ctx, f: FileMeta, start: int, end: int, at: Backend | None = None,
+              key: str = "") -> Iterator[bytes]:
+    """A range of a file in chunks, HASH_AHEAD of them read side by side, given in order. The
+    next is asked for once the caller lets go of the last (del), so no more than HASH_AHEAD
+    are held."""
+    offsets = iter(range(start, end, STREAM_CHUNK))
+    with ThreadPoolExecutor(HASH_AHEAD) as pool:
+
+        def begin(off: int) -> Future[tuple[bytes, dict[str, str]]]:
+            return pool.submit(_read, x, f, off, min(off + STREAM_CHUNK, end), at, key)
+
+        reading = deque(begin(off) for off in itertools.islice(offsets, HASH_AHEAD))
+        while reading:
+            data = reading.popleft().result()[0]
+            yield data
+            del data
+            if (off := next(offsets, None)) is not None:
+                reading.append(begin(off))
+
+
 def _check(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
-    """Read a range of a file at both ends, a chunk at a time, and compare their CRC32Cs. A
-    destination that lacks it now, or has it at another size, differs: that is no error."""
+    """Read a range of a file at both ends, HASH_AHEAD chunks side by side, and compare their
+    CRC32Cs. A destination that lacks it now, or has it at another size, differs: that is no
+    error. A chunk at a time, one connection read a piece of 256 MiB at both ends: a check
+    of 10 huge files ran 3 s past the rest on its last pieces, at 89% of what its card
+    allows in tests/sim.py, and at 98% side by side."""
     crcs = []
     for at in (x.src, x.dst):
         crc = 0
-        for off in range(op.start, op.end, STREAM_CHUNK):
-            try:
-                data, _ = _read(x, f, off, min(off + STREAM_CHUNK, op.end), at)
-            except PhaseError as err:
-                if at is x.src or err.classified.kind not in (Kind.NOT_FOUND, Kind.PRECONDITION):
-                    raise
-                return OpResult(i, Outcome.DONE, f"at the destination: {err}"[:300])
-            crc = google_crc32c.extend(crc, data)
+        try:
+            for data in _in_order(x, f, op.start, op.end, at):
+                crc = google_crc32c.extend(crc, data)
+                del data
+        except PhaseError as err:
+            if at is x.src or err.classified.kind not in (Kind.NOT_FOUND, Kind.PRECONDITION):
+                raise
+            return OpResult(i, Outcome.DONE, f"at the destination: {err}"[:300])
         crcs.append(crc)
     return OpResult(i, Outcome.DONE, "" if crcs[0] == crcs[1] else (
         f"bytes {op.start:,} to {op.end:,} differ: CRC32C {crcs[0]:08x} at the source, "
@@ -380,24 +403,14 @@ def _hash(i: int, op: Op, f: FileMeta, x: Ctx) -> OpResult:
     crc = 0
     others = {a: hashlib.new(a) for a in op.algos if a != "crc32c"}
     key = hash_key(f.type_key, op.algos)
-    offsets = iter(range(op.start, op.end, STREAM_CHUNK))
-    with ThreadPoolExecutor(HASH_AHEAD) as pool:
-
-        def start(off: int) -> Future[tuple[bytes, dict[str, str]]]:
-            return pool.submit(_read, x, f, off, min(off + STREAM_CHUNK, op.end), key=key)
-
-        reading = deque(start(off) for off in itertools.islice(offsets, HASH_AHEAD))
-        while reading:
-            data, _ = reading.popleft().result()
-            began = time.thread_time()
-            if "crc32c" in op.algos:
-                crc = google_crc32c.extend(crc, data)
-            for h in others.values():
-                h.update(data)
-            x.meter.spent(x.src, "r", key, len(data), time.thread_time() - began)
-            del data  # before the next read, so that no more than HASH_AHEAD chunks are held
-            if (off := next(offsets, None)) is not None:
-                reading.append(start(off))
+    for data in _in_order(x, f, op.start, op.end, key=key):
+        began = time.thread_time()
+        if "crc32c" in op.algos:
+            crc = google_crc32c.extend(crc, data)
+        for h in others.values():
+            h.update(data)
+        x.meter.spent(x.src, "r", key, len(data), time.thread_time() - began)
+        del data  # before the next read, so that no more than HASH_AHEAD chunks are held
     return OpResult(i, Outcome.DONE, crc32c=crc if "crc32c" in op.algos else None,
                     attrs=tuple((a, h.hexdigest()) for a, h in others.items()))
 
