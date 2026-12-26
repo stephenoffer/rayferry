@@ -222,6 +222,11 @@ class Dispatcher:
         parts each wait as long for the store: theirs shrink over the last 10% of the work."""
         if not self.explore_until or time.monotonic() < self.explore_until:
             return 1.0  # the model is a guess until units report: keep early ones short
+        if parts and RANGE not in self.model.slow:  # and until a unit of parts has ended.
+            # Copies inside S3 of huge files went in parts of 48 MiB that all ran 14 s, 5,000
+            # at once: when exploring stopped at 10 s none had ended, and the next unit, sized
+            # by the prior, held 256 parts of 239 MiB and ran 3.5 s past all the others.
+            return 1.0
         if self.listing.busy:
             return TARGET
         if parts:

@@ -20,7 +20,7 @@ from rayferry.dispatch import Dispatcher, Flight
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, OpKind, OpResult, Outcome, Spec, Stats
 from rayferry.model import Model
-from rayferry.packer import Route, alignment
+from rayferry.packer import RANGE, Route, alignment
 from rayferry.plan import Plan
 from rayferry.probe import Counters, Preflight
 from rayferry.roots import RootLost
@@ -407,12 +407,17 @@ def test_a_move_deletes_its_last_sources_past_a_beaten_unit(tmp_path: Path) -> N
 
 def test_early_units_are_short() -> None:
     """Until units report, the model is a guess: a copy prior ten times too fast once packed
-    hundreds of 4 s copies into units sized for 5 s, and they ran for 45."""
+    hundreds of 4 s copies into units sized for 5 s, and they ran for 45. Parts stay short
+    until a unit of them has ended: copies inside S3 of huge files, all 14 s long, had none
+    ended when exploring stopped, and the next unit held 61 GB and ran past all the others."""
     d, _ = learner()
     d.explore_until = 0.0  # nothing sent yet
     assert d._target() == 1.0
     d.explore_until, d.listing = -1.0, SimpleNamespace(busy=True)  # exploring is over
     assert d._target() == dispatch.TARGET
+    assert d._target(parts=True) == 1.0
+    d.model.unit_done(RANGE, 1.0, 14.0)
+    assert d._target(parts=True) == dispatch.TARGET
 
 
 @pytest.mark.parametrize(("unsent", "target", "parts"), [
@@ -426,6 +431,7 @@ def test_the_last_units_sent_are_shorter(unsent: float, target: float, parts: fl
     for the store: theirs shrink over the last 10% of the work."""
     d, _ = learner()
     d.explore_until, d.listing = -1.0, SimpleNamespace(busy=False)
+    d.model.unit_done(RANGE, 1.0, 1.0)  # parts have ended, as they would have by then
     d.plan = SimpleNamespace(unsent=lambda: unsent)
     d.ledger = SimpleNamespace(remaining=lambda: 100.0, remaining_fraction=lambda: 0.05 if (
         unsent == 1.0) else 1.0)
