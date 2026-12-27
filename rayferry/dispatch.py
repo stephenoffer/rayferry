@@ -72,6 +72,10 @@ from rayferry.worker import run_unit
 
 log = logging.getLogger("rayferry")
 TARGET = 5.0  # seconds per unit, shorter at the end: see _target
+# Of the units that fit at least this share as well as the best, the one whose queue has the
+# most work left is sent. At 90%, units of large files that filled the card outscored tiny
+# files' that needed the CPUs, and those ran last on 8 CPUs with the card idle.
+BAND = 0.5
 STALLED = 10.0  # seconds past twice its prediction: a unit through the nodes has stalled
 QUIET = 3.0  # seconds a node has moved next to nothing while it runs units: they have stalled
 # Ticks from a request's end to the dispatcher hearing of it: told the node's probe within a
@@ -285,11 +289,26 @@ class Dispatcher:
     def _range_kind(self) -> OpKind:
         return OpKind.COPY_PART if self.route.copy else OpKind.PART
 
-    def _work_left(self, cand: Candidate) -> float:
+    def _work_left(self, cand: Candidate, node: cluster.Node) -> float:
+        """Seconds the rest of the candidate's queue takes on what it needs most: the node's
+        estimates, its cores, or a store's. Counted in bytes, a file weighing 256 KiB more,
+        tiny files' units on 8 CPUs waited for units of large ones, their CPUs a fraction of
+        their bytes', and ran last with the card idle."""
         q = self.plan.queues
-        if cand.queue == RANGE:
-            return sum(lg.remaining for lg in q.open.values()) + self.plan.waiting_bytes
-        return q.bytes[cand.queue] + q.count[cand.queue] * 256 * 1024
+        if cand.queue != RANGE:
+            share = q.count[cand.queue] / max(cand.n, 1)
+        elif cand.part:
+            left = sum(lg.remaining for lg in q.open.values()) + self.plan.waiting_bytes
+            share = left / (cand.n * cand.part)
+        else:  # a file streamed whole, for a destination without multipart uploads
+            share = len(self.plan.streams)
+        most = 0.0
+        for dim, need in cand.demand.items():
+            cap = float(node.cores or node.cpu) if dim == "cpu" else node.res[dim].cap if (
+                dim in NODE_DIMS) else self.ep_res[dim].cap if dim in self.ep_res else 0.0
+            if 0 < cap < math.inf:
+                most = max(most, need / cap)
+        return share * cand.seconds * most
 
     def _excess(self, cand: Candidate) -> float:
         """How many times faster the unit would write than --max-gbps has room for, or 1."""
@@ -375,8 +394,8 @@ class Dispatcher:
             _, cand, nc = scored[self.rotation % len(scored)]
             return cand, nc
         best = max(s for s, _, _ in scored)
-        _, cand, nc = max((x for x in scored if x[0] >= 0.9 * best),
-                          key=lambda x: self._work_left(x[1]))
+        _, cand, nc = max((x for x in scored if x[0] >= BAND * best),
+                          key=lambda x: self._work_left(x[1], node))
         return cand, nc
 
     def _take(self, cand: Candidate, node: cluster.Node) -> Candidate:
