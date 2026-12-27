@@ -20,7 +20,7 @@ from rayferry.dispatch import Dispatcher, Flight
 from rayferry.ledger import Ledger
 from rayferry.meta import FileMeta, OpKind, OpResult, Outcome, Spec, Stats
 from rayferry.model import Model
-from rayferry.packer import RANGE, Route, alignment
+from rayferry.packer import RANGE, Candidate, Route, alignment
 from rayferry.plan import Plan
 from rayferry.probe import Counters, Preflight
 from rayferry.roots import RootLost
@@ -437,6 +437,23 @@ def test_the_last_units_sent_are_shorter(unsent: float, target: float, parts: fl
         unsent == 1.0) else 1.0)
     assert d._target() == pytest.approx(target)
     assert d._target(parts=True) == pytest.approx(parts)
+
+
+def test_work_left_is_the_seconds_a_queue_needs_of_what_it_needs_most() -> None:
+    """Counted in bytes, units of large files that filled an 8-CPU node's card were sent ahead
+    of tiny files' that needed its CPUs, and those ran last with the card idle."""
+    d, node = learner()
+    node.res = {"rx": Resource(1.5e9), "tx": Resource(1.5e9), "cpu": Resource(10.0)}
+    d.plan = SimpleNamespace(queues=SimpleNamespace(count=[1000, 0, 0, 30], open={}),
+                             waiting_bytes=0, streams=deque([1, 2, 3]))
+    tiny = Candidate(0, 100, 32, 5.0, {"cpu": 1.0, "rx": 2e6, "tx": 2e6}, 0)
+    large = Candidate(3, 10, 10, 5.0, {"cpu": 0.2, "rx": 3e8, "tx": 3e8}, 0)
+    # 10 units of a CPU for 5 s on 8 cores, of the CPUs and not their estimate; 3 of a fifth
+    # of the card. In bytes, 30 large files outweigh 1,000 tiny ones.
+    assert d._work_left(tiny, node) == pytest.approx(10 * 5.0 / 8)
+    assert d._work_left(large, node) == pytest.approx(3 * 5.0 * 0.2)
+    streamed = Candidate(RANGE, 1, 1, 5.0, {"rx": 3e8}, 0)  # no part size: files whole
+    assert d._work_left(streamed, node) == pytest.approx(3 * 5.0 * 0.2)
 
 
 def learner() -> tuple[Any, Node]:
