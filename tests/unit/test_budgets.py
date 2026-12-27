@@ -124,7 +124,8 @@ def test_few_machines_have_more_copies_out_each(sim: Sim, nodes: int, most: int)
     assert max(f.unit.threads for f in sent) == most
     rate = sum(f.cand.demand["s3://b|w|ops"] for f in sent)
     assert rate > 0.5 * d.ep_res["s3://b|w|ops"].cap
-    assert all(n.running <= cluster.SLOTS * 32 for n in d.nodes.values())  # each a process
+    assert all(n.running <= cluster.SLOTS * 32 + cluster.EXTRA_SLOTS
+               for n in d.nodes.values())  # each a process
     d.ep_res["s3://b|w|ops"].cap = math.inf  # as for a disk, whose copies need CPU
     assert d._most_threads() == 128
     d.ep_res["s3://b|w|ops"].cap = 3500.0

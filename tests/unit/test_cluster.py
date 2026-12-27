@@ -90,9 +90,9 @@ def test_a_node_runs_at_most_a_few_units_more_than_its_cpus() -> None:
     a unit holds its process's one interpreter, and waits on reads."""
     node = cluster.new_node(cluster.NodeInfo("n", 32, 1e11, ""), None,
                             cluster.Preflight(ok=True, nic_bps=1.6e9, mem_limit=10**11))
-    node.running, node.held = 39, 0.5
+    node.running, node.held = 40 + cluster.EXTRA_SLOTS - 1, 0.5
     assert node.takes(0.0)
-    node.running = 40
+    node.running = 40 + cluster.EXTRA_SLOTS
     assert not node.takes(0.0)
 
 
@@ -205,8 +205,16 @@ def test_a_unit_that_only_writes_gives_its_node_a_slot_up_to_a_limit() -> None:
     outputs took 4 s to send with every slot of a 32-CPU node taken: its CPUs fell to a third.
     Each that only writes is a process more, so there is a limit."""
     node = cluster.Node("n", 32, 1e11, None, {}, limit=32)
-    assert node.slots() == 40
+    assert node.slots() == 40 + cluster.EXTRA_SLOTS
     node.ran = 10
-    assert node.slots() == 50
+    assert node.slots() == 50 + cluster.EXTRA_SLOTS
     node.ran = 40
-    assert node.slots() == 40 + int(cluster.RAN_SLOTS * 32)
+    assert node.slots() == 40 + cluster.EXTRA_SLOTS + int(cluster.RAN_SLOTS * 32)
+
+
+@pytest.mark.parametrize(("cpus", "slots"), [(1, 9), (8, 18), (32, 48), (128, 168)])
+def test_a_node_runs_units_for_its_cpus_and_some_for_its_card(cpus: int, slots: int) -> None:
+    """On 8 CPUs, units of large files held 8 to 10 of 10 slots while the card was full, and
+    the CPUs did 6 of 8 until only tiny files were left: as many slots more as a card takes,
+    whatever the CPUs."""
+    assert cluster.Node("n", cpus, 1e11, None, {}, limit=cpus).slots() == slots

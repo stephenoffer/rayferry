@@ -30,6 +30,12 @@ UNIT_SHARE = 8  # at its estimates a node runs at least this many units: fine gr
 # once on a node overran EC2's credential service. One a CPU left a function in Python on 8 nodes
 # at 70-86% of their CPUs: a unit holds its process's one interpreter, and waits on reads.
 SLOTS = 1.25
+# And this many more a node, for units that keep its card busy and its cores idle: as many as
+# a card takes, whatever the CPUs. On 8 CPUs, units of large files held 8 to 10 of the 10 slots
+# while the card was full, and the CPUs did 6 of 8 until only tiny files were left: 80% of what
+# the CPUs allow in tests/matrix.py, 83% with 8 more. A function's units that read while
+# others ran theirs kept 32 CPUs busy to the end: from 85% to 92%.
+EXTRA_SLOTS = 8
 # And one more for each unit that has run a map's function on all its files, up to this many a
 # CPU: what is left of it is writing, which needs no core. Units of a function at 20 MB/s a
 # core, sent largest file first, ran their functions to an end together, and their 6 GB of
@@ -213,9 +219,10 @@ class Node:
                 f"breaker {self.breaker.level} {caps}")
 
     def slots(self) -> int:
-        """Units it may run at once: SLOTS a CPU, and one for each unit that only writes what
-        a map's function made, up to RAN_SLOTS a CPU."""
-        return max(1, int(SLOTS * self.cpu)) + min(self.ran, int(RAN_SLOTS * self.cpu))
+        """Units it may run at once: SLOTS a CPU and EXTRA_SLOTS more, and one for each unit
+        that only writes what a map's function made, up to RAN_SLOTS a CPU."""
+        return max(1, int(SLOTS * self.cpu)) + EXTRA_SLOTS + min(
+            self.ran, int(RAN_SLOTS * self.cpu))
 
     def shares(self) -> float:
         """Units that share each estimate of the node at least: UNIT_SHARE, for fine grain to
